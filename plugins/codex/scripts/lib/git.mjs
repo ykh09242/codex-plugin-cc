@@ -145,13 +145,58 @@ export function getWorkingTreeState(cwd) {
   };
 }
 
+/** Resolves a commit-ish to its full sha and subject line, or explains why it cannot. */
+export function resolveCommit(cwd, ref) {
+  const text = String(ref ?? "").trim();
+  if (!text) {
+    throw new Error("Missing commit for --commit. Pass a sha, a branch, or a ref such as HEAD~1.");
+  }
+  if (text.startsWith("-")) {
+    throw new Error(`"${text}" is not a commit. Pass a sha, a branch, or a ref such as HEAD~1.`);
+  }
+  const result = git(cwd, ["rev-parse", "--verify", "--quiet", `${text}^{commit}`]);
+  const sha = result.status === 0 ? result.stdout.trim() : "";
+  if (!sha) {
+    throw new Error(`"${text}" is not a commit in this repository.`);
+  }
+  const subject = gitChecked(cwd, ["log", "-1", "--format=%s", sha]).stdout.trim();
+  return { sha, subject };
+}
+
+// The first parent, or the empty tree for a root commit, so every commit diffs the same way.
+function resolveCommitBase(cwd, sha) {
+  const parent = git(cwd, ["rev-parse", "--verify", "--quiet", `${sha}^1`]);
+  if (parent.status === 0 && parent.stdout.trim()) {
+    return parent.stdout.trim();
+  }
+  return gitChecked(cwd, ["hash-object", "-t", "tree", "--stdin"], { input: "" }).stdout.trim();
+}
+
 export function resolveReviewTarget(cwd, options = {}) {
   ensureGitRepository(cwd);
 
   const requestedScope = options.scope ?? "auto";
   const baseRef = options.base ?? null;
-  const state = getWorkingTreeState(cwd);
   const supportedScopes = new Set(["auto", "working-tree", "branch"]);
+
+  if (options.commit != null) {
+    if (baseRef) {
+      throw new Error("Choose either --base or --commit.");
+    }
+    if (requestedScope !== "auto") {
+      throw new Error("--commit reviews one commit, so it does not combine with --scope.");
+    }
+    const { sha, subject } = resolveCommit(cwd, options.commit);
+    return {
+      mode: "commit",
+      label: `commit ${sha.slice(0, 12)}${subject ? ` (${subject})` : ""}`,
+      commit: sha,
+      commitTitle: subject || null,
+      explicit: true
+    };
+  }
+
+  const state = getWorkingTreeState(cwd);
 
   if (baseRef) {
     return {
@@ -311,9 +356,38 @@ function collectBranchContext(cwd, baseRef, options = {}) {
   };
 }
 
+function collectCommitContext(cwd, target, base, options = {}) {
+  const includeDiff = options.includeDiff !== false;
+  const header = gitChecked(cwd, ["show", "-s", "--format=fuller", target.commit]).stdout.trim();
+  const changedFiles = listFilesZ(cwd, ["diff", "--name-only", base, target.commit]);
+  const diffStat = gitChecked(cwd, ["diff", "--stat", base, target.commit]).stdout.trim();
+
+  return {
+    mode: "commit",
+    summary: `Reviewing commit ${target.commit.slice(0, 12)}${target.commitTitle ? ` (${target.commitTitle})` : ""}.`,
+    content: includeDiff
+      ? [
+          formatSection("Commit", header),
+          formatSection("Diff Stat", diffStat),
+          formatSection(
+            "Commit Diff",
+            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff", base, target.commit]).stdout
+          )
+        ].join("\n")
+      : [formatSection("Commit", header), formatSection("Diff Stat", diffStat), formatSection("Changed Files", changedFiles.join("\n"))].join(
+          "\n"
+        ),
+    changedFiles
+  };
+}
+
 function buildAdversarialCollectionGuidance(options = {}) {
   if (options.includeDiff !== false) {
     return "Use the repository context below as primary evidence.";
+  }
+
+  if (options.target?.mode === "commit") {
+    return `The repository context below is a lightweight summary. Inspect the commit yourself with read-only git commands such as \`git show ${options.target.commit}\` before finalizing findings.`;
   }
 
   return "The repository context below is a lightweight summary. Inspect the target diff yourself with read-only git commands before finalizing findings.";
@@ -343,6 +417,16 @@ export function collectReviewContext(cwd, target, options = {}) {
       (listUniqueFiles(state.staged, state.unstaged, state.untracked).length <= maxInlineFiles &&
         diffBytes <= maxInlineDiffBytes);
     details = collectWorkingTreeContext(repoRoot, state, { includeDiff });
+  } else if (target.mode === "commit") {
+    const base = resolveCommitBase(repoRoot, target.commit);
+    const fileCount = listFilesZ(repoRoot, ["diff", "--name-only", base, target.commit]).length;
+    diffBytes = measureGitOutputBytes(
+      repoRoot,
+      ["diff", "--binary", "--no-ext-diff", "--submodule=diff", base, target.commit],
+      maxInlineDiffBytes
+    );
+    includeDiff = options.includeDiff ?? (fileCount <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);
+    details = collectCommitContext(repoRoot, target, base, { includeDiff });
   } else {
     const comparison = buildBranchComparison(repoRoot, target.baseRef);
     const fileCount = listFilesZ(repoRoot, ["diff", "--name-only", comparison.commitRange]).length;
@@ -363,7 +447,7 @@ export function collectReviewContext(cwd, target, options = {}) {
     fileCount: details.changedFiles.length,
     diffBytes,
     inputMode: includeDiff ? "inline-diff" : "self-collect",
-    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff }),
+    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff, target }),
     ...details
   };
 }
