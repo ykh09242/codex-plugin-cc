@@ -1,0 +1,12 @@
+---
+description: Remove finished Codex job records and logs, optionally archiving their Codex threads
+argument-hint: '[job-id] [--all-workspaces] [--archive-threads]'
+disable-model-invocation: true
+allowed-tools: Bash(node:*)
+---
+
+!`node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" clear "$ARGUMENTS"`
+
+Present the command output to the user as-is.
+- It lists which job records were removed and which active jobs were kept.
+- Do not run further commands to clean up what it kept. Running jobs are kept on purpose; the user can cancel them with `/codex:cancel <job-id>` and run `/codex:clear` again.

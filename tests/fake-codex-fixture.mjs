@@ -386,6 +386,22 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/archive": {
+        const thread = state.threads.find((candidate) => candidate.id === message.params.threadId);
+        if (!thread) {
+          send({ id: message.id, error: { code: -32600, message: "thread not found: " + message.params.threadId } });
+          break;
+        }
+        if (thread.ephemeral) {
+          send({ id: message.id, error: { code: -32600, message: "ephemeral thread cannot be archived: " + thread.id } });
+          break;
+        }
+        state.archivedThreads = (state.archivedThreads || []).concat(thread.id);
+        saveState(state);
+        send({ id: message.id, result: {} });
+        break;
+      }
+
       case "thread/name/set": {
         const thread = ensureThread(state, message.params.threadId);
         thread.name = message.params.name;

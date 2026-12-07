@@ -11,7 +11,7 @@ they already have.
 
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
-- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
+- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, `/codex:cancel`, and `/codex:clear` to delegate work, hand off sessions, and manage background jobs
 
 ## Requirements
 
@@ -188,12 +188,14 @@ The plugin's existing `SessionStart` hook supplies the current transcript path a
 ### `/codex:status`
 
 Shows running and recent Codex jobs for the current repository.
+Job records are kept per repository (per worktree). `--all-workspaces` lists the jobs of every repository the plugin has run in, including folders that no longer exist.
 
 Examples:
 
 ```bash
 /codex:status
 /codex:status task-abc123
+/codex:status --all-workspaces
 ```
 
 Use it to:
@@ -217,6 +219,8 @@ Examples:
 /codex:result task-abc123
 ```
 
+A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status` and `/codex:cancel` look it up in the repository that recorded it.
+
 ### `/codex:cancel`
 
 Cancels an active background Codex job.
@@ -226,6 +230,23 @@ Examples:
 ```bash
 /codex:cancel
 /codex:cancel task-abc123
+```
+
+### `/codex:clear`
+
+Removes finished job records and their logs. Running and queued jobs are always kept.
+
+- With no arguments it clears the current repository.
+- `--all-workspaces` clears every repository, and also drops the plugin state of folders that no longer exist.
+- A job id clears just that job, from any repository.
+- `--archive-threads` also archives the Codex threads of cleared rescue tasks, so they leave `codex resume`'s list. A thread that a kept job still uses is left alone. Review threads are not kept by Codex, so there is nothing to archive for them.
+
+Examples:
+
+```bash
+/codex:clear
+/codex:clear --all-workspaces --archive-threads
+/codex:clear task-abc123
 ```
 
 ### `/codex:setup`

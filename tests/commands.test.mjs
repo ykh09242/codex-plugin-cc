@@ -79,6 +79,7 @@ test("continue is not exposed as a user-facing command", () => {
   assert.deepEqual(commandFiles, [
     "adversarial-review.md",
     "cancel.md",
+    "clear.md",
     "rescue.md",
     "result.md",
     "review.md",
@@ -253,4 +254,14 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(readme, /offer to install Codex for you/i);
   assert.match(readme, /\/codex:setup --enable-review-gate/);
   assert.match(readme, /\/codex:setup --disable-review-gate/);
+});
+
+test("clear command runs the companion and keeps active jobs", () => {
+  const clear = read("commands/clear.md");
+  assert.match(clear, /disable-model-invocation: true/);
+  assert.match(clear, /argument-hint: '\[job-id\] \[--all-workspaces\] \[--archive-threads\]'/);
+  assert.match(clear, /codex-companion\.mjs" clear "\$ARGUMENTS"/);
+  assert.match(clear, /Running jobs are kept on purpose/);
+  const status = read("commands/status.md");
+  assert.match(status, /--all-workspaces/);
 });

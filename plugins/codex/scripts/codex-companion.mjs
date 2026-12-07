@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
+    archiveCodexThreads,
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
     findLatestTaskThread,
@@ -36,8 +37,12 @@ import {
   writeJobFile
 } from "./lib/state.mjs";
 import {
+  buildAllWorkspacesSnapshot,
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  clearFinishedJobs,
+  findJobWorkspace,
+  listKnownWorkspaces,
   readStoredJob,
   reconcileStaleJobs,
   resolveCancelableJob,
@@ -56,6 +61,8 @@ import {
 } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
+  renderAllWorkspacesStatus,
+  renderClearReport,
   renderNativeReviewResult,
   renderReviewResult,
   renderStoredJobResult,
@@ -84,9 +91,10 @@ function printUsage() {
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
-      "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
+      "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
+      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
     ].join("\n")
   );
 }
@@ -387,6 +395,27 @@ function validateNativeReviewRequest(target, focusText) {
 
 function renderStatusPayload(report, asJson) {
   return asJson ? report : renderStatusReport(report);
+}
+
+const UNKNOWN_JOB_ERROR = /^No (finished |active )?job found for /;
+
+/**
+ * Runs a job lookup in this workspace, and when a job id is not found here, in the workspace that
+ * recorded it, so a job id works from any repository.
+ */
+async function withJobWorkspace(cwd, reference, lookup) {
+  try {
+    return await lookup(cwd);
+  } catch (error) {
+    if (!reference || !UNKNOWN_JOB_ERROR.test(error instanceof Error ? error.message : "")) {
+      throw error;
+    }
+    const other = findJobWorkspace(cwd, reference);
+    if (!other) {
+      throw error;
+    }
+    return lookup(other.workspaceRoot);
+  }
 }
 
 function isActiveJobStatus(status) {
@@ -1033,18 +1062,20 @@ async function handleTaskWorker(argv) {
 async function handleStatus(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd", "timeout-ms", "poll-interval-ms"],
-    booleanOptions: ["json", "all", "wait"]
+    booleanOptions: ["json", "all", "wait", "all-workspaces"]
   });
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   if (reference) {
-    const snapshot = options.wait
-      ? await waitForSingleJobSnapshot(cwd, reference, {
-          timeoutMs: options["timeout-ms"],
-          pollIntervalMs: options["poll-interval-ms"]
-        })
-      : buildSingleJobSnapshot(cwd, reference);
+    const snapshot = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+      options.wait
+        ? waitForSingleJobSnapshot(lookupCwd, reference, {
+            timeoutMs: options["timeout-ms"],
+            pollIntervalMs: options["poll-interval-ms"]
+          })
+        : buildSingleJobSnapshot(lookupCwd, reference)
+    );
     if (snapshot.waitTimedOut) {
       process.exitCode = 1;
     }
@@ -1063,11 +1094,17 @@ async function handleStatus(argv) {
     throw new Error("`status --wait` requires a job id.");
   }
 
+  if (options["all-workspaces"]) {
+    const snapshot = buildAllWorkspacesSnapshot({ all: options.all });
+    outputCommandResult(snapshot, renderAllWorkspacesStatus(snapshot), options.json);
+    return;
+  }
+
   const report = buildStatusSnapshot(cwd, { all: options.all });
   outputResult(renderStatusPayload(report, options.json), options.json);
 }
 
-function handleResult(argv) {
+async function handleResult(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
     booleanOptions: ["json"]
@@ -1075,7 +1112,9 @@ function handleResult(argv) {
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = resolveResultJob(cwd, reference);
+  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+    resolveResultJob(lookupCwd, reference)
+  );
   const storedJob = readStoredJob(workspaceRoot, job.id);
   const payload = {
     job,
@@ -1120,6 +1159,75 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+async function handleClear(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json", "all-workspaces", "archive-threads"]
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const reference = positionals[0] ?? "";
+  if (reference && options["all-workspaces"]) {
+    throw new Error("Pass either a job id or --all-workspaces to /codex:clear, not both.");
+  }
+
+  let targets;
+  if (options["all-workspaces"]) {
+    targets = listKnownWorkspaces().map((workspace) => ({ workspaceRoot: workspace.workspaceRoot, exists: workspace.exists }));
+  } else {
+    const current = resolveCommandWorkspace(options);
+    const holdsJob = !reference || reconcileStaleJobs(current).some((job) => job.id === reference || job.id.startsWith(reference));
+    const other = holdsJob ? null : findJobWorkspace(cwd, reference);
+    if (reference && !holdsJob && !other) {
+      throw new Error(`No job found for "${reference}". Run /codex:status --all-workspaces to list known jobs.`);
+    }
+    targets = [other ? { workspaceRoot: other.workspaceRoot, exists: other.exists } : { workspaceRoot: current, exists: true }];
+  }
+
+  const results = targets.map((target) =>
+    clearFinishedJobs(target.workspaceRoot, {
+      jobId: reference || null,
+      // The settings and state of a folder that is gone have nothing left to serve.
+      removeStateWhenEmpty: !target.exists
+    })
+  );
+
+  let archive = null;
+  if (options["archive-threads"]) {
+    const keptThreads = new Set(results.flatMap((result) => result.remaining.map((job) => job.threadId)).filter(Boolean));
+    // Only task threads persist in Codex; review threads are ephemeral and already gone.
+    const candidates = [
+      ...new Set(
+        results.flatMap((result) =>
+          result.removed.filter((job) => job.jobClass === "task" && job.threadId).map((job) => job.threadId)
+        )
+      )
+    ];
+    const skipped = candidates.filter((threadId) => keptThreads.has(threadId));
+    const outcome = await archiveCodexThreads(
+      cwd,
+      candidates.filter((threadId) => !keptThreads.has(threadId))
+    );
+    archive = { ...outcome, skipped };
+  }
+
+  const report = {
+    jobId: reference || null,
+    workspaces: results.map((result, index) => ({
+      workspaceRoot: result.workspaceRoot,
+      exists: targets[index].exists,
+      removed: result.removed.map((job) => job.id),
+      kept: result.kept.map((job) => job.id),
+      stateRemoved: result.stateRemoved
+    })),
+    archive
+  };
+  if (archive && archive.failed.length > 0) {
+    process.exitCode = 1;
+  }
+  outputCommandResult(report, renderClearReport(report), options.json);
+}
+
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -1128,12 +1236,17 @@ async function handleCancel(argv) {
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
+  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+    resolveCancelableJob(lookupCwd, reference, { env: process.env })
+  );
   const existing = readStoredJob(workspaceRoot, job.id) ?? {};
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+  // A job from another repository is interrupted from that repository when it still exists.
+  const interruptCwd =
+    workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
+  const interrupt = await interruptAppServerTurn(interruptCwd, { threadId, turnId });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -1213,13 +1326,16 @@ async function main() {
       await handleStatus(argv);
       break;
     case "result":
-      handleResult(argv);
+      await handleResult(argv);
       break;
     case "task-resume-candidate":
       handleTaskResumeCandidate(argv);
       break;
     case "cancel":
       await handleCancel(argv);
+      break;
+    case "clear":
+      await handleClear(argv);
       break;
     default:
       throw new Error(`Unknown subcommand: ${subcommand}`);

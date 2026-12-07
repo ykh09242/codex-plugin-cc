@@ -8,6 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 
 import { makeTempDir } from "./helpers.mjs";
 import {
+  listWorkspaceStates,
   loadState,
   resolveJobFile,
   resolveJobLogFile,
@@ -182,4 +183,40 @@ test("state and job files are replaced atomically without leftover temp files", 
   assert.deepEqual(leftovers, []);
   assert.equal(loadState(workspace).jobs[0].status, "completed");
   assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(workspace, "job-a"), "utf8")).status, "completed");
+});
+
+test("state files record their workspace so every workspace can be listed", () => {
+  const workspace = makeTempDir();
+  const legacyWorkspace = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const previousPluginDataDir = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+
+  try {
+    saveState(workspace, { jobs: [] });
+    assert.equal(JSON.parse(fs.readFileSync(resolveStateFile(workspace), "utf8")).workspaceRoot, workspace);
+
+    // An older state file without the field is identified through its jobs.
+    fs.mkdirSync(resolveStateDir(legacyWorkspace), { recursive: true });
+    fs.writeFileSync(
+      resolveStateFile(legacyWorkspace),
+      JSON.stringify({ version: 1, config: {}, jobs: [{ id: "task-1", workspaceRoot: legacyWorkspace }] })
+    );
+    // A directory without a readable state file is skipped.
+    fs.mkdirSync(path.join(pluginDataDir, "state", "stray-dir"), { recursive: true });
+
+    const listed = listWorkspaceStates();
+    assert.deepEqual(
+      listed.map((entry) => entry.workspaceRoot).sort(),
+      [workspace, legacyWorkspace].sort()
+    );
+    assert.ok(listed.every((entry) => entry.exists));
+    assert.equal(listed.find((entry) => entry.workspaceRoot === workspace).stateDir, resolveStateDir(workspace));
+  } finally {
+    if (previousPluginDataDir == null) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousPluginDataDir;
+    }
+  }
 });

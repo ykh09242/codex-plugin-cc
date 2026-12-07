@@ -627,3 +627,120 @@ export function renderCancelReport(job) {
 
   return `${lines.join("\n").trimEnd()}\n`;
 }
+
+function formatAgo(value, nowMs = Date.now()) {
+  const time = Date.parse(value ?? "");
+  if (!Number.isFinite(time)) {
+    return "";
+  }
+  const minutes = Math.floor((nowMs - time) / 60000);
+  if (minutes < 1) {
+    return "just now";
+  }
+  if (minutes < 60) {
+    return `${minutes}m ago`;
+  }
+  if (minutes < 48 * 60) {
+    return `${Math.floor(minutes / 60)}h ago`;
+  }
+  return `${Math.floor(minutes / 1440)}d ago`;
+}
+
+function describeWorkspace(workspace) {
+  return workspace.exists === false ? `${workspace.workspaceRoot} (folder no longer exists)` : workspace.workspaceRoot;
+}
+
+function pluralize(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+export function renderAllWorkspacesStatus(snapshot) {
+  const lines = ["# Codex Jobs In All Workspaces", ""];
+  if (snapshot.workspaces.length === 0) {
+    lines.push("No Codex jobs are recorded in any workspace.");
+    return `${lines.join("\n")}\n`;
+  }
+
+  lines.push("Workspaces:");
+  for (const workspace of snapshot.workspaces) {
+    const active = workspace.activeCount > 0 ? `, ${workspace.activeCount} active` : "";
+    lines.push(`- ${describeWorkspace(workspace)}: ${pluralize(workspace.jobCount, "job")}${active}`);
+  }
+  lines.push("");
+
+  const names = new Map();
+  for (const workspace of snapshot.workspaces) {
+    const base = workspace.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() ?? workspace.workspaceRoot;
+    names.set(workspace.workspaceRoot, base);
+  }
+  // Two workspaces with the same folder name show their full paths.
+  const counts = new Map();
+  for (const name of names.values()) {
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+
+  lines.push("| Workspace | Job | Kind | Status | Model | Updated | Summary |");
+  lines.push("| --- | --- | --- | --- | --- | --- | --- |");
+  for (const job of snapshot.jobs) {
+    const name = names.get(job.workspaceRoot) ?? job.workspaceRoot;
+    const workspaceLabel = (counts.get(name) ?? 0) > 1 ? job.workspaceRoot : name;
+    lines.push(
+      `| ${escapeMarkdownCell(workspaceLabel)} | ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(formatJobModel(job) ?? "")} | ${escapeMarkdownCell(formatAgo(job.completedAt ?? job.updatedAt ?? job.createdAt))} | ${escapeMarkdownCell(job.summary ?? "")} |`
+    );
+  }
+  lines.push("");
+
+  if (snapshot.jobs.length < snapshot.totalJobs) {
+    lines.push(`Showing the ${snapshot.jobs.length} most recent of ${snapshot.totalJobs} jobs. Add --all to list every job.`);
+  }
+  lines.push("Open a job from any repository with `/codex:status <job-id>`, `/codex:result <job-id>` or `/codex:cancel <job-id>`.");
+  lines.push("Remove finished records with `/codex:clear --all-workspaces`.");
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderClearReport(report) {
+  const lines = ["# Codex Clear", ""];
+  const touched = report.workspaces.filter(
+    (workspace) => workspace.removed.length > 0 || workspace.kept.length > 0 || workspace.stateRemoved
+  );
+  if (touched.length === 0) {
+    lines.push(report.jobId ? `No finished job matched "${report.jobId}".` : "No finished Codex jobs to clear.");
+  }
+  for (const workspace of touched) {
+    const parts = [];
+    if (workspace.removed.length > 0) {
+      parts.push(`removed ${pluralize(workspace.removed.length, "finished job")} (${workspace.removed.join(", ")})`);
+    }
+    if (workspace.kept.length > 0) {
+      parts.push(
+        `kept ${pluralize(workspace.kept.length, "active job")} (${workspace.kept.join(", ")}); cancel it with \`/codex:cancel <job-id>\` first to clear it`
+      );
+    }
+    if (workspace.stateRemoved) {
+      parts.push("removed the plugin state of this missing folder");
+    }
+    lines.push(`- ${describeWorkspace(workspace)}: ${parts.join("; ")}`);
+  }
+
+  if (report.archive) {
+    lines.push("");
+    if (report.archive.archived.length > 0) {
+      lines.push(
+        `Archived ${pluralize(report.archive.archived.length, "Codex thread")} (${report.archive.archived.join(", ")}); they no longer show in \`codex resume\`.`
+      );
+    }
+    for (const failure of report.archive.failed) {
+      lines.push(`Could not archive ${failure.threadId}: ${failure.detail}`);
+    }
+    if (report.archive.skipped.length > 0) {
+      lines.push(
+        `Left ${pluralize(report.archive.skipped.length, "Codex thread")} unarchived because a job that was kept still uses it (${report.archive.skipped.join(", ")}).`
+      );
+    }
+    if (report.archive.archived.length === 0 && report.archive.failed.length === 0 && report.archive.skipped.length === 0) {
+      lines.push("No Codex task threads to archive.");
+    }
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
