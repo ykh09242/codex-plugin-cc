@@ -79,7 +79,13 @@ const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const VALID_SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
-const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
+// Shortcuts for models Codex has retired, so an old habit gets a pointer instead of a failed run.
+const RETIRED_MODEL_ALIASES = new Map([
+  [
+    "spark",
+    "`spark` stood for gpt-5.3-codex-spark, which Codex retired on 2026-09-14. Pass a current model instead, for example `--model gpt-6-luna` for a fast, inexpensive pass or leave --model out to use your Codex default."
+  ]
+]);
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
 
 function printUsage() {
@@ -87,9 +93,9 @@ function printUsage() {
     [
       "Usage:",
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>]",
-      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
+      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -119,7 +125,11 @@ function normalizeRequestedModel(model) {
   if (!normalized) {
     return null;
   }
-  return MODEL_ALIASES.get(normalized.toLowerCase()) ?? normalized;
+  const retired = RETIRED_MODEL_ALIASES.get(normalized.toLowerCase());
+  if (retired) {
+    throw new Error(retired);
+  }
+  return normalized;
 }
 
 function normalizeReasoningEffort(effort) {

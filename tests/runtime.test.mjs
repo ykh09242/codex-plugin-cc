@@ -836,14 +836,14 @@ test("task forwards model selection and reasoning effort to app-server turn/star
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "--model", "spark", "--effort", "low", "diagnose the failing test"], {
+  const result = run("node", [SCRIPT, "task", "--model", "gpt-6-luna", "--effort", "low", "diagnose the failing test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastTurnStart.model, "gpt-5.3-codex-spark");
+  assert.equal(fakeState.lastTurnStart.model, "gpt-6-luna");
   assert.equal(fakeState.lastTurnStart.effort, "low");
 });
 
@@ -2420,7 +2420,7 @@ test("setup and status honor --cwd when reading shared session runtime", () => {
   assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
 });
 
-test("review resolves model aliases the same way task does", () => {
+test("review forwards the requested model to the review thread", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const statePath = path.join(binDir, "fake-codex-state.json");
@@ -2432,17 +2432,17 @@ test("review resolves model aliases the same way task does", () => {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 2;\n");
 
-  const result = run("node", [SCRIPT, "review", "--model", "spark"], {
+  const result = run("node", [SCRIPT, "review", "--model", "gpt-6.2-astra"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastThreadStart.model, "gpt-5.3-codex-spark");
+  assert.equal(fakeState.lastThreadStart.model, "gpt-6.2-astra");
 });
 
-test("adversarial review resolves model aliases the same way task does", () => {
+test("adversarial review forwards the requested model the same way task does", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const statePath = path.join(binDir, "fake-codex-state.json");
@@ -2454,14 +2454,14 @@ test("adversarial review resolves model aliases the same way task does", () => {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 2;\n");
 
-  const result = run("node", [SCRIPT, "adversarial-review", "--model", "spark"], {
+  const result = run("node", [SCRIPT, "adversarial-review", "--model", "gpt-6.2-astra"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastThreadStart.model, "gpt-5.3-codex-spark");
+  assert.equal(fakeState.lastThreadStart.model, "gpt-6.2-astra");
 });
 
 test("task names the thread after the <task> block of a structured prompt", () => {
@@ -2762,12 +2762,12 @@ test("stop hook reviews with the configured model and effort through a prompt fi
 
   const setup = run(
     "node",
-    [SCRIPT, "setup", "--enable-review-gate", "--review-gate-model", "spark", "--review-gate-effort", "low", "--json"],
+    [SCRIPT, "setup", "--enable-review-gate", "--review-gate-model", "gpt-6-luna", "--review-gate-effort", "low", "--json"],
     { cwd: repo, env: buildEnv(binDir) }
   );
   assert.equal(setup.status, 0, setup.stderr);
   const report = JSON.parse(setup.stdout);
-  assert.deepEqual(report.reviewGate, { enabled: true, model: "gpt-5.3-codex-spark", effort: "low", maxBlocks: 3 });
+  assert.deepEqual(report.reviewGate, { enabled: true, model: "gpt-6-luna", effort: "low", maxBlocks: 3 });
 
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
   const blocked = runStopHook(repo, binDir, { last_assistant_message: "Updated the README." });
@@ -2775,7 +2775,7 @@ test("stop hook reviews with the configured model and effort through a prompt fi
   assert.equal(JSON.parse(blocked.stdout).decision, "block");
 
   const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
-  assert.equal(fakeState.lastTurnStart.model, "gpt-5.3-codex-spark");
+  assert.equal(fakeState.lastTurnStart.model, "gpt-6-luna");
   assert.equal(fakeState.lastTurnStart.effort, "low");
   assert.match(fakeState.lastTurnStart.prompt, /Only review the work from the previous Claude turn/);
   assert.match(fakeState.lastTurnStart.prompt, /Updated the README\./);
@@ -3165,8 +3165,8 @@ test("task records the model, effort and tokens of the run and shows them in sta
   const first = run("node", [SCRIPT, "task", "--json", "look around"], { cwd: repo, env });
   assert.equal(first.status, 0, first.stderr);
   const payload = JSON.parse(first.stdout);
-  // The thread resolved gpt-5.4 at effort medium from the user's config.
-  assert.equal(payload.model, "gpt-5.4");
+  // The thread resolved gpt-6.2-sol at effort medium from the user's config.
+  assert.equal(payload.model, "gpt-6.2-sol");
   assert.equal(payload.effort, "medium");
   assert.deepEqual(payload.tokenUsage, {
     totalTokens: 2400,
@@ -3179,26 +3179,26 @@ test("task records the model, effort and tokens of the run and shows them in sta
 
   const status = run("node", [SCRIPT, "status"], { cwd: repo, env });
   assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /\n {2}Model: gpt-5\.4, effort medium\n/);
+  assert.match(status.stdout, /\n {2}Model: gpt-6\.2-sol, effort medium\n/);
   assert.match(status.stdout, /\n {2}Tokens: 2\.4k total, 2k input \(800 cached\), 400 output \(100 reasoning\)\n/);
 
   // A resumed thread reports totals that include its earlier turn; the job keeps only its own.
-  const resumed = run("node", [SCRIPT, "task", "--resume-last", "--model", "gpt-5.4-mini", "--effort", "high", "--json", "keep going"], {
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "--model", "gpt-6-luna", "--effort", "high", "--json", "keep going"], {
     cwd: repo,
     env
   });
   assert.equal(resumed.status, 0, resumed.stderr);
   const resumedPayload = JSON.parse(resumed.stdout);
-  assert.equal(resumedPayload.model, "gpt-5.4-mini");
+  assert.equal(resumedPayload.model, "gpt-6-luna");
   assert.equal(resumedPayload.effort, "high");
   assert.equal(resumedPayload.tokenUsage.totalTokens, 2400);
 
   const result = run("node", [SCRIPT, "result"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_1\nModel: gpt-5\.4-mini, effort high\nTokens: 2\.4k total/);
+  assert.match(result.stdout, /Resume in Codex: codex resume thr_1\nModel: gpt-6-luna, effort high\nTokens: 2\.4k total/);
 
   const statusJson = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout);
-  assert.equal(statusJson.latestFinished.model, "gpt-5.4-mini");
+  assert.equal(statusJson.latestFinished.model, "gpt-6-luna");
   assert.equal(statusJson.latestFinished.tokenUsage.totalTokens, 2400);
 });
 
@@ -3208,7 +3208,7 @@ test("a running task shows its model in status before it finishes", async () => 
   installFakeCodex(binDir, "interruptible-slow-task");
   const env = buildEnv(binDir);
 
-  const launched = run("node", [SCRIPT, "task", "--background", "--json", "--model", "gpt-5.4-mini", "--effort", "low", "slow work"], {
+  const launched = run("node", [SCRIPT, "task", "--background", "--json", "--model", "gpt-6-luna", "--effort", "low", "slow work"], {
     cwd: repo,
     env
   });
@@ -3218,10 +3218,10 @@ test("a running task shows its model in status before it finishes", async () => 
     const snapshot = JSON.parse(run("node", [SCRIPT, "status", jobId, "--json"], { cwd: repo, env }).stdout);
     return snapshot.job.status === "running" && snapshot.job.model ? snapshot.job : null;
   }, { timeoutMs: 10000 });
-  assert.equal(running.model, "gpt-5.4-mini");
+  assert.equal(running.model, "gpt-6-luna");
   assert.equal(running.effort, "low");
   const text = run("node", [SCRIPT, "status", jobId], { cwd: repo, env });
-  assert.match(text.stdout, /Model: gpt-5\.4-mini, effort low/);
+  assert.match(text.stdout, /Model: gpt-6-luna, effort low/);
   run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
 });
 
@@ -3233,7 +3233,7 @@ test("native review records the configured review model and a reroute replaces t
   const review = run("node", [SCRIPT, "review", "--commit", "HEAD", "--json"], { cwd: repo, env: buildEnv(binDir) });
   assert.equal(review.status, 0, review.stderr);
   const payload = JSON.parse(review.stdout);
-  assert.equal(payload.model, "gpt-5.4-review");
+  assert.equal(payload.model, "gpt-6.2-astra");
   assert.equal(payload.effort, null);
   assert.equal(payload.tokenUsage.totalTokens, 2400);
 
@@ -3243,10 +3243,10 @@ test("native review records the configured review model and a reroute replaces t
   installFakeCodex(rerouteBin, "model-rerouted");
   const task = run("node", [SCRIPT, "task", "--json", "look around"], { cwd: rerouteRepo, env: buildEnv(rerouteBin) });
   assert.equal(task.status, 0, task.stderr);
-  assert.equal(JSON.parse(task.stdout).model, "gpt-5.4-mini");
+  assert.equal(JSON.parse(task.stdout).model, "gpt-6-luna");
   const plain = run("node", [SCRIPT, "task", "look again"], { cwd: rerouteRepo, env: buildEnv(rerouteBin) });
   assert.equal(plain.status, 0, plain.stderr);
-  assert.match(plain.stderr, /Codex switched the model from gpt-5\.4 to gpt-5\.4-mini \(highRiskCyberActivity\)\./);
+  assert.match(plain.stderr, /Codex switched the model from gpt-6\.2-sol to gpt-6-luna \(highRiskCyberActivity\)\./);
 });
 
 test("setup shows the account's usage limits", () => {
@@ -3272,7 +3272,7 @@ test("setup lists each usage limit by name and survives a Codex without the limi
   const multi = run("node", [SCRIPT, "setup"], { cwd: ROOT, env: buildEnv(multiBin) });
   assert.equal(multi.status, 0, multi.stderr);
   assert.match(multi.stdout, /\n- codex: 23% of the 5h limit used/);
-  assert.match(multi.stdout, /\n- GPT-5\.3-Codex-Spark: limit reached, 100% of the 5h limit used \(resets in (29|30)m\)\n/);
+  assert.match(multi.stdout, /\n- GPT-6\.2-Astra: limit reached, 100% of the 5h limit used \(resets in (29|30)m\)\n/);
 
   const oldBin = makeTempDir();
   installFakeCodex(oldBin, "rate-limits-unsupported");
@@ -3331,7 +3331,7 @@ test("status --all-workspaces lists jobs from every repository, including delete
   assert.ok(result.stdout.includes(`- ${repoB}: 1 job\n`), result.stdout);
   assert.ok(result.stdout.includes(`- ${repoGone} (folder no longer exists): 1 job\n`), result.stdout);
   assert.ok(result.stdout.includes(`| ${path.basename(repoGone)} | task-`), result.stdout);
-  assert.match(result.stdout, /\| completed \| gpt-5\.4 \| just now \|/);
+  assert.match(result.stdout, /\| completed \| gpt-6\.2-sol \| just now \|/);
 
   const json = JSON.parse(run("node", [SCRIPT, "status", "--all-workspaces", "--json"], { cwd: repoB, env }).stdout);
   assert.equal(json.workspaces.length, 3);
@@ -3469,4 +3469,24 @@ test("clear --all-workspaces drops the state of deleted folders and clear takes 
 
   const status = run("node", [SCRIPT, "status", "--all-workspaces"], { cwd: repoB, env });
   assert.match(status.stdout, /No Codex jobs are recorded in any workspace\./);
+});
+
+test("the retired spark shortcut stops with a pointer instead of starting a run", () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir);
+
+  for (const args of [
+    ["task", "--model", "spark", "fix it"],
+    ["review", "--model", "Spark"],
+    ["adversarial-review", "--model", "spark"],
+    ["setup", "--review-gate-model", "spark"]
+  ]) {
+    const result = run("node", [SCRIPT, ...args], { cwd: repo, env });
+    assert.equal(result.status, 1, args.join(" "));
+    assert.match(result.stderr, /`spark` stood for gpt-5\.3-codex-spark, which Codex retired on 2026-09-14\./);
+    assert.match(result.stderr, /--model gpt-6-luna/);
+  }
+  assert.equal(fs.existsSync(path.join(binDir, "fake-codex-state.json")) ? readFakeState(binDir).lastTurnStart : undefined, undefined);
 });
