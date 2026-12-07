@@ -121,6 +121,55 @@ function appendActiveJobsTable(lines, jobs) {
   }
 }
 
+function formatTokenCount(value) {
+  const number = Number(value) || 0;
+  if (number >= 1_000_000) {
+    return `${(number / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  }
+  if (number >= 1_000) {
+    return `${(number / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(number);
+}
+
+/** "gpt-5.4, effort high" from what a job stored, or null when it stored neither. */
+export function formatJobModel(job) {
+  const model = typeof job?.model === "string" && job.model ? job.model : null;
+  const effort = typeof job?.effort === "string" && job.effort ? job.effort : null;
+  if (!model && !effort) {
+    return null;
+  }
+  return [model ?? "default model", effort ? `effort ${effort}` : null].filter(Boolean).join(", ");
+}
+
+/** "48.2k total, 41k input (30.1k cached), 7.2k output (1k reasoning)", or null without usage. */
+export function formatTokenUsage(usage) {
+  if (!usage || typeof usage !== "object") {
+    return null;
+  }
+  const input = Number(usage.inputTokens) || 0;
+  const output = Number(usage.outputTokens) || 0;
+  const total = Number(usage.totalTokens) || input + output;
+  const cached = Number(usage.cachedInputTokens) || 0;
+  const reasoning = Number(usage.reasoningOutputTokens) || 0;
+  const inputPart = `${formatTokenCount(input)} input${cached ? ` (${formatTokenCount(cached)} cached)` : ""}`;
+  const outputPart = `${formatTokenCount(output)} output${reasoning ? ` (${formatTokenCount(reasoning)} reasoning)` : ""}`;
+  return `${formatTokenCount(total)} total, ${inputPart}, ${outputPart}`;
+}
+
+function runtimeLines(job, indent = "") {
+  const lines = [];
+  const model = formatJobModel(job);
+  if (model) {
+    lines.push(`${indent}Model: ${model}`);
+  }
+  const tokens = formatTokenUsage(job?.tokenUsage);
+  if (tokens) {
+    lines.push(`${indent}Tokens: ${tokens}`);
+  }
+  return lines;
+}
+
 function pushJobDetails(lines, job, options = {}) {
   lines.push(`- ${formatJobLine(job)}`);
   if (job.summary) {
@@ -129,6 +178,7 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
   }
+  lines.push(...runtimeLines(job, "  "));
   if (job.status === "failed" && job.errorMessage) {
     lines.push(`  Error: ${job.errorMessage}`);
   }
@@ -190,6 +240,72 @@ function formatReviewGate(report) {
   return `enabled (${details.join(", ")})`;
 }
 
+function formatLimitWindowName(minutes) {
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    return "usage";
+  }
+  if (minutes === 10080) {
+    return "weekly";
+  }
+  if (minutes === 1440) {
+    return "daily";
+  }
+  if (minutes % 1440 === 0) {
+    return `${minutes / 1440}d`;
+  }
+  if (minutes % 60 === 0) {
+    return `${minutes / 60}h`;
+  }
+  return `${minutes}m`;
+}
+
+function formatResetIn(resetsAt, nowMs) {
+  if (!Number.isFinite(resetsAt)) {
+    return null;
+  }
+  const minutes = Math.round((resetsAt * 1000 - nowMs) / 60000);
+  if (minutes <= 0) {
+    return "resets now";
+  }
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const rest = minutes % 60;
+  const parts = days > 0 ? [`${days}d`, hours ? `${hours}h` : null] : hours > 0 ? [`${hours}h`, rest ? `${rest}m` : null] : [`${rest}m`];
+  return `resets in ${parts.filter(Boolean).join(" ")}`;
+}
+
+function formatLimitWindow(window, nowMs) {
+  const percent = Number.isInteger(window.usedPercent) ? `${window.usedPercent}%` : `${window.usedPercent.toFixed(1)}%`;
+  const reset = formatResetIn(window.resetsAt, nowMs);
+  return `${percent} of the ${formatLimitWindowName(window.windowMinutes)} limit used${reset ? ` (${reset})` : ""}`;
+}
+
+function formatRateLimit(limit, nowMs, { named }) {
+  const parts = [limit.primary, limit.secondary].filter(Boolean).map((window) => formatLimitWindow(window, nowMs));
+  if (limit.credits?.hasCredits && !limit.credits.unlimited && limit.credits.balance != null) {
+    parts.push(`credits left: ${limit.credits.balance}`);
+  }
+  const prefix = named ? `${limit.name ?? limit.id ?? "codex"}: ` : "";
+  const reached = limit.reached ? "limit reached, " : "";
+  return `${prefix}${reached}${parts.join(", ")}`;
+}
+
+/** Lines for the account's Codex usage limits, or [] when setup did not read them. */
+export function renderRateLimitLines(rateLimits, nowMs = Date.now()) {
+  if (!rateLimits) {
+    return [];
+  }
+  if (!rateLimits.available) {
+    return [`- not available (${rateLimits.detail || "Codex did not report them"})`];
+  }
+  const named = rateLimits.limits.length > 1;
+  const lines = rateLimits.limits.map((limit) => `- ${formatRateLimit(limit, nowMs, { named })}`);
+  if (rateLimits.ordinaryUsageAllowed === false) {
+    lines.push("- Codex reports that included usage is not available for this account right now.");
+  }
+  return lines;
+}
+
 export function renderSetupReport(report) {
   const lines = [
     "# Codex Setup",
@@ -205,6 +321,11 @@ export function renderSetupReport(report) {
     `- review gate: ${formatReviewGate(report)}`,
     ""
   ];
+
+  const usageLines = renderRateLimitLines(report.rateLimits);
+  if (usageLines.length > 0) {
+    lines.push("Usage limits:", ...usageLines, "");
+  }
 
   if (report.actionsTaken.length > 0) {
     lines.push("Actions taken:");
@@ -432,12 +553,15 @@ export function renderJobStatusReport(job, options = {}) {
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const resumeCommand = threadId ? `codex resume ${threadId}` : null;
+  const runtimeSource = { ...job, ...pickDefined(storedJob, ["model", "effort", "tokenUsage"]) };
+  const trailer = [
+    ...(threadId ? [`Codex session ID: ${threadId}`, `Resume in Codex: ${resumeCommand}`] : []),
+    ...runtimeLines(runtimeSource)
+  ];
+  const withTrailer = (output) => (trailer.length > 0 ? `${output}\n${trailer.join("\n")}\n` : output);
+
   if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return withTrailer(withNewline(storedJob.rendered));
   }
 
   const rawOutput =
@@ -445,32 +569,20 @@ export function renderStoredJobResult(job, storedJob) {
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
   if (rawOutput) {
-    const output = `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return withTrailer(`${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}`);
   }
 
   if (storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return withTrailer(withNewline(storedJob.rendered));
   }
 
   const lines = [
     `# ${job.title ?? "Codex Result"}`,
     "",
     `Job: ${job.id}`,
-    `Status: ${job.status}`
+    `Status: ${job.status}`,
+    ...trailer
   ];
-
-  if (threadId) {
-    lines.push(`Codex session ID: ${threadId}`);
-    lines.push(`Resume in Codex: ${resumeCommand}`);
-  }
 
   if (job.summary) {
     lines.push(`Summary: ${job.summary}`);
@@ -485,6 +597,16 @@ export function renderStoredJobResult(job, storedJob) {
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function pickDefined(source, keys) {
+  const picked = {};
+  for (const key of keys) {
+    if (source?.[key] != null) {
+      picked[key] = source[key];
+    }
+  }
+  return picked;
 }
 
 export function renderCancelReport(job) {

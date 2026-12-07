@@ -85,6 +85,8 @@ function buildAccountReadResult() {
 
 function buildConfigReadResult() {
   switch (BEHAVIOR) {
+    case "review-model-configured":
+      return { config: { model_provider: "openai", review_model: "gpt-5.4-review" }, origins: {} };
     case "provider-no-auth":
       return {
         config: { model_provider: "ollama" },
@@ -160,9 +162,30 @@ function saveImportLedger(ledger) {
   fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2));
 }
 
+// Two model requests per turn, each 1000 input (400 cached) and 200 output (50 reasoning) tokens,
+// added to a per-thread running total the way Codex reports thread/tokenUsage/updated.
+function emitTokenUsage(threadId, turnId) {
+  const totalsPath = STATE_PATH + ".tokens.json";
+  const totals = fs.existsSync(totalsPath) ? JSON.parse(fs.readFileSync(totalsPath, "utf8")) : {};
+  const last = { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 400, cacheWriteInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 50 };
+  for (let request = 0; request < 2; request += 1) {
+    const previous = totals[threadId] || { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
+    const total = {};
+    for (const key of Object.keys(last)) {
+      total[key] = previous[key] + last[key];
+    }
+    totals[threadId] = total;
+    send({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { total, last, modelContextWindow: 272000 } } });
+  }
+  fs.writeFileSync(totalsPath, JSON.stringify(totals));
+}
+
 function emitTurnCompleted(threadId, turnId, item) {
   const items = Array.isArray(item) ? item : [item];
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+  if (BEHAVIOR === "model-rerouted") {
+    send({ method: "model/rerouted", params: { threadId, turnId, fromModel: "gpt-5.4", toModel: "gpt-5.4-mini", reason: "highRiskCyberActivity" } });
+  }
   for (const entry of items) {
     if (entry && entry.started) {
       send({ method: "item/started", params: { threadId, turnId, item: entry.started } });
@@ -170,6 +193,9 @@ function emitTurnCompleted(threadId, turnId, item) {
     if (entry && entry.completed) {
       send({ method: "item/completed", params: { threadId, turnId, item: entry.completed } });
     }
+  }
+  if (BEHAVIOR === "with-token-usage" || BEHAVIOR === "review-model-configured") {
+    emitTokenUsage(threadId, turnId);
   }
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
@@ -301,6 +327,43 @@ rl.on("line", (line) => {
         send({ id: message.id, result: buildAccountReadResult() });
         break;
 
+      case "account/rateLimits/read": {
+        if (BEHAVIOR === "rate-limits-unsupported") {
+          send({ id: message.id, error: { code: -32601, message: "Unsupported method: account/rateLimits/read" } });
+          break;
+        }
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        const snapshot = {
+          limitId: "codex",
+          limitName: null,
+          normalModelSlug: null,
+          primary: { usedPercent: 23, windowDurationMins: 300, resetsAt: nowSeconds + 2 * 3600 + 10 * 60 + 30 },
+          secondary: { usedPercent: 41.5, windowDurationMins: 10080, resetsAt: nowSeconds + 3 * 86400 + 3600 },
+          credits: null,
+          individualLimit: null,
+          spendControlReached: null,
+          planType: "plus",
+          rateLimitReachedType: null
+        };
+        send({
+          id: message.id,
+          result: {
+            ordinaryUsageAllowed: true,
+            rateLimits: snapshot,
+            rateLimitsByLimitId: BEHAVIOR === "rate-limits-multi"
+              ? {
+                  codex: snapshot,
+                  "codex-spark": { ...snapshot, limitId: "codex-spark", limitName: "GPT-5.3-Codex-Spark", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: nowSeconds + 1800 }, secondary: null, rateLimitReachedType: "rate_limit_reached" }
+                }
+              : null,
+            rateLimitResetCredits: null,
+            accountId: null,
+            rateLimitUpsell: null
+          }
+        });
+        break;
+      }
+
       case "config/read":
         if (BEHAVIOR === "config-read-fails") {
           throw new Error("config/read failed for cwd");
@@ -318,7 +381,7 @@ rl.on("line", (line) => {
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
         state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         break;
       }
@@ -353,7 +416,7 @@ rl.on("line", (line) => {
         thread.updatedAt = now();
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         break;
       }
 

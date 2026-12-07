@@ -31,6 +31,8 @@
  *   messages: Array<{ lifecycle: string, phase: string | null, text: string }>,
  *   fileChanges: ThreadItem[],
  *   commandExecutions: ThreadItem[],
+ *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
+ *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
  *   onProgress: ProgressReporter | null
  * }} TurnCaptureState
  */
@@ -427,8 +429,63 @@ function createTurnCaptureState(threadId, options = {}) {
     messages: [],
     fileChanges: [],
     commandExecutions: [],
+    tokenUsageByThread: new Map(),
+    modelReroute: null,
     onProgress: options.onProgress ?? null
   };
+}
+
+const TOKEN_USAGE_FIELDS = [
+  "totalTokens",
+  "inputTokens",
+  "cachedInputTokens",
+  "cacheWriteInputTokens",
+  "outputTokens",
+  "reasoningOutputTokens"
+];
+
+function tokenBreakdown(value, sign = 1) {
+  const breakdown = {};
+  for (const field of TOKEN_USAGE_FIELDS) {
+    const number = Number(value?.[field]);
+    breakdown[field] = Number.isFinite(number) ? sign * number : 0;
+  }
+  return breakdown;
+}
+
+function addBreakdowns(left, right) {
+  const sum = {};
+  for (const field of TOKEN_USAGE_FIELDS) {
+    sum[field] = (left?.[field] ?? 0) + (right?.[field] ?? 0);
+  }
+  return sum;
+}
+
+// `total` covers the whole thread and `last` the latest model request, so the usage before this
+// turn is the first update's total minus its last. A resumed thread then reports only this turn.
+function recordTokenUsage(state, threadId, tokenUsage) {
+  if (!threadId || !tokenUsage?.total) {
+    return;
+  }
+  const total = tokenBreakdown(tokenUsage.total);
+  const existing = state.tokenUsageByThread.get(threadId);
+  const baseline = existing?.baseline ?? addBreakdowns(total, tokenBreakdown(tokenUsage.last, -1));
+  state.tokenUsageByThread.set(threadId, { baseline, total });
+}
+
+/** Tokens this turn used across the main thread and any subagent threads, or null if Codex sent none. */
+function summarizeTokenUsage(state) {
+  if (state.tokenUsageByThread.size === 0) {
+    return null;
+  }
+  let sum = tokenBreakdown(null);
+  for (const { baseline, total } of state.tokenUsageByThread.values()) {
+    sum = addBreakdowns(sum, addBreakdowns(total, tokenBreakdown(baseline, -1)));
+  }
+  for (const field of TOKEN_USAGE_FIELDS) {
+    sum[field] = Math.max(0, sum[field]);
+  }
+  return sum;
 }
 
 function clearCompletionTimer(state) {
@@ -627,6 +684,24 @@ function applyTurnNotification(state, message) {
       {
         const update = describeCompletedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
+      }
+      break;
+    case "thread/tokenUsage/updated":
+      recordTokenUsage(state, message.params.threadId ?? null, message.params.tokenUsage);
+      break;
+    case "model/rerouted":
+      if ((message.params.threadId ?? null) === state.threadId) {
+        state.modelReroute = {
+          fromModel: message.params.fromModel ?? null,
+          toModel: message.params.toModel ?? null,
+          reason: message.params.reason ?? null
+        };
+        emitProgress(
+          state.onProgress,
+          `Codex switched the model from ${message.params.fromModel} to ${message.params.toModel}${message.params.reason ? ` (${message.params.reason})` : ""}.`,
+          null,
+          { model: message.params.toModel ?? null }
+        );
       }
       break;
     case "error": {
@@ -861,6 +936,16 @@ async function resumeThread(client, threadId, cwd, options = {}) {
   return client.request("thread/resume", buildResumeParams(threadId, cwd, options));
 }
 
+async function readConfiguredReviewModel(client, cwd) {
+  try {
+    const response = await client.request("config/read", { includeLayers: false, cwd });
+    const model = response?.config?.review_model;
+    return typeof model === "string" && model.trim() ? model.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 function buildResultStatus(turnState) {
   return turnState.finalTurn?.status === "completed" ? 0 : 1;
 }
@@ -975,6 +1060,67 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   });
 }
 
+function normalizeRateLimitWindow(window) {
+  if (!window || typeof window !== "object") {
+    return null;
+  }
+  const usedPercent = Number(window.usedPercent);
+  if (!Number.isFinite(usedPercent)) {
+    return null;
+  }
+  return {
+    usedPercent,
+    windowMinutes: Number.isFinite(Number(window.windowDurationMins)) ? Number(window.windowDurationMins) : null,
+    resetsAt: Number.isFinite(Number(window.resetsAt)) ? Number(window.resetsAt) : null
+  };
+}
+
+function normalizeRateLimitSnapshot(snapshot, fallbackId = null) {
+  if (!snapshot || typeof snapshot !== "object") {
+    return null;
+  }
+  const credits = snapshot.credits && typeof snapshot.credits === "object" ? snapshot.credits : null;
+  return {
+    id: snapshot.limitId ?? fallbackId,
+    name: snapshot.limitName ?? null,
+    primary: normalizeRateLimitWindow(snapshot.primary),
+    secondary: normalizeRateLimitWindow(snapshot.secondary),
+    credits: credits
+      ? { hasCredits: Boolean(credits.hasCredits), unlimited: Boolean(credits.unlimited), balance: credits.balance ?? null }
+      : null,
+    reached: snapshot.rateLimitReachedType ?? null
+  };
+}
+
+/**
+ * The account's Codex usage limits from `account/rateLimits/read`, as
+ * `{ available: true, limits: [...] }`, or `{ available: false, detail }` when the server or account
+ * cannot report them (older Codex, API-key auth, other providers).
+ */
+async function readRateLimitsFromClient(client) {
+  try {
+    const response = await client.request("account/rateLimits/read", { excludeResetCreditDetails: true });
+    const byId =
+      response?.rateLimitsByLimitId && typeof response.rateLimitsByLimitId === "object"
+        ? Object.entries(response.rateLimitsByLimitId)
+            .map(([limitId, snapshot]) => normalizeRateLimitSnapshot(snapshot, limitId))
+            .filter(Boolean)
+        : [];
+    const limits = byId.length > 0 ? byId : [normalizeRateLimitSnapshot(response?.rateLimits)].filter(Boolean);
+    const withWindows = limits.filter((limit) => limit.primary || limit.secondary || limit.credits);
+    if (withWindows.length === 0) {
+      return { available: false, detail: "Codex did not report usage limits for this account." };
+    }
+    return {
+      available: true,
+      ordinaryUsageAllowed: typeof response?.ordinaryUsageAllowed === "boolean" ? response.ordinaryUsageAllowed : null,
+      limits: withWindows
+    };
+  } catch (error) {
+    return { available: false, detail: readableCodexErrorMessage(error) };
+  }
+}
+
 async function getCodexAuthStatusFromClient(client, cwd) {
   try {
     const accountResponse = await client.request("account/read", { refreshToken: false });
@@ -1053,7 +1199,11 @@ export async function getCodexAuthStatus(cwd, options = {}) {
       env: options.env,
       reuseExistingBroker: true
     });
-    return await getCodexAuthStatusFromClient(client, cwd);
+    const status = await getCodexAuthStatusFromClient(client, cwd);
+    if (options.includeRateLimits && status.loggedIn) {
+      return { ...status, rateLimits: await readRateLimitsFromClient(client) };
+    }
+    return status;
   } catch (error) {
     return buildAuthStatus({
       loggedIn: false,
@@ -1124,8 +1274,11 @@ export async function runAppServerReview(cwd, options = {}) {
       threadName: options.threadName
     });
     const sourceThreadId = thread.thread.id;
+    // Codex reviews with `review_model` when it is configured, else with the thread's model.
+    const reviewModel = (await readConfiguredReviewModel(client, cwd)) ?? thread.model ?? options.model ?? null;
     emitProgress(options.onProgress, `Thread ready (${sourceThreadId}).`, "starting", {
-      threadId: sourceThreadId
+      threadId: sourceThreadId,
+      model: reviewModel
     });
     const delivery = options.delivery ?? "inline";
 
@@ -1156,6 +1309,9 @@ export async function runAppServerReview(cwd, options = {}) {
       threadId: turnState.threadId,
       sourceThreadId,
       turnId: turnState.turnId,
+      model: turnState.modelReroute?.toModel ?? reviewModel,
+      effort: null,
+      tokenUsage: summarizeTokenUsage(turnState),
       reviewText: turnState.reviewText,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
@@ -1209,29 +1365,34 @@ export async function runAppServerTurn(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
-    let threadId;
+    let threadResponse;
 
     if (options.resumeThreadId) {
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
-      const response = await resumeThread(client, options.resumeThreadId, cwd, {
+      threadResponse = await resumeThread(client, options.resumeThreadId, cwd, {
         model: options.model,
         sandbox: options.sandbox,
         ephemeral: false
       });
-      threadId = response.thread.id;
     } else {
       emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
-      const response = await startThread(client, cwd, {
+      threadResponse = await startThread(client, cwd, {
         model: options.model,
         sandbox: options.sandbox,
         ephemeral: options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null
       });
-      threadId = response.thread.id;
     }
+    const threadId = threadResponse.thread.id;
+    // The thread reports the model and effort it resolved from the request and the user's config;
+    // an effort passed to turn/start overrides the thread's for this turn.
+    const model = threadResponse.model || options.model || null;
+    const effort = options.effort ?? threadResponse.reasoningEffort ?? null;
 
     emitProgress(options.onProgress, `Thread ready (${threadId}).`, "starting", {
-      threadId
+      threadId,
+      model,
+      effort
     });
 
     const prompt = options.prompt?.trim() || options.defaultPrompt || "";
@@ -1257,6 +1418,9 @@ export async function runAppServerTurn(cwd, options = {}) {
       status: buildResultStatus(turnState),
       threadId,
       turnId: turnState.turnId,
+      model: turnState.modelReroute?.toModel ?? model,
+      effort,
+      tokenUsage: summarizeTokenUsage(turnState),
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,

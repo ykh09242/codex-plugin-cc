@@ -201,11 +201,14 @@ Use it to:
 - check progress on background work
 - see the latest completed job
 - confirm whether a task is still running
+- see which model and reasoning effort a job ran with and how many tokens it used
+
+Each job lists `Model:` (the model Codex resolved for the run, including your `config.toml` default, or the model it switched to if Codex rerouted the run, plus the reasoning effort when you or your config set one) and, once it finishes, `Tokens:`. A resumed thread counts only the tokens of that run, not its earlier turns. For `/codex:review` the model is your `review_model` when you set one; Codex does not report the effort the built-in reviewer used, so none is shown.
 
 ### `/codex:result`
 
 Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
+When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`, and the model, effort and tokens of the run.
 
 Examples:
 
@@ -229,6 +232,7 @@ Examples:
 
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
+When you are logged in, it also shows how much of your Codex usage limits you have used and when each window resets. Accounts or Codex versions that do not report limits show them as not available.
 
 You can also use `/codex:setup` to manage the optional review gate.
 
