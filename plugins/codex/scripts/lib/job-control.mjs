@@ -3,7 +3,18 @@ import process from "node:process";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
 import { isProcessAlive } from "./process.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile, updateState, writeJobFile } from "./state.mjs";
+import {
+  getConfig,
+  listJobs,
+  listWorkspaceStates,
+  pinWorkspaceStateDir,
+  readJobFile,
+  removeWorkspaceState,
+  resolveJobFile,
+  resolveStateDir,
+  updateState,
+  writeJobFile
+} from "./state.mjs";
 import { appendLogLine, nowIso, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -138,7 +149,7 @@ function isProgressBlockTitle(line) {
 }
 
 export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_LINES) {
-  if (!logFile || !fs.existsSync(logFile)) {
+  if (!logFile || maxLines <= 0 || !fs.existsSync(logFile)) {
     return [];
   }
 
@@ -398,4 +409,111 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
   }
 
   throw new Error("No active Codex jobs to cancel.");
+}
+
+export const DEFAULT_MAX_ALL_WORKSPACE_JOBS = 20;
+
+/**
+ * Every workspace with plugin state, each pinned to the state directory it was found in so the
+ * job helpers below also reach checkouts that were moved or deleted.
+ */
+export function listKnownWorkspaces() {
+  const workspaces = listWorkspaceStates();
+  for (const workspace of workspaces) {
+    pinWorkspaceStateDir(workspace.workspaceRoot, workspace.stateDir);
+  }
+  return workspaces;
+}
+
+/** Jobs from every workspace, newest first, each tagged with its workspace. */
+export function buildAllWorkspacesSnapshot(options = {}) {
+  const maxJobs = options.maxJobs ?? DEFAULT_MAX_ALL_WORKSPACE_JOBS;
+  const workspaces = [];
+  const jobs = [];
+  for (const workspace of listKnownWorkspaces()) {
+    const workspaceJobs = reconcileStaleJobs(workspace.workspaceRoot);
+    if (workspaceJobs.length === 0) {
+      continue;
+    }
+    workspaces.push({
+      workspaceRoot: workspace.workspaceRoot,
+      exists: workspace.exists,
+      jobCount: workspaceJobs.length,
+      activeCount: workspaceJobs.filter((job) => isActiveStatus(job.status)).length
+    });
+    for (const job of workspaceJobs) {
+      jobs.push({ ...job, workspaceRoot: workspace.workspaceRoot, workspaceExists: workspace.exists });
+    }
+  }
+  const sorted = sortJobsNewestFirst(jobs);
+  return {
+    workspaces,
+    totalJobs: sorted.length,
+    jobs: (options.all ? sorted : sorted.slice(0, maxJobs)).map((job) => enrichJob(job, { maxProgressLines: 0 }))
+  };
+}
+
+/**
+ * The workspace other than `cwd`'s that holds the job `reference` names (an id or a unique id
+ * prefix), or null. Lets /codex:result, /codex:status and /codex:cancel take an id from any
+ * repository.
+ */
+export function findJobWorkspace(cwd, reference) {
+  if (!reference) {
+    return null;
+  }
+  const currentStateDir = resolveStateDir(cwd);
+  const exact = [];
+  const prefixed = [];
+  for (const workspace of listKnownWorkspaces()) {
+    if (workspace.stateDir === currentStateDir) {
+      continue;
+    }
+    for (const job of listJobs(workspace.workspaceRoot)) {
+      if (job.id === reference) {
+        exact.push(workspace);
+      } else if (job.id.startsWith(reference)) {
+        prefixed.push(workspace);
+      }
+    }
+  }
+  if (exact.length > 0) {
+    return exact[0];
+  }
+  if (prefixed.length > 1) {
+    throw new Error(`Job reference "${reference}" is ambiguous across workspaces. Use a longer job id.`);
+  }
+  return prefixed[0] ?? null;
+}
+
+/**
+ * Removes finished job records, their job files and logs from one workspace. Queued and running
+ * jobs are kept. With `jobId`, only that job (an id or unique prefix) is considered. A workspace
+ * whose folder no longer exists loses its whole state directory once no job is left in it.
+ */
+export function clearFinishedJobs(workspaceRoot, options = {}) {
+  const jobs = reconcileStaleJobs(workspaceRoot);
+  const selected = options.jobId ? [matchJobReference(jobs, options.jobId)] : jobs;
+  const removable = new Set(selected.filter((job) => !isActiveStatus(job.status)).map((job) => job.id));
+  const kept = selected.filter((job) => isActiveStatus(job.status));
+  const removed = [];
+  let remaining = [];
+  if (removable.size > 0) {
+    updateState(workspaceRoot, (state) => {
+      removed.push(...state.jobs.filter((job) => removable.has(job.id) && !isActiveStatus(job.status)));
+      const removedIds = new Set(removed.map((job) => job.id));
+      state.jobs = state.jobs.filter((job) => !removedIds.has(job.id));
+      remaining = state.jobs;
+    });
+  } else {
+    remaining = jobs;
+  }
+
+  let stateRemoved = false;
+  if (options.removeStateWhenEmpty && remaining.length === 0) {
+    removeWorkspaceState(workspaceRoot);
+    stateRemoved = true;
+  }
+
+  return { workspaceRoot, removed, kept, remaining, stateRemoved };
 }

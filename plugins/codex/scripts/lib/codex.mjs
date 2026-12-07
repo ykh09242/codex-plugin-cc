@@ -1434,6 +1434,36 @@ export async function runAppServerTurn(cwd, options = {}) {
   });
 }
 
+/**
+ * Archives Codex threads so they leave `codex resume`'s list (`codex unarchive` brings one back).
+ * Returns `{ archived: [threadId], failed: [{ threadId, detail }] }`; one failure does not stop
+ * the rest.
+ */
+export async function archiveCodexThreads(cwd, threadIds) {
+  const unique = [...new Set((threadIds ?? []).filter(Boolean))];
+  const outcome = { archived: [], failed: [] };
+  if (unique.length === 0) {
+    return outcome;
+  }
+  const availability = getCodexAvailability(cwd);
+  if (!availability.available) {
+    outcome.failed.push(...unique.map((threadId) => ({ threadId, detail: availability.detail })));
+    return outcome;
+  }
+  // A one-off app-server of its own: a shared broker may be busy with a running job's turn.
+  await withDirectAppServer(cwd, async (client) => {
+    for (const threadId of unique) {
+      try {
+        await client.request("thread/archive", { threadId });
+        outcome.archived.push(threadId);
+      } catch (error) {
+        outcome.failed.push({ threadId, detail: readableCodexErrorMessage(error) });
+      }
+    }
+  });
+  return outcome;
+}
+
 export async function findLatestTaskThread(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {

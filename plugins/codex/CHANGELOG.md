@@ -19,6 +19,10 @@
 - The rescue agent passes the task text on stdin through a quoted heredoc, so quotes, backticks and `$` reach Codex unchanged
 - Job records keep the model and reasoning effort Codex resolved for the run (the `review_model` for `/codex:review`, the new model after a reroute) and the tokens the run used; `/codex:status`, `/codex:result` and the `--json` payloads show them
 - `/codex:setup` shows the account's Codex usage limits and when they reset
+- `/codex:status --all-workspaces` lists jobs from every repository the plugin has run in, including folders that no longer exist
+- `/codex:status`, `/codex:result` and `/codex:cancel` find a job id recorded in another repository
+- New `/codex:clear` removes finished job records and logs for the current repository, one job, or every repository (`--all-workspaces`), and with `--archive-threads` archives the Codex threads of cleared rescue tasks
+- State files now record their workspace path
 
 ## 1.0.7
 

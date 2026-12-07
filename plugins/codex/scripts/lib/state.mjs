@@ -25,6 +25,10 @@ export const DEFAULT_STOP_REVIEW_MAX_BLOCKS = 3;
 // Re-entrancy depth per state file, so updateState can call saveState under the same lock.
 const heldLocks = new Map();
 
+// Workspace roots pinned to the state directory they were found in. Commands that act on another
+// workspace's jobs pin it first, so a checkout that was moved or deleted still finds its state.
+const pinnedStateDirs = new Map();
+
 function nowIso() {
   return new Date().toISOString();
 }
@@ -141,8 +145,23 @@ function defaultState() {
   };
 }
 
+export function resolveStateRoot() {
+  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
+  return pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
+}
+
+export function pinWorkspaceStateDir(workspaceRoot, stateDir) {
+  pinnedStateDirs.set(workspaceRoot, stateDir);
+}
+
 export function resolveStateDir(cwd) {
+  if (pinnedStateDirs.has(cwd)) {
+    return pinnedStateDirs.get(cwd);
+  }
   const workspaceRoot = resolveWorkspaceRoot(cwd);
+  if (pinnedStateDirs.has(workspaceRoot)) {
+    return pinnedStateDirs.get(workspaceRoot);
+  }
   let canonicalWorkspaceRoot = workspaceRoot;
   try {
     canonicalWorkspaceRoot = fs.realpathSync.native(workspaceRoot);
@@ -153,9 +172,56 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
-  return path.join(stateRoot, `${slug}-${hash}`);
+  return path.join(resolveStateRoot(), `${slug}-${hash}`);
+}
+
+/**
+ * Every workspace that has plugin state, as `{ stateDir, workspaceRoot, exists }`. The workspace
+ * root comes from the state file, or for older state files from the jobs recorded in it; state
+ * without either is skipped.
+ */
+export function listWorkspaceStates() {
+  const stateRoot = resolveStateRoot();
+  let entries = [];
+  try {
+    entries = fs.readdirSync(stateRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const workspaces = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const stateDir = path.join(stateRoot, entry.name);
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(stateDir, STATE_FILE_NAME), "utf8"));
+    } catch {
+      continue;
+    }
+    const jobs = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+    const workspaceRoot =
+      (typeof parsed?.workspaceRoot === "string" && parsed.workspaceRoot) ||
+      jobs.find((job) => typeof job?.workspaceRoot === "string" && job.workspaceRoot)?.workspaceRoot ||
+      null;
+    if (!workspaceRoot) {
+      continue;
+    }
+    workspaces.push({ stateDir, workspaceRoot, exists: fs.existsSync(workspaceRoot) });
+  }
+  return workspaces.sort((left, right) => left.workspaceRoot.localeCompare(right.workspaceRoot));
+}
+
+/** Deletes a workspace's whole state directory (jobs, logs, settings). */
+export function removeWorkspaceState(cwd) {
+  const stateDir = resolveStateDir(cwd);
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  for (const [workspaceRoot, pinned] of pinnedStateDirs) {
+    if (pinned === stateDir) {
+      pinnedStateDirs.delete(workspaceRoot);
+    }
+  }
 }
 
 export function resolveStateFile(cwd) {
@@ -214,6 +280,7 @@ function saveStateLocked(cwd, state) {
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextState = {
     version: STATE_VERSION,
+    workspaceRoot: state.workspaceRoot ?? resolveWorkspaceRoot(cwd),
     config: {
       ...defaultState().config,
       ...(state.config ?? {})
