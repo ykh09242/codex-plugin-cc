@@ -1,12 +1,91 @@
 import fs from "node:fs";
+import process from "node:process";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
-import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { isProcessAlive } from "./process.mjs";
+import { getConfig, listJobs, readJobFile, resolveJobFile, updateState, writeJobFile } from "./state.mjs";
+import { appendLogLine, nowIso, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
 export const DEFAULT_MAX_PROGRESS_LINES = 4;
+
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
+function isActiveStatus(status) {
+  return status === "queued" || status === "running";
+}
+
+function readJobFileOrNull(workspaceRoot, jobId) {
+  try {
+    const jobFile = resolveJobFile(workspaceRoot, jobId);
+    return fs.existsSync(jobFile) ? readJobFile(jobFile) : null;
+  } catch {
+    return null;
+  }
+}
+
+function describeLostJob(job) {
+  return `The Codex job process (pid ${job.pid}) exited before the job recorded a result, for example after a timeout, a crash, or a restart.`;
+}
+
+/**
+ * Marks queued or running jobs whose process is gone as failed, so a worker that crashed or a
+ * foreground run that Claude's Bash timeout killed does not stay "running" forever and block
+ * --resume. When the job file already holds a final status (the process died between writing
+ * the job file and the index), that status is kept instead.
+ */
+export function reconcileStaleJobs(workspaceRoot, options = {}) {
+  const isAlive = options.isAlive ?? isProcessAlive;
+  const jobs = listJobs(workspaceRoot);
+  const lost = jobs.filter(
+    (job) => isActiveStatus(job.status) && Number.isInteger(job.pid) && job.pid > 0 && job.pid !== process.pid && !isAlive(job.pid)
+  );
+  if (lost.length === 0) {
+    return jobs;
+  }
+
+  const lostPids = new Map(lost.map((job) => [job.id, job.pid]));
+  const updates = new Map();
+  updateState(workspaceRoot, (state) => {
+    const timestamp = nowIso();
+    for (const job of state.jobs) {
+      // Re-check under the lock: the job may have finished since the unlocked read.
+      if (!lostPids.has(job.id) || !isActiveStatus(job.status) || job.pid !== lostPids.get(job.id)) {
+        continue;
+      }
+      const stored = readJobFileOrNull(workspaceRoot, job.id);
+      const patch = TERMINAL_STATUSES.has(stored?.status)
+        ? {
+            status: stored.status,
+            phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
+            pid: null,
+            completedAt: stored.completedAt ?? timestamp,
+            ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {})
+          }
+        : {
+            status: "failed",
+            phase: "failed",
+            pid: null,
+            completedAt: timestamp,
+            errorMessage: describeLostJob(job)
+          };
+      Object.assign(job, patch, { updatedAt: timestamp });
+      updates.set(job.id, { job, patch, stored });
+    }
+  });
+
+  for (const { job, patch, stored } of updates.values()) {
+    if (stored && !TERMINAL_STATUSES.has(stored.status)) {
+      writeJobFile(workspaceRoot, job.id, { ...stored, ...patch });
+    }
+    if (patch.status === "failed" && !TERMINAL_STATUSES.has(stored?.status)) {
+      appendLogLine(job.logFile, patch.errorMessage);
+    }
+  }
+
+  return listJobs(workspaceRoot);
+}
 
 export function sortJobsNewestFirst(jobs) {
   return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
@@ -213,7 +292,7 @@ function matchJobReference(jobs, reference, predicate = () => true) {
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(reconcileStaleJobs(workspaceRoot), options));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -241,7 +320,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
@@ -255,7 +334,8 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  const allJobs = reconcileStaleJobs(workspaceRoot);
+  const jobs = sortJobsNewestFirst(reference ? allJobs : filterJobsForCurrentSession(allJobs));
   const selected = matchJobReference(
     jobs,
     reference,
@@ -280,13 +360,26 @@ export function resolveResultJob(cwd, reference) {
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   if (reference) {
-    const selected = matchJobReference(activeJobs, reference);
-    if (!selected) {
-      throw new Error(`No active job found for "${reference}".`);
+    const finished = activeJobs.some((job) => job.id === reference || job.id.startsWith(reference))
+      ? null
+      : jobs.find((job) => job.id === reference) ?? null;
+    if (finished) {
+      throw new Error(
+        `Job ${finished.id} is no longer running (${finished.status}). Run /codex:result ${finished.id} for its output.`
+      );
+    }
+    let selected;
+    try {
+      selected = matchJobReference(activeJobs, reference);
+    } catch (error) {
+      if (/ambiguous/.test(error.message)) {
+        throw error;
+      }
+      throw new Error(`No active job found for "${reference}". Run /codex:status to list known jobs.`);
     }
     return { workspaceRoot, job: selected };
   }

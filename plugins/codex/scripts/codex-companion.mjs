@@ -17,6 +17,7 @@ import {
     importExternalAgentSession,
     interruptAppServerTurn,
     parseStructuredOutput,
+    readableCodexErrorMessage,
     readOutputSchema,
     runAppServerReview,
     runAppServerTurn
@@ -29,7 +30,6 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
-  listJobs,
   setConfig,
   upsertJob,
   writeJobFile
@@ -38,6 +38,7 @@ import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
   readStoredJob,
+  reconcileStaleJobs,
   resolveCancelableJob,
   resolveResultJob,
   sortJobsNewestFirst
@@ -172,12 +173,25 @@ function shorten(text, limit = 96) {
   return `${normalized.slice(0, limit - 3).replace(/[\uD800-\uDBFF]$/, "")}...`;
 }
 
+// Skip lines with no letters or digits, such as the "{" that opens a JSON body.
 function firstMeaningfulLine(text, fallback) {
   const line = String(text ?? "")
     .split(/\r?\n/)
     .map((value) => value.trim())
-    .find(Boolean);
+    .find((value) => /[\p{L}\p{N}]/u.test(value));
   return line ?? fallback;
+}
+
+/** The reason a Codex run failed, as one readable line, or null when it succeeded. */
+function describeRunFailure(result, fallback) {
+  if (result.status === 0) {
+    return null;
+  }
+  return (
+    readableCodexErrorMessage(result.error) ||
+    firstMeaningfulLine(result.stderr, null) ||
+    `${fallback} ended with status ${result.turn?.status ?? "failed"}.`
+  );
 }
 
 async function buildSetupReport(cwd, actionsTaken = []) {
@@ -337,7 +351,7 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const sessionId = getCurrentClaudeSessionId();
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
+  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
   const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
   if (activeTask) {
@@ -394,13 +408,15 @@ async function executeReviewRun(request) {
       { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary }
     );
 
+    const errorMessage = describeRunFailure(result, `Codex ${reviewName}`);
     return {
       exitStatus: result.status,
       threadId: result.threadId,
       turnId: result.turnId,
       payload,
       rendered,
-      summary: firstMeaningfulLine(result.reviewText, `${reviewName} completed.`),
+      errorMessage,
+      summary: errorMessage ? shorten(errorMessage) : firstMeaningfulLine(result.reviewText, `${reviewName} completed.`),
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
       targetLabel: target.label
@@ -416,9 +432,10 @@ async function executeReviewRun(request) {
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
     onProgress: request.onProgress
   });
+  const errorMessage = describeRunFailure(result, `Codex ${reviewName}`);
   const parsed = parseStructuredOutput(result.finalMessage, {
     status: result.status,
-    failureMessage: result.error?.message ?? result.stderr
+    failureMessage: errorMessage ?? result.stderr
   });
   const payload = {
     review: reviewName,
@@ -451,7 +468,10 @@ async function executeReviewRun(request) {
       targetLabel: context.target.label,
       reasoningSummary: result.reasoningSummary
     }),
-    summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
+    errorMessage,
+    summary: errorMessage
+      ? shorten(errorMessage)
+      : parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
@@ -496,7 +516,8 @@ async function executeTaskRun(request) {
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
-  const failureMessage = result.error?.message ?? result.stderr ?? "";
+  const errorMessage = describeRunFailure(result, taskMetadata.title);
+  const failureMessage = errorMessage ?? result.stderr ?? "";
   const rendered = renderTaskResult(
     {
       rawOutput,
@@ -523,7 +544,10 @@ async function executeTaskRun(request) {
     turnId: result.turnId,
     payload,
     rendered,
-    summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
+    errorMessage,
+    summary: errorMessage
+      ? shorten(errorMessage)
+      : shorten(firstMeaningfulLine(rawOutput, `${taskMetadata.title} finished.`), 160),
     jobTitle: taskMetadata.title,
     jobClass: "task",
     write: Boolean(request.write)
@@ -940,7 +964,7 @@ function handleTaskResumeCandidate(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentClaudeSessionId();
-  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
+  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)));
   const candidate = findLatestResumableTaskJob(jobs);
 
   const payload = {

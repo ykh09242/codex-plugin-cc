@@ -629,6 +629,27 @@ rl.on("line", (line) => {
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
+	        } else if (BEHAVIOR === "turn-fails-with-error") {
+	          const turnError = {
+	            message: 'unexpected status 400 Bad Request: {\\n  "error": {\\n    "message": "Unsupported value: ultra is not supported with this model.",\\n    "type": "invalid_request_error"\\n  }\\n}',
+	            codexErrorInfo: null,
+	            additionalDetails: null
+	          };
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          send({ method: "error", params: { threadId: thread.id, turnId, willRetry: false, error: turnError } });
+	          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "failed", turnError) } });
+	        } else if (BEHAVIOR === "retry-then-complete") {
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          send({
+	            method: "error",
+	            params: {
+	              threadId: thread.id,
+	              turnId,
+	              willRetry: true,
+	              error: { message: "stream disconnected before completion; retrying 1/5", codexErrorInfo: null, additionalDetails: null }
+	            }
+	          });
+	          emitTurnCompleted(thread.id, turnId, items);
 	        } else {
 	          emitTurnCompleted(thread.id, turnId, items);
 	        }

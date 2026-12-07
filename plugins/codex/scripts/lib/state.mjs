@@ -2,18 +2,127 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import process from "node:process";
 
+import { isProcessAlive } from "./process.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "codex-companion");
 const STATE_FILE_NAME = "state.json";
+const LOCK_FILE_NAME = "state.lock";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
+const LOCK_WAIT_MS = 5000;
+const LOCK_RETRY_MS = 15;
+const LOCK_STALE_MS = 30000;
+const RENAME_RETRIES = 5;
+
+// Re-entrancy depth per state file, so updateState can call saveState under the same lock.
+const heldLocks = new Map();
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Writes through a temp file and a rename, so a reader never sees a half-written file. Several
+ * companion processes (background workers, status, hooks) read these files while others write.
+ */
+export function writeFileAtomic(filePath, content) {
+  const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  fs.writeFileSync(tempPath, content, "utf8");
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(tempPath, filePath);
+      return;
+    } catch (error) {
+      // Windows refuses to replace a file another process has open; that clears quickly.
+      const retryable = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY";
+      if (!retryable || attempt >= RENAME_RETRIES) {
+        fs.rmSync(tempPath, { force: true });
+        throw error;
+      }
+      sleepSync(LOCK_RETRY_MS * (attempt + 1));
+    }
+  }
+}
+
+function lockIsStale(lockPath) {
+  try {
+    const stat = fs.statSync(lockPath);
+    if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+      return true;
+    }
+    const owner = Number.parseInt(fs.readFileSync(lockPath, "utf8"), 10);
+    return Number.isInteger(owner) && owner !== process.pid && !isProcessAlive(owner);
+  } catch {
+    // The lock vanished between the failed create and this check; just retry.
+    return false;
+  }
+}
+
+function acquireLock(lockPath) {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(fd, String(process.pid));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (error) {
+      if (error?.code !== "EEXIST") {
+        return false;
+      }
+    }
+    if (lockIsStale(lockPath)) {
+      fs.rmSync(lockPath, { force: true });
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      // Never wedge a command on a lock: fall back to the unlocked read-modify-write.
+      return false;
+    }
+    sleepSync(LOCK_RETRY_MS);
+  }
+}
+
+/**
+ * Serializes read-modify-write cycles on one workspace's state across processes. Without it, a
+ * background worker's progress update and a foreground command could each read the same state and
+ * the later write would drop the other's change.
+ */
+export function withStateLock(cwd, fn) {
+  ensureStateDir(cwd);
+  const lockPath = path.join(resolveStateDir(cwd), LOCK_FILE_NAME);
+  const depth = heldLocks.get(lockPath) ?? 0;
+  if (depth > 0) {
+    heldLocks.set(lockPath, depth + 1);
+    try {
+      return fn();
+    } finally {
+      heldLocks.set(lockPath, heldLocks.get(lockPath) - 1);
+    }
+  }
+
+  const acquired = acquireLock(lockPath);
+  heldLocks.set(lockPath, 1);
+  try {
+    return fn();
+  } finally {
+    heldLocks.delete(lockPath);
+    if (acquired) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
 }
 
 function defaultState() {
@@ -90,6 +199,10 @@ function removeFileIfExists(filePath) {
 }
 
 export function saveState(cwd, state) {
+  return withStateLock(cwd, () => saveStateLocked(cwd, state));
+}
+
+function saveStateLocked(cwd, state) {
   const previousJobs = loadState(cwd).jobs;
   ensureStateDir(cwd);
   const nextJobs = pruneJobs(state.jobs ?? []);
@@ -111,14 +224,16 @@ export function saveState(cwd, state) {
     removeFileIfExists(job.logFile);
   }
 
-  fs.writeFileSync(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
+  writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
   return nextState;
 }
 
 export function updateState(cwd, mutate) {
-  const state = loadState(cwd);
-  mutate(state);
-  return saveState(cwd, state);
+  return withStateLock(cwd, () => {
+    const state = loadState(cwd);
+    mutate(state);
+    return saveStateLocked(cwd, state);
+  });
 }
 
 export function generateJobId(prefix = "job") {
@@ -166,7 +281,7 @@ export function getConfig(cwd) {
 export function writeJobFile(cwd, jobId, payload) {
   ensureStateDir(cwd);
   const jobFile = resolveJobFile(cwd, jobId);
-  fs.writeFileSync(jobFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`);
   return jobFile;
 }
 

@@ -2532,3 +2532,203 @@ test("task keeps -m in free-form prompt text instead of treating it as --model",
   assert.equal(fakeState.lastTurnStart.model, null);
   assert.equal(fakeState.lastTurnStart.prompt, "run python -m pytest and fix failures");
 });
+
+function deadPid() {
+  const finished = run("node", ["-e", "process.stdout.write(String(process.pid))"], {});
+  return Number(finished.stdout);
+}
+
+function writeStateWithJobs(workspace, jobs, jobFiles = {}) {
+  const jobsDir = path.join(resolveStateDir(workspace), "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  for (const [jobId, payload] of Object.entries(jobFiles)) {
+    fs.writeFileSync(path.join(jobsDir, `${jobId}.json`), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  }
+  fs.writeFileSync(
+    path.join(resolveStateDir(workspace), "state.json"),
+    `${JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs }, null, 2)}\n`,
+    "utf8"
+  );
+}
+
+test("status marks a job whose process is gone as failed instead of leaving it running", () => {
+  const workspace = makeTempDir();
+  const pid = deadPid();
+  const stateDir = resolveStateDir(workspace);
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const logFile = path.join(jobsDir, "task-lost.log");
+  fs.writeFileSync(logFile, "[2026-03-18T15:30:00.000Z] Starting Codex Task.\n", "utf8");
+  writeStateWithJobs(
+    workspace,
+    [
+      {
+        id: "task-lost",
+        status: "running",
+        phase: "investigating",
+        title: "Codex Task",
+        jobClass: "task",
+        summary: "Investigate flaky test",
+        threadId: "thr_lost",
+        pid,
+        logFile,
+        createdAt: "2026-03-18T15:30:00.000Z",
+        startedAt: "2026-03-18T15:30:01.000Z",
+        updatedAt: "2026-03-18T15:30:02.000Z"
+      }
+    ],
+    { "task-lost": { id: "task-lost", status: "running", title: "Codex Task", pid, logFile } }
+  );
+
+  const status = run("node", [SCRIPT, "status", "--json"], { cwd: workspace });
+  assert.equal(status.status, 0, status.stderr);
+  const report = JSON.parse(status.stdout);
+  assert.deepEqual(report.running, []);
+  assert.equal(report.latestFinished.id, "task-lost");
+  assert.equal(report.latestFinished.status, "failed");
+  assert.match(report.latestFinished.errorMessage, new RegExp(`pid ${pid}\\) exited before the job recorded a result`));
+
+  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  assert.equal(state.jobs[0].status, "failed");
+  assert.equal(state.jobs[0].pid, null);
+  const stored = JSON.parse(fs.readFileSync(path.join(jobsDir, "task-lost.json"), "utf8"));
+  assert.equal(stored.status, "failed");
+  assert.match(fs.readFileSync(logFile, "utf8"), /exited before the job recorded a result/);
+
+  const text = run("node", [SCRIPT, "status"], { cwd: workspace });
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /Error: The Codex job process \(pid \d+\) exited before the job recorded a result/);
+
+  const result = run("node", [SCRIPT, "result", "task-lost"], { cwd: workspace });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /exited before the job recorded a result/);
+
+  const cancel = run("node", [SCRIPT, "cancel", "task-lost"], { cwd: workspace });
+  assert.equal(cancel.status, 1);
+  assert.match(cancel.stderr, /Job task-lost is no longer running \(failed\)/);
+});
+
+test("a lost job keeps the final status its job file already recorded", () => {
+  const workspace = makeTempDir();
+  const pid = deadPid();
+  writeStateWithJobs(
+    workspace,
+    [
+      {
+        id: "review-finished",
+        status: "running",
+        title: "Codex Review",
+        jobClass: "review",
+        pid,
+        updatedAt: "2026-03-18T15:30:02.000Z"
+      }
+    ],
+    {
+      "review-finished": {
+        id: "review-finished",
+        status: "completed",
+        phase: "done",
+        completedAt: "2026-03-18T15:31:00.000Z",
+        rendered: "# Codex Review\n\nNo material issues found.\n"
+      }
+    }
+  );
+
+  const status = run("node", [SCRIPT, "status", "review-finished", "--json"], { cwd: workspace });
+  assert.equal(status.status, 0, status.stderr);
+  const snapshot = JSON.parse(status.stdout);
+  assert.equal(snapshot.job.status, "completed");
+  assert.equal(snapshot.job.completedAt, "2026-03-18T15:31:00.000Z");
+  assert.equal(snapshot.job.errorMessage, undefined);
+});
+
+test("task --resume-last continues the thread of a task whose worker died", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const firstRun = run("node", [SCRIPT, "task", "initial task", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(firstRun.status, 0, firstRun.stderr);
+  const { threadId } = JSON.parse(firstRun.stdout);
+
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  const pid = deadPid();
+  Object.assign(state.jobs[0], { status: "running", phase: "investigating", pid, completedAt: null });
+  fs.writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  const jobFile = path.join(resolveStateDir(repo), "jobs", `${state.jobs[0].id}.json`);
+  const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+  fs.writeFileSync(jobFile, `${JSON.stringify({ ...stored, status: "running", phase: "investigating", pid }, null, 2)}\n`, "utf8");
+
+  const candidate = run("node", [SCRIPT, "task-resume-candidate", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(candidate.status, 0, candidate.stderr);
+  const payload = JSON.parse(candidate.stdout);
+  assert.equal(payload.available, true);
+  assert.equal(payload.candidate.status, "failed");
+  assert.equal(payload.candidate.threadId, threadId);
+
+  const resume = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(resume.status, 0, resume.stderr);
+  assert.equal(resume.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
+});
+
+test("a task whose turn fails on the Codex side stores the readable reason", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "turn-fails-with-error");
+  initGitRepo(repo);
+
+  const task = run("node", [SCRIPT, "task", "investigate the flaky test"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(task.status, 1);
+  assert.equal(
+    task.stdout,
+    "unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model.\n"
+  );
+  assert.match(task.stderr, /\[codex\] Codex error: unexpected status 400 Bad Request: Unsupported value: ultra/);
+
+  const status = run("node", [SCRIPT, "status", "--json"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(status.status, 0, status.stderr);
+  const job = JSON.parse(status.stdout).latestFinished;
+  assert.equal(job.status, "failed");
+  assert.equal(job.summary, "unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model.");
+  assert.equal(job.errorMessage, "unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model.");
+
+  const text = run("node", [SCRIPT, "status"], { cwd: repo, env: buildEnv(binDir) });
+  assert.match(text.stdout, /Error: unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model\./);
+});
+
+test("an error Codex will retry does not mark the task as failed", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "retry-then-complete");
+  initGitRepo(repo);
+
+  const task = run("node", [SCRIPT, "task", "investigate the flaky test"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(task.status, 0, task.stderr);
+  assert.match(task.stderr, /Codex is retrying after an error: stream disconnected before completion/);
+  assert.doesNotMatch(task.stderr, /Codex error:/);
+
+  const status = run("node", [SCRIPT, "status", "--json"], { cwd: repo, env: buildEnv(binDir) });
+  const job = JSON.parse(status.stdout).latestFinished;
+  assert.equal(job.status, "completed");
+  assert.equal(job.errorMessage, undefined);
+});

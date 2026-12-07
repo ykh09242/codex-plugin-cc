@@ -99,6 +99,33 @@ function shorten(text, limit = 72) {
   return `${normalized.slice(0, limit - 3).replace(/[\uD800-\uDBFF]$/, "")}...`;
 }
 
+/**
+ * Turns a Codex error into one readable line. Codex often passes the provider's HTTP body
+ * through as pretty-printed JSON (`unexpected status 400 ...: {\n "error": {...}}`), whose first
+ * line is just "{", so pull the nested message out when there is one.
+ */
+export function readableCodexErrorMessage(error) {
+  const raw = typeof error === "string" ? error : error?.message;
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    return "";
+  }
+  const braceIndex = text.indexOf("{");
+  if (braceIndex !== -1) {
+    try {
+      const parsed = JSON.parse(text.slice(braceIndex));
+      const nested = parsed?.error?.message ?? parsed?.message ?? parsed?.detail ?? parsed?.error;
+      if (typeof nested === "string" && nested.trim()) {
+        const prefix = text.slice(0, braceIndex).trim().replace(/[:\s]+$/, "");
+        return prefix ? `${prefix}: ${nested.trim()}` : nested.trim();
+      }
+    } catch {
+      // Not JSON after all; fall through to the collapsed text.
+    }
+  }
+  return text.replace(/\s+/g, " ");
+}
+
 function looksLikeVerificationCommand(command) {
   return /\b(test|tests|lint|build|typecheck|type-check|check|verify|validate|pytest|jest|vitest|cargo test|npm test|pnpm test|yarn test|go test|mvn test|gradle test|tsc|eslint|ruff)\b/i.test(
     command
@@ -546,15 +573,25 @@ function applyTurnNotification(state, message) {
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
       }
       break;
-    case "error":
+    case "error": {
+      const detail = shorten(readableCodexErrorMessage(message.params.error), 160);
+      if (message.params.willRetry) {
+        // Codex retries these itself (e.g. a dropped stream); the turn is not failed yet.
+        emitProgress(state.onProgress, `Codex is retrying after an error: ${detail}`);
+        break;
+      }
       state.error = message.params.error;
-      emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+      emitProgress(state.onProgress, `Codex error: ${detail}`, "failed");
       break;
+    }
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.delete(message.params.threadId);
         scheduleInferredCompletion(state);
         break;
+      }
+      if (message.params.turn?.error && !state.error) {
+        state.error = message.params.turn.error;
       }
       emitProgress(
         state.onProgress,

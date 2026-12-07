@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- Serialize state updates with a per-workspace lock and write state and job files atomically, so concurrent jobs no longer drop each other's updates
+- Mark queued or running jobs whose process is gone as failed, so a crashed worker or a foreground run killed by a timeout no longer stays "running" and blocks `--resume`
+- Store and show the reason a Codex turn failed instead of a `{` summary, and stop marking jobs failed while Codex retries a transient error
+
+## 1.0.7
+
+- Stop the SessionStart hook from appending duplicate exports to `CLAUDE_ENV_FILE`, which made Bash fail with E2BIG in long sessions
+- Don't split a surrogate pair (such as an emoji) when shortening thread names, which left tasks stuck at "Starting Codex task thread."
+- Finish tasks whose `turn/start` response omits the turn id
+- Don't crash when a file change start event omits its changes
+- Signal the pid when the process-group kill fails with ESRCH, so `/codex:cancel` reaches foreground jobs
+- Accept the `max` and `ultra` reasoning efforts
+- Resolve model aliases such as `spark` on `review` and `adversarial-review`
+- Keep apostrophes in prompt text from swallowing later flags, and keep `=` inside `--key=value` values
+- Stop free-form prompt text such as `python -m pytest` from selecting the model through `-m`
+- Keep non-ASCII file names and the first status column in review context
+- Never inline the target of an untracked symlink in review context
+- Report `status --wait` timeouts instead of looking successful
+- Leave Stop-hook headroom so a timed-out review gate can still report
+- Retry stdin reads on EAGAIN instead of failing hooks
+- Bound hung broker connects instead of waiting forever
+- Drop the stale `BashOutput` reference from command docs
+- Run `taskkill` without a shell on Windows so Git Bash does not mangle its switches
+- Name Codex task threads after the `<task>` block of a structured prompt
+
 ## 1.0.6
 
 - Run git commands without a shell so repository-derived arguments are never shell-expanded, including on Windows (#447)
