@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -7,6 +8,9 @@ import { formatCommandFailure, runCommand, runCommandChecked } from "./process.m
 const MAX_UNTRACKED_BYTES = 24 * 1024;
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
+const FINGERPRINT_MAX_STAT_PATHS = 5000;
+const FINGERPRINT_MAX_BUFFER = 64 * 1024 * 1024;
+const FINGERPRINT_MAX_HASHED_FILE_BYTES = 2 * 1024 * 1024;
 
 // Print non-ASCII paths as they are; with the default core.quotePath, git shows café.js as
 // "caf\303\251.js", which neither matches the file on disk nor reads well in a prompt.
@@ -362,4 +366,65 @@ export function collectReviewContext(cwd, target, options = {}) {
     collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff }),
     ...details
   };
+}
+
+function describePathForFingerprint(root, relativePath) {
+  const absolutePath = path.join(root, relativePath);
+  try {
+    const stat = fs.lstatSync(absolutePath);
+    if (stat.isSymbolicLink()) {
+      return `link:${fs.readlinkSync(absolutePath)}`;
+    }
+    if (stat.isFile() && stat.size <= FINGERPRINT_MAX_HASHED_FILE_BYTES) {
+      // Hash small files: an mtime alone can miss two same-size edits within the clock's resolution.
+      return `file:${createHash("sha256").update(fs.readFileSync(absolutePath)).digest("hex")}`;
+    }
+    return `stat:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/**
+ * A cheap identity for "what the working tree looks like now": HEAD, the index, the status, and
+ * the content of every changed or untracked path (size and mtime for files over 2 MB). It changes
+ * when a file is edited, staged, committed or created, so the stop gate can tell whether anything
+ * happened since its last review. Returns null outside a Git repository or when Git fails.
+ */
+export function getWorkingTreeFingerprint(cwd) {
+  const top = git(cwd, ["rev-parse", "--show-toplevel"]);
+  if (top.error || top.status !== 0) {
+    return null;
+  }
+  const root = top.stdout.trim();
+  const head = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  const index = git(root, ["diff", "--cached", "--raw", "-z", "--no-ext-diff"], { maxBuffer: FINGERPRINT_MAX_BUFFER });
+  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+    maxBuffer: FINGERPRINT_MAX_BUFFER
+  });
+  if (index.error || index.status !== 0 || status.error || status.status !== 0) {
+    return null;
+  }
+
+  const hash = createHash("sha256");
+  hash.update(`head\0${head.status === 0 ? head.stdout.trim() : "unborn"}\0`);
+  hash.update(`index\0${index.stdout}\0`);
+  hash.update(`status\0${status.stdout}\0`);
+
+  // -z status entries are "XY path"; a rename or copy is followed by its original path.
+  const entries = status.stdout.split("\0").filter(Boolean);
+  const paths = [];
+  for (let position = 0; position < entries.length; position += 1) {
+    const entry = entries[position];
+    paths.push(entry.slice(3));
+    if (entry[0] === "R" || entry[0] === "C") {
+      position += 1;
+    }
+  }
+  if (paths.length <= FINGERPRINT_MAX_STAT_PATHS) {
+    for (const relativePath of paths) {
+      hash.update(`${relativePath}\0${describePathForFingerprint(root, relativePath)}\0`);
+    }
+  }
+  return hash.digest("hex");
 }

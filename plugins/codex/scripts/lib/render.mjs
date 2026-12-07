@@ -177,6 +177,19 @@ function appendReasoningSection(lines, reasoningSummary) {
   }
 }
 
+function formatReviewGate(report) {
+  if (!report.reviewGateEnabled) {
+    return "disabled";
+  }
+  const gate = report.reviewGate ?? {};
+  const details = [
+    `model ${gate.model ?? "default"}`,
+    `effort ${gate.effort ?? "default"}`,
+    Number.isInteger(gate.maxBlocks) && gate.maxBlocks === 0 ? "no block cap" : `allows the stop after ${gate.maxBlocks ?? 3} blocks in a row`
+  ];
+  return `enabled (${details.join(", ")})`;
+}
+
 export function renderSetupReport(report) {
   const lines = [
     "# Codex Setup",
@@ -189,7 +202,7 @@ export function renderSetupReport(report) {
     `- codex: ${report.codex.detail}`,
     `- auth: ${report.auth.detail}`,
     `- session runtime: ${report.sessionRuntime.label}`,
-    `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
+    `- review gate: ${formatReviewGate(report)}`,
     ""
   ];
 

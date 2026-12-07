@@ -233,6 +233,19 @@ You can also use `/codex:setup` to manage the optional review gate.
 
 When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted Codex review based on Claude's response. If that review finds issues, the stop is blocked so Claude can address them first.
 
+The gate setting belongs to the repository, so every git worktree of it shares the same setting.
+
+To keep the loop and its usage in check:
+
+- If nothing in the working tree changed since the gate's last review in this session (no edits, staging or commits), the stop is allowed without calling Codex.
+- After 3 blocks in a row, the next stop is allowed with a warning that names the unresolved finding. Change the cap with `--review-gate-max-blocks <n>`, or turn it off with `0`.
+- Pin the model and reasoning effort the gate reviews with, without changing your Codex defaults:
+
+```bash
+/codex:setup --review-gate-model gpt-5.4-mini --review-gate-effort medium
+/codex:setup --review-gate-model default --review-gate-effort default
+```
+
 > [!WARNING]
 > The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
 

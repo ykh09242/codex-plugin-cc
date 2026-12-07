@@ -5,6 +5,11 @@
 - Serialize state updates with a per-workspace lock and write state and job files atomically, so concurrent jobs no longer drop each other's updates
 - Mark queued or running jobs whose process is gone as failed, so a crashed worker or a foreground run killed by a timeout no longer stays "running" and blocks `--resume`
 - Store and show the reason a Codex turn failed instead of a `{` summary, and stop marking jobs failed while Codex retries a transient error
+- Review gate: allow the stop without calling Codex when nothing in the working tree changed since the gate's last review
+- Review gate: allow the stop with a warning after 3 blocks in a row (`--review-gate-max-blocks <n>`, `0` for no cap)
+- Review gate: pin its model and reasoning effort with `--review-gate-model` and `--review-gate-effort`
+- Review gate: share the setting across every git worktree of a repository
+- Review gate: pass the review prompt to Codex through a file instead of one long command-line argument
 
 ## 1.0.7
 

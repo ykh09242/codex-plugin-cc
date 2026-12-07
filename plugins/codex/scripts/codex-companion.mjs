@@ -30,6 +30,7 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
+  resolveConfigRoot,
   setConfig,
   upsertJob,
   writeJobFile
@@ -77,7 +78,7 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
+      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
@@ -222,14 +223,32 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     auth: authStatus,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
+    reviewGate: {
+      enabled: Boolean(config.stopReviewGate),
+      model: config.stopReviewModel ?? null,
+      effort: config.stopReviewEffort ?? null,
+      maxBlocks: config.stopReviewMaxBlocks
+    },
     actionsTaken,
     nextSteps
   };
 }
 
+function isDefaultKeyword(value) {
+  return ["default", "none", "unset"].includes(String(value ?? "").trim().toLowerCase());
+}
+
+function parseMaxBlocks(value) {
+  const text = String(value ?? "").trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`Invalid --review-gate-max-blocks "${value}". Use a whole number; 0 turns the cap off.`);
+  }
+  return Number(text);
+}
+
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
+    valueOptions: ["cwd", "review-gate-model", "review-gate-effort", "review-gate-max-blocks"],
     booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
   });
 
@@ -238,15 +257,53 @@ async function handleSetup(argv) {
   }
 
   const cwd = resolveCommandCwd(options);
-  const workspaceRoot = resolveCommandWorkspace(options);
+  const configRoot = resolveConfigRoot(cwd);
+  const scope =
+    configRoot === resolveCommandWorkspace(options)
+      ? configRoot
+      : `${configRoot} (shared by every worktree of this repository)`;
   const actionsTaken = [];
 
+  // Validate every value before writing any of them.
+  const gateModel =
+    options["review-gate-model"] === undefined
+      ? undefined
+      : isDefaultKeyword(options["review-gate-model"])
+        ? null
+        : normalizeRequestedModel(options["review-gate-model"]);
+  const gateEffort =
+    options["review-gate-effort"] === undefined
+      ? undefined
+      : isDefaultKeyword(options["review-gate-effort"])
+        ? null
+        : normalizeReasoningEffort(options["review-gate-effort"]);
+  const maxBlocks =
+    options["review-gate-max-blocks"] === undefined ? undefined : parseMaxBlocks(options["review-gate-max-blocks"]);
+
   if (options["enable-review-gate"]) {
-    setConfig(workspaceRoot, "stopReviewGate", true);
-    actionsTaken.push(`Enabled the stop-time review gate for ${workspaceRoot}.`);
+    setConfig(configRoot, "stopReviewGate", true);
+    actionsTaken.push(`Enabled the stop-time review gate for ${scope}.`);
   } else if (options["disable-review-gate"]) {
-    setConfig(workspaceRoot, "stopReviewGate", false);
-    actionsTaken.push(`Disabled the stop-time review gate for ${workspaceRoot}.`);
+    setConfig(configRoot, "stopReviewGate", false);
+    actionsTaken.push(`Disabled the stop-time review gate for ${scope}.`);
+  }
+  if (gateModel !== undefined) {
+    setConfig(configRoot, "stopReviewModel", gateModel);
+    actionsTaken.push(gateModel ? `The review gate now reviews with ${gateModel}.` : "The review gate now uses the Codex default model.");
+  }
+  if (gateEffort !== undefined) {
+    setConfig(configRoot, "stopReviewEffort", gateEffort);
+    actionsTaken.push(
+      gateEffort ? `The review gate now reviews with ${gateEffort} reasoning effort.` : "The review gate now uses the Codex default reasoning effort."
+    );
+  }
+  if (maxBlocks !== undefined) {
+    setConfig(configRoot, "stopReviewMaxBlocks", maxBlocks);
+    actionsTaken.push(
+      maxBlocks > 0
+        ? `The review gate now lets Claude stop after ${maxBlocks} block(s) in a row.`
+        : "The review gate now blocks without a cap."
+    );
   }
 
   const finalReport = await buildSetupReport(cwd, actionsTaken);

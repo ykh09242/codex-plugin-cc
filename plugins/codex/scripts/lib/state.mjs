@@ -4,13 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { isProcessAlive } from "./process.mjs";
+import { isProcessAlive, runCommand } from "./process.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "codex-companion");
 const STATE_FILE_NAME = "state.json";
+const STOP_GATE_FILE_NAME = "stop-gate.json";
 const LOCK_FILE_NAME = "state.lock";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
@@ -18,6 +19,8 @@ const LOCK_WAIT_MS = 5000;
 const LOCK_RETRY_MS = 15;
 const LOCK_STALE_MS = 30000;
 const RENAME_RETRIES = 5;
+const MAX_STOP_GATE_SESSIONS = 20;
+export const DEFAULT_STOP_REVIEW_MAX_BLOCKS = 3;
 
 // Re-entrancy depth per state file, so updateState can call saveState under the same lock.
 const heldLocks = new Map();
@@ -129,7 +132,10 @@ function defaultState() {
   return {
     version: STATE_VERSION,
     config: {
-      stopReviewGate: false
+      stopReviewGate: false,
+      stopReviewModel: null,
+      stopReviewEffort: null,
+      stopReviewMaxBlocks: DEFAULT_STOP_REVIEW_MAX_BLOCKS
     },
     jobs: []
   };
@@ -265,8 +271,27 @@ export function listJobs(cwd) {
   return loadState(cwd).jobs;
 }
 
+/**
+ * Settings follow the repository, not the checkout: every linked worktree reads and writes the
+ * main worktree's config, so a review gate enabled in the repository also guards a new worktree.
+ * Jobs stay per worktree. Bare repositories and submodules keep their own config.
+ */
+export function resolveConfigRoot(cwd) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const result = runCommand("git", ["rev-parse", "--git-common-dir"], { cwd: workspaceRoot, shell: false });
+  if (result.error || result.status !== 0) {
+    return workspaceRoot;
+  }
+  const commonDir = path.resolve(workspaceRoot, result.stdout.trim());
+  if (path.basename(commonDir) !== ".git") {
+    return workspaceRoot;
+  }
+  const primaryRoot = path.dirname(commonDir);
+  return fs.existsSync(primaryRoot) ? primaryRoot : workspaceRoot;
+}
+
 export function setConfig(cwd, key, value) {
-  return updateState(cwd, (state) => {
+  return updateState(resolveConfigRoot(cwd), (state) => {
     state.config = {
       ...state.config,
       [key]: value
@@ -275,7 +300,37 @@ export function setConfig(cwd, key, value) {
 }
 
 export function getConfig(cwd) {
-  return loadState(cwd).config;
+  return loadState(resolveConfigRoot(cwd)).config;
+}
+
+function resolveStopGateFile(cwd) {
+  return path.join(resolveStateDir(cwd), STOP_GATE_FILE_NAME);
+}
+
+function loadStopGateSessions(cwd) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolveStopGateFile(cwd), "utf8"));
+    return parsed?.sessions && typeof parsed.sessions === "object" ? parsed.sessions : {};
+  } catch {
+    return {};
+  }
+}
+
+/** What the stop gate remembers about one Claude session in this worktree. */
+export function getStopGateSession(cwd, sessionKey) {
+  return loadStopGateSessions(cwd)[sessionKey] ?? {};
+}
+
+export function updateStopGateSession(cwd, sessionKey, patch) {
+  return withStateLock(cwd, () => {
+    const sessions = loadStopGateSessions(cwd);
+    sessions[sessionKey] = { ...(sessions[sessionKey] ?? {}), ...patch, updatedAt: nowIso() };
+    const kept = Object.entries(sessions)
+      .sort(([, left], [, right]) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
+      .slice(0, MAX_STOP_GATE_SESSIONS);
+    writeFileAtomic(resolveStopGateFile(cwd), `${JSON.stringify({ sessions: Object.fromEntries(kept) }, null, 2)}\n`);
+    return sessions[sessionKey];
+  });
 }
 
 export function writeJobFile(cwd, jobId, payload) {
