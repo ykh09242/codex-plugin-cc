@@ -13,6 +13,10 @@
 - `/codex:review --commit <ref>` and `/codex:adversarial-review --commit <ref>` review the changes of one existing commit
 - `/codex:adversarial-review --effort <level>` sets the reasoning effort of the review turn
 - `/codex:review` rejects unknown options and `--effort` instead of quietly falling back to a working-tree review, and `task` warns when an unrecognized leading option is passed to Codex as prompt text
+- `/codex:rescue --sandbox <read-only|workspace-write|danger-full-access>` picks the Codex sandbox, so a task can commit or reach the network when you ask for it
+- Task results end with the list of files Codex changed (added, modified, deleted, moved), also in `/codex:result` and the `--json` payload as `fileChanges`
+- Patches Codex failed to apply are no longer counted in `touchedFiles`
+- The rescue agent passes the task text on stdin through a quoted heredoc, so quotes, backticks and `$` reach Codex unchanged
 
 ## 1.0.7
 

@@ -159,9 +159,17 @@ function extractTurnId(message) {
   return null;
 }
 
+// A patch Codex failed to apply or that was declined never reached the files.
+function isAppliedFileChange(fileChange) {
+  return fileChange?.status !== "failed" && fileChange?.status !== "declined";
+}
+
 function collectTouchedFiles(fileChanges) {
   const paths = new Set();
   for (const fileChange of fileChanges) {
+    if (!isAppliedFileChange(fileChange)) {
+      continue;
+    }
     for (const change of fileChange.changes ?? []) {
       if (change.path) {
         paths.add(change.path);
@@ -169,6 +177,54 @@ function collectTouchedFiles(fileChanges) {
     }
   }
   return [...paths];
+}
+
+function displayPath(filePath, cwd) {
+  if (!cwd || !path.isAbsolute(filePath)) {
+    return filePath;
+  }
+  const relative = path.relative(cwd, filePath);
+  return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : filePath;
+}
+
+/**
+ * One entry per file Codex changed through its edit tool, in first-touched order:
+ * `{ path, change: "added" | "deleted" | "modified" | "moved", movedTo? }`, paths relative to cwd
+ * when inside it. Edits Codex makes through shell commands do not produce these events.
+ */
+function collectFileChangeList(fileChanges, cwd) {
+  const byPath = new Map();
+  for (const fileChange of fileChanges) {
+    if (!isAppliedFileChange(fileChange)) {
+      continue;
+    }
+    for (const change of fileChange.changes ?? []) {
+      if (!change.path) {
+        continue;
+      }
+      const filePath = displayPath(change.path, cwd);
+      const kind = change.kind?.type;
+      const movedTo = kind === "update" && change.kind.move_path ? displayPath(change.kind.move_path, cwd) : null;
+      const next =
+        kind === "add" ? "added" : kind === "delete" ? "deleted" : movedTo ? "moved" : "modified";
+      const previous = byPath.get(filePath)?.change ?? null;
+      let merged = next;
+      if (previous === "added" && next === "deleted") {
+        // Created and removed again in the same turn: nothing changed on disk.
+        byPath.delete(filePath);
+        continue;
+      }
+      if ((previous === "added" || previous === "moved") && next === "modified") {
+        merged = previous;
+      } else if (previous === "deleted" && next === "added") {
+        merged = "modified";
+      }
+      const entry = { path: filePath, change: merged };
+      const target = merged === "moved" ? movedTo ?? byPath.get(filePath)?.movedTo : null;
+      byPath.set(filePath, target ? { ...entry, movedTo: target } : entry);
+    }
+  }
+  return [...byPath.values()];
 }
 
 function normalizeReasoningText(text) {
@@ -1208,6 +1264,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       stderr: cleanCodexStderr(client.stderr),
       fileChanges: turnState.fileChanges,
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
+      fileChangeList: collectFileChangeList(turnState.fileChanges, cwd),
       commandExecutions: turnState.commandExecutions
     };
   });

@@ -328,14 +328,35 @@ export function renderNativeReviewResult(result, meta) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+const FILE_CHANGE_MARKERS = { added: "A", deleted: "D", modified: "M", moved: "R" };
+
+/** The "Files changed by Codex" footer for a task result, or "" when Codex changed nothing. */
+export function renderFileChanges(fileChanges) {
+  if (!Array.isArray(fileChanges) || fileChanges.length === 0) {
+    return "";
+  }
+  const lines = ["", "Files changed by Codex:"];
+  for (const entry of fileChanges) {
+    const marker = FILE_CHANGE_MARKERS[entry?.change] ?? "M";
+    const target = entry?.change === "moved" && entry.movedTo ? ` -> ${entry.movedTo}` : "";
+    lines.push(`  ${marker} ${entry?.path ?? "(unknown)"}${target}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function withNewline(text) {
+  return text.endsWith("\n") ? text : `${text}\n`;
+}
+
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
+  const footer = renderFileChanges(parsedResult?.fileChanges);
   if (rawOutput) {
-    return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
+    return `${withNewline(rawOutput)}${footer}`;
   }
 
   const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
-  return `${message}\n`;
+  return `${message}\n${footer}`;
 }
 
 export function renderStatusReport(report) {
@@ -424,7 +445,7 @@ export function renderStoredJobResult(job, storedJob) {
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
   if (rawOutput) {
-    const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
+    const output = `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}`;
     if (!threadId) {
       return output;
     }

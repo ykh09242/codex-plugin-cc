@@ -153,6 +153,7 @@ Examples:
 /codex:rescue --model gpt-5.4-mini --effort medium investigate the flaky integration test
 /codex:rescue --model spark fix the issue quickly
 /codex:rescue --background investigate the regression
+/codex:rescue --sandbox danger-full-access commit the fix and push the branch
 ```
 
 You can also just ask for a task to be delegated to Codex:
@@ -166,6 +167,8 @@ Ask Codex to redesign the database connection to be more resilient.
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
 - if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
 - follow-up rescue requests can continue the latest Codex task in the repo
+- rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off, so a task that has to commit, fetch or install needs `danger-full-access`, which drops those protections. Use it only when you trust the task.
+- when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). It covers edits Codex makes through its edit tool. Files changed by shell commands it runs are not listed, so check `git status` for the full picture.
 
 ### `/codex:transfer`
 

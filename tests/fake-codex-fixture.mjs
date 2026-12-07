@@ -316,7 +316,7 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
-        state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null };
+        state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
@@ -351,6 +351,7 @@ rl.on("line", (line) => {
         }
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
+        state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
         break;
@@ -587,6 +588,43 @@ rl.on("line", (line) => {
             ? [
                 {
                   started: { type: "fileChange", id: "fc_" + turnId }
+                }
+              ]
+            : []),
+          ...(BEHAVIOR === "with-file-changes"
+            ? [
+                {
+                  completed: {
+                    type: "fileChange",
+                    id: "fc1_" + turnId,
+                    status: "completed",
+                    changes: [
+                      { path: path.join(thread.cwd, "src", "app.js"), kind: { type: "update", move_path: null }, diff: "" },
+                      { path: path.join(thread.cwd, "src", "new.js"), kind: { type: "add" }, diff: "" },
+                      { path: path.join(thread.cwd, "scratch.txt"), kind: { type: "add" }, diff: "" }
+                    ]
+                  }
+                },
+                {
+                  completed: {
+                    type: "fileChange",
+                    id: "fc2_" + turnId,
+                    status: "completed",
+                    changes: [
+                      { path: path.join(thread.cwd, "src", "new.js"), kind: { type: "update", move_path: null }, diff: "" },
+                      { path: path.join(thread.cwd, "old.md"), kind: { type: "update", move_path: path.join(thread.cwd, "docs", "old.md") }, diff: "" },
+                      { path: path.join(thread.cwd, "legacy.js"), kind: { type: "delete" }, diff: "" },
+                      { path: path.join(thread.cwd, "scratch.txt"), kind: { type: "delete" }, diff: "" }
+                    ]
+                  }
+                },
+                {
+                  completed: {
+                    type: "fileChange",
+                    id: "fc3_" + turnId,
+                    status: "failed",
+                    changes: [{ path: path.join(thread.cwd, "never.txt"), kind: { type: "add" }, diff: "" }]
+                  }
                 }
               ]
             : []),
