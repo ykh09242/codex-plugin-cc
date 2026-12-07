@@ -150,8 +150,8 @@ Examples:
 /codex:rescue investigate why the tests started failing
 /codex:rescue fix the failing test with the smallest safe patch
 /codex:rescue --resume apply the top fix from the last run
-/codex:rescue --model gpt-5.4-mini --effort medium investigate the flaky integration test
-/codex:rescue --model spark fix the issue quickly
+/codex:rescue --model gpt-6.2-astra --effort high trace the flaky integration test across services
+/codex:rescue --model gpt-6-luna fix the typo in the error message
 /codex:rescue --background investigate the regression
 /codex:rescue --sandbox danger-full-access commit the fix and push the branch
 ```
@@ -164,8 +164,8 @@ Ask Codex to redesign the database connection to be more resilient.
 
 **Notes:**
 
-- if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
-- if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
+- if you do not pass `--model` or `--effort`, Codex chooses its own defaults (currently `gpt-6.2-sol`). Pass any model your Codex offers, such as `gpt-6.2-astra` for demanding work or `gpt-6-luna` for a fast, inexpensive pass; `codex` and its `/model` picker list what your account can use.
+- the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo
 - rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off, so a task that has to commit, fetch or install needs `danger-full-access`, which drops those protections. Use it only when you trust the task.
 - when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). It covers edits Codex makes through its edit tool. Files changed by shell commands it runs are not listed, so check `git status` for the full picture.
@@ -275,7 +275,7 @@ To keep the loop and its usage in check:
 - Pin the model and reasoning effort the gate reviews with, without changing your Codex defaults:
 
 ```bash
-/codex:setup --review-gate-model gpt-5.4-mini --review-gate-effort medium
+/codex:setup --review-gate-model gpt-6-luna --review-gate-effort medium
 /codex:setup --review-gate-model default --review-gate-effort default
 ```
 
@@ -316,10 +316,10 @@ The Codex plugin wraps the [Codex app server](https://developers.openai.com/code
 
 ### Common Configurations
 
-If you want to change the default reasoning effort or the default model that gets used by the plugin, you can define that inside your user-level or project-level `config.toml`. For example to always use `gpt-5.4-mini` on `high` for a specific project you can add the following to a `.codex/config.toml` file at the root of the directory you started Claude in:
+If you want to change the default reasoning effort or the default model that gets used by the plugin, you can define that inside your user-level or project-level `config.toml`. For example to always use `gpt-6.2-astra` on `high` for a specific project you can add the following to a `.codex/config.toml` file at the root of the directory you started Claude in:
 
 ```toml
-model = "gpt-5.4-mini"
+model = "gpt-6.2-astra"
 model_reasoning_effort = "high"
 ```
 

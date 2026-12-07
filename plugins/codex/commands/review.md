@@ -1,6 +1,6 @@
 ---
 description: Run a Codex code review against local git state
-argument-hint: '[--wait|--background] [--base <ref> | --commit <ref>] [--scope auto|working-tree|branch] [--model <model|spark>]'
+argument-hint: '[--wait|--background] [--base <ref> | --commit <ref>] [--scope auto|working-tree|branch] [--model <model>]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---

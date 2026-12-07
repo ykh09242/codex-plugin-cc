@@ -1,6 +1,6 @@
 # Prompt Blocks
 
-Use these blocks selectively when composing Codex or GPT-5.4 prompts.
+Use these blocks selectively when composing Codex prompts.
 Wrap each block in the XML tag shown in its heading.
 
 ## Core Wrapper
@@ -123,6 +123,7 @@ Use for write-capable or potentially broad tasks.
 Keep changes tightly scoped to the stated task.
 Avoid unrelated refactors, renames, or cleanup unless they are required for correctness.
 Call out any risky or irreversible action before taking it.
+Before finishing, stop any background processes you started and remove temporary files you created.
 </action_safety>
 ```
 

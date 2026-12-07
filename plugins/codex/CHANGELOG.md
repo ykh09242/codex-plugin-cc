@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+- Rename the prompting skill from `gpt-5-4-prompting` to `codex-prompting` and drop the model version from its guidance, adding current Codex advice: say how the result will be judged, let Codex use subagents for independent parts, and clean up the processes and temporary files it started
+- `--model spark` now stops with a pointer to a current model, because `gpt-5.3-codex-spark` was retired; the rescue agent passes model names through unchanged
+- README and command examples use current models (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-luna`) instead of retired ones
+
 ## 1.1.0
 
 - Serialize state updates with a per-workspace lock and write state and job files atomically, so concurrent jobs no longer drop each other's updates

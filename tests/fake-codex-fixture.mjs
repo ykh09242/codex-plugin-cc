@@ -86,7 +86,7 @@ function buildAccountReadResult() {
 function buildConfigReadResult() {
   switch (BEHAVIOR) {
     case "review-model-configured":
-      return { config: { model_provider: "openai", review_model: "gpt-5.4-review" }, origins: {} };
+      return { config: { model_provider: "openai", review_model: "gpt-6.2-astra" }, origins: {} };
     case "provider-no-auth":
       return {
         config: { model_provider: "ollama" },
@@ -184,7 +184,7 @@ function emitTurnCompleted(threadId, turnId, item) {
   const items = Array.isArray(item) ? item : [item];
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
   if (BEHAVIOR === "model-rerouted") {
-    send({ method: "model/rerouted", params: { threadId, turnId, fromModel: "gpt-5.4", toModel: "gpt-5.4-mini", reason: "highRiskCyberActivity" } });
+    send({ method: "model/rerouted", params: { threadId, turnId, fromModel: "gpt-6.2-sol", toModel: "gpt-6-luna", reason: "highRiskCyberActivity" } });
   }
   for (const entry of items) {
     if (entry && entry.started) {
@@ -353,7 +353,7 @@ rl.on("line", (line) => {
             rateLimitsByLimitId: BEHAVIOR === "rate-limits-multi"
               ? {
                   codex: snapshot,
-                  "codex-spark": { ...snapshot, limitId: "codex-spark", limitName: "GPT-5.3-Codex-Spark", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: nowSeconds + 1800 }, secondary: null, rateLimitReachedType: "rate_limit_reached" }
+                  "codex-astra": { ...snapshot, limitId: "codex-astra", limitName: "GPT-6.2-Astra", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: nowSeconds + 1800 }, secondary: null, rateLimitReachedType: "rate_limit_reached" }
                 }
               : null,
             rateLimitResetCredits: null,
@@ -381,7 +381,7 @@ rl.on("line", (line) => {
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
         state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         break;
       }
@@ -432,7 +432,7 @@ rl.on("line", (line) => {
         thread.updatedAt = now();
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         break;
       }
 

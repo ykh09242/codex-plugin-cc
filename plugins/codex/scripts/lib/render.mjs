@@ -132,7 +132,7 @@ function formatTokenCount(value) {
   return String(number);
 }
 
-/** "gpt-5.4, effort high" from what a job stored, or null when it stored neither. */
+/** "gpt-6.2-sol, effort high" from what a job stored, or null when it stored neither. */
 export function formatJobModel(job) {
   const model = typeof job?.model === "string" && job.model ? job.model : null;
   const effort = typeof job?.effort === "string" && job.effort ? job.effort : null;
