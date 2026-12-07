@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 
+import fs from "node:fs";
 import process from "node:process";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { getCodexAvailability } from "./lib/codex.mjs";
-import { readStdinSync } from "./lib/fs.mjs";
+import { createTempDir, readStdinSync } from "./lib/fs.mjs";
+import { getWorkingTreeFingerprint } from "./lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
-import { getConfig } from "./lib/state.mjs";
+import { DEFAULT_STOP_REVIEW_MAX_BLOCKS, getConfig, getStopGateSession, updateStopGateSession } from "./lib/state.mjs";
 import { reconcileStaleJobs, sortJobsNewestFirst } from "./lib/job-control.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -78,12 +80,13 @@ function parseStopReviewOutput(rawOutput) {
 
   const firstLine = text.split(/\r?\n/, 1)[0].trim();
   if (firstLine.startsWith("ALLOW:")) {
-    return { ok: true, reason: null };
+    return { ok: true, verdict: "allow", reason: null };
   }
   if (firstLine.startsWith("BLOCK:")) {
     const reason = firstLine.slice("BLOCK:".length).trim() || text;
     return {
       ok: false,
+      verdict: "block",
       reason: `Codex stop-time review found issues that still need fixes before ending the session: ${reason}`
     };
   }
@@ -95,19 +98,40 @@ function parseStopReviewOutput(rawOutput) {
   };
 }
 
-function runStopReview(cwd, input = {}) {
+function buildStopReviewTaskArgs(promptFile, config = {}) {
+  const args = ["task", "--json", "--prompt-file", promptFile];
+  if (config.stopReviewModel) {
+    args.push("--model", config.stopReviewModel);
+  }
+  if (config.stopReviewEffort) {
+    args.push("--effort", config.stopReviewEffort);
+  }
+  return args;
+}
+
+function runStopReview(cwd, input = {}, config = {}) {
   const scriptPath = path.join(SCRIPT_DIR, "codex-companion.mjs");
   const prompt = buildStopReviewPrompt(input);
   const childEnv = {
     ...process.env,
     ...(input.session_id ? { [SESSION_ID_ENV]: input.session_id } : {})
   };
-  const result = spawnSync(process.execPath, [scriptPath, "task", "--json", prompt], {
-    cwd,
-    env: childEnv,
-    encoding: "utf8",
-    timeout: STOP_REVIEW_TIMEOUT_MS
-  });
+  // Pass the prompt through a file: a prompt this long as one argv entry gets the child killed
+  // by some endpoint-security tools, and argv has length limits on every platform.
+  const tempDir = createTempDir("codex-stop-review-");
+  const promptFile = path.join(tempDir, "prompt.md");
+  let result;
+  try {
+    fs.writeFileSync(promptFile, prompt, { encoding: "utf8", mode: 0o600 });
+    result = spawnSync(process.execPath, [scriptPath, ...buildStopReviewTaskArgs(promptFile, config)], {
+      cwd,
+      env: childEnv,
+      encoding: "utf8",
+      timeout: STOP_REVIEW_TIMEOUT_MS
+    });
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 
   if (result.error?.code === "ETIMEDOUT") {
     return {
@@ -163,16 +187,48 @@ function main() {
     return;
   }
 
-  const review = runStopReview(cwd, input);
-  if (!review.ok) {
-    emitDecision({
-      decision: "block",
-      reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason
-    });
+  const sessionKey = input.session_id || process.env[SESSION_ID_ENV] || "default";
+  const gateSession = getStopGateSession(workspaceRoot, sessionKey);
+  // stop_hook_active is true while Claude keeps going because a stop hook blocked; a fresh user
+  // turn starts the count again.
+  const priorBlocks = input.stop_hook_active ? Number(gateSession.consecutiveBlocks) || 0 : 0;
+  const fingerprint = getWorkingTreeFingerprint(cwd);
+
+  if (fingerprint && fingerprint === gateSession.lastReviewedFingerprint) {
+    updateStopGateSession(workspaceRoot, sessionKey, { consecutiveBlocks: 0 });
+    logNote("Codex stop-gate review skipped: nothing in the working tree changed since the last review.");
+    logNote(runningTaskNote);
     return;
   }
 
-  logNote(runningTaskNote);
+  const review = runStopReview(cwd, input, config);
+  const reviewed = review.verdict ? { lastReviewedFingerprint: fingerprint } : {};
+  if (review.ok) {
+    updateStopGateSession(workspaceRoot, sessionKey, { ...reviewed, consecutiveBlocks: 0 });
+    logNote(runningTaskNote);
+    return;
+  }
+
+  const maxBlocks = normalizeMaxBlocks(config.stopReviewMaxBlocks);
+  if (maxBlocks > 0 && priorBlocks >= maxBlocks) {
+    updateStopGateSession(workspaceRoot, sessionKey, { ...reviewed, consecutiveBlocks: 0 });
+    emitDecision({
+      systemMessage: `Codex stop gate already blocked ${maxBlocks} time(s) in a row, so this stop was allowed. Unresolved: ${review.reason} Run /codex:review to look again, or change the cap with /codex:setup --review-gate-max-blocks <n>.`
+    });
+    logNote(runningTaskNote);
+    return;
+  }
+
+  updateStopGateSession(workspaceRoot, sessionKey, { ...reviewed, consecutiveBlocks: priorBlocks + 1 });
+  emitDecision({
+    decision: "block",
+    reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason
+  });
+}
+
+function normalizeMaxBlocks(value) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_STOP_REVIEW_MAX_BLOCKS;
 }
 
 try {

@@ -3,7 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
+import { collectReviewContext, getWorkingTreeFingerprint, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 test("resolveReviewTarget prefers working tree when repo is dirty", () => {
@@ -246,4 +246,34 @@ test("collectReviewContext keeps the first status column and non-ASCII file name
   assert.match(context.content, /## Git Status\n\n M a\.js\n\?\? café\.js\n/);
   assert.ok(context.changedFiles.includes("café.js"), JSON.stringify(context.changedFiles));
   assert.match(context.content, /const café = 1;/);
+});
+
+test("getWorkingTreeFingerprint changes with edits, staging and commits, and is stable otherwise", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const clean = getWorkingTreeFingerprint(repo);
+  assert.match(clean, /^[a-f0-9]{64}$/);
+  assert.equal(getWorkingTreeFingerprint(repo), clean);
+
+  fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+  const edited = getWorkingTreeFingerprint(repo);
+  assert.notEqual(edited, clean);
+  fs.writeFileSync(path.join(repo, "a.txt"), "six\n");
+  const sameSizeEdit = getWorkingTreeFingerprint(repo);
+  assert.notEqual(sameSizeEdit, edited);
+
+  run("git", ["add", "a.txt"], { cwd: repo });
+  const staged = getWorkingTreeFingerprint(repo);
+  assert.notEqual(staged, sameSizeEdit);
+
+  run("git", ["commit", "-m", "edit"], { cwd: repo });
+  const committed = getWorkingTreeFingerprint(repo);
+  assert.notEqual(committed, clean);
+  assert.notEqual(committed, staged);
+
+  assert.equal(getWorkingTreeFingerprint(makeTempDir()), null);
 });

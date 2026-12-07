@@ -2732,3 +2732,169 @@ test("an error Codex will retry does not mark the task as failed", () => {
   assert.equal(job.status, "completed");
   assert.equal(job.errorMessage, undefined);
 });
+
+function initCommittedRepo() {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  return repo;
+}
+
+function runStopHook(repo, binDir, input) {
+  return run("node", [STOP_HOOK], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({ cwd: repo, session_id: "sess-gate", ...input })
+  });
+}
+
+function countGateTurns(binDir) {
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  return JSON.parse(fs.readFileSync(statePath, "utf8")).nextTurnId - 1;
+}
+
+test("stop hook reviews with the configured model and effort through a prompt file", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+
+  const setup = run(
+    "node",
+    [SCRIPT, "setup", "--enable-review-gate", "--review-gate-model", "spark", "--review-gate-effort", "low", "--json"],
+    { cwd: repo, env: buildEnv(binDir) }
+  );
+  assert.equal(setup.status, 0, setup.stderr);
+  const report = JSON.parse(setup.stdout);
+  assert.deepEqual(report.reviewGate, { enabled: true, model: "gpt-5.3-codex-spark", effort: "low", maxBlocks: 3 });
+
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+  const blocked = runStopHook(repo, binDir, { last_assistant_message: "Updated the README." });
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.equal(JSON.parse(blocked.stdout).decision, "block");
+
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.lastTurnStart.model, "gpt-5.3-codex-spark");
+  assert.equal(fakeState.lastTurnStart.effort, "low");
+  assert.match(fakeState.lastTurnStart.prompt, /Only review the work from the previous Claude turn/);
+  assert.match(fakeState.lastTurnStart.prompt, /Updated the README\./);
+
+  const cleared = run(
+    "node",
+    [SCRIPT, "setup", "--review-gate-model", "default", "--review-gate-effort", "default", "--json"],
+    { cwd: repo, env: buildEnv(binDir) }
+  );
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.deepEqual(JSON.parse(cleared.stdout).reviewGate, { enabled: true, model: null, effort: null, maxBlocks: 3 });
+
+  const text = run("node", [SCRIPT, "setup"], { cwd: repo, env: buildEnv(binDir) });
+  assert.match(text.stdout, /review gate: enabled \(model default, effort default, allows the stop after 3 blocks in a row\)/);
+});
+
+test("setup rejects invalid review gate values without changing anything", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+
+  const badEffort = run("node", [SCRIPT, "setup", "--enable-review-gate", "--review-gate-effort", "huge", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(badEffort.status, 1);
+  assert.match(badEffort.stderr, /Unsupported reasoning effort "huge"/);
+
+  const badCap = run("node", [SCRIPT, "setup", "--review-gate-max-blocks", "-1", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(badCap.status, 1);
+  assert.match(badCap.stderr, /Invalid --review-gate-max-blocks/);
+
+  const report = JSON.parse(run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env: buildEnv(binDir) }).stdout);
+  assert.equal(report.reviewGateEnabled, false);
+});
+
+test("stop hook skips the Codex review when nothing changed since its last review", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env: buildEnv(binDir) });
+
+  fs.writeFileSync(path.join(repo, "app.js"), "export const value = 1;\n");
+  const first = runStopHook(repo, binDir, {});
+  assert.equal(JSON.parse(first.stdout).decision, "block");
+  const turnsAfterFirst = countGateTurns(binDir);
+
+  // Claude answered without editing anything: no new review, no block.
+  const unchanged = runStopHook(repo, binDir, { stop_hook_active: true });
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.equal(unchanged.stdout.trim(), "");
+  assert.match(unchanged.stderr, /skipped: nothing in the working tree changed since the last review/);
+  assert.equal(countGateTurns(binDir), turnsAfterFirst);
+
+  // Editing the untracked file again is a change, even though git status looks the same.
+  fs.writeFileSync(path.join(repo, "app.js"), "export const value = 2; // a longer edit\n");
+  const edited = runStopHook(repo, binDir, { stop_hook_active: true });
+  assert.equal(JSON.parse(edited.stdout).decision, "block");
+  assert.equal(countGateTurns(binDir), turnsAfterFirst + 1);
+
+  // So is a commit that leaves the tree clean.
+  run("git", ["add", "app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "add app"], { cwd: repo });
+  const committed = runStopHook(repo, binDir, {});
+  assert.equal(JSON.parse(committed.stdout).decision, "block");
+  assert.equal(countGateTurns(binDir), turnsAfterFirst + 2);
+});
+
+test("stop hook stops blocking after the configured number of blocks in a row", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  run("node", [SCRIPT, "setup", "--enable-review-gate", "--review-gate-max-blocks", "2", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  const edit = (text) => fs.writeFileSync(path.join(repo, "README.md"), `${text}\n`);
+
+  edit("one");
+  assert.equal(JSON.parse(runStopHook(repo, binDir, {}).stdout).decision, "block");
+  edit("two");
+  assert.equal(JSON.parse(runStopHook(repo, binDir, { stop_hook_active: true }).stdout).decision, "block");
+
+  edit("three");
+  const capped = runStopHook(repo, binDir, { stop_hook_active: true });
+  assert.equal(capped.status, 0, capped.stderr);
+  const cappedPayload = JSON.parse(capped.stdout);
+  assert.equal(cappedPayload.decision, undefined);
+  assert.match(cappedPayload.systemMessage, /already blocked 2 time\(s\) in a row, so this stop was allowed/);
+  assert.match(cappedPayload.systemMessage, /Missing empty-state guard/);
+
+  // A new user turn starts counting again.
+  edit("four");
+  assert.equal(JSON.parse(runStopHook(repo, binDir, {}).stdout).decision, "block");
+});
+
+test("the review gate setting is shared by every worktree of a repository", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const worktree = path.join(makeTempDir(), "feature-wt");
+  const added = run("git", ["worktree", "add", "-b", "feature", worktree], { cwd: repo });
+  assert.equal(added.status, 0, added.stderr);
+
+  const enable = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(enable.status, 0, enable.stderr);
+
+  const inWorktree = run("node", [SCRIPT, "setup", "--json"], { cwd: worktree, env: buildEnv(binDir) });
+  assert.equal(inWorktree.status, 0, inWorktree.stderr);
+  assert.equal(JSON.parse(inWorktree.stdout).reviewGateEnabled, true);
+
+  const disable = run("node", [SCRIPT, "setup", "--disable-review-gate"], { cwd: worktree, env: buildEnv(binDir) });
+  assert.equal(disable.status, 0, disable.stderr);
+  assert.match(disable.stdout, /shared by every worktree of this repository/);
+
+  const inRepo = run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(JSON.parse(inRepo.stdout).reviewGateEnabled, false);
+});
