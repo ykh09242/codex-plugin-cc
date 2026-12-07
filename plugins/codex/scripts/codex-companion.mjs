@@ -713,10 +713,7 @@ function enqueueBackgroundTask(cwd, job, request) {
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["base", "scope", "model", "cwd"],
-    booleanOptions: ["json", "background", "wait"],
-    aliasMap: {
-      m: "model"
-    }
+    booleanOptions: ["json", "background", "wait"]
   });
 
   const cwd = resolveCommandCwd(options);
@@ -764,10 +761,7 @@ async function handleReview(argv) {
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
-    aliasMap: {
-      m: "model"
-    }
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"]
   });
 
   const cwd = resolveCommandCwd(options);
