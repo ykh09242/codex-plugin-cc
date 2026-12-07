@@ -2898,3 +2898,131 @@ test("the review gate setting is shared by every worktree of a repository", () =
   const inRepo = run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env: buildEnv(binDir) });
   assert.equal(JSON.parse(inRepo.stdout).reviewGateEnabled, false);
 });
+
+function repoWithTwoCommits() {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.mkdirSync(path.join(repo, "src"));
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0];\n");
+  run("git", ["add", "src/app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0].id;\n");
+  run("git", ["commit", "-am", "read the id"], { cwd: repo });
+  return repo;
+}
+
+test("review --commit asks the built-in reviewer to review that commit", () => {
+  const repo = repoWithTwoCommits();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const sha = run("git", ["rev-parse", "HEAD"], { cwd: repo }).stdout.trim();
+  // An uncommitted change must not pull the review back to the working tree.
+  fs.writeFileSync(path.join(repo, "notes.txt"), "scratch\n");
+
+  const result = run("node", [SCRIPT, "review", "--commit HEAD"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`Target: commit ${sha.slice(0, 12)} \\(read the id\\)`));
+  assert.match(result.stdout, new RegExp(`Reviewed commit ${sha} \\(read the id\\)\\.`));
+
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.deepEqual(fakeState.lastReviewStart.target, { type: "commit", sha, title: "read the id" });
+});
+
+test("review --commit rejects bad refs and conflicting targets", () => {
+  const repo = repoWithTwoCommits();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+
+  const missing = run("node", [SCRIPT, "review", "--commit", "no-such-ref"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /"no-such-ref" is not a commit in this repository\./);
+
+  const withBase = run("node", [SCRIPT, "review", "--commit", "HEAD", "--base", "main"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(withBase.status, 1);
+  assert.match(withBase.stderr, /Choose either --base or --commit\./);
+
+  const withScope = run("node", [SCRIPT, "review", "--commit", "HEAD", "--scope", "working-tree"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(withScope.status, 1);
+  assert.match(withScope.stderr, /does not combine with --scope/);
+
+  const optionLike = run("node", [SCRIPT, "review", "--commit=--output=/tmp/x"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(optionLike.status, 1);
+  assert.match(optionLike.stderr, /is not a commit/);
+});
+
+test("adversarial review --commit reviews that commit's diff with the requested effort", () => {
+  const repo = repoWithTwoCommits();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const sha = run("git", ["rev-parse", "HEAD"], { cwd: repo }).stdout.trim();
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--commit", "HEAD", "--effort", "high", "check the id access"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`Target: commit ${sha.slice(0, 12)} \\(read the id\\)`));
+
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.lastTurnStart.effort, "high");
+  const prompt = fakeState.lastTurnStart.prompt;
+  assert.match(prompt, /## Commit/);
+  assert.match(prompt, /read the id/);
+  assert.match(prompt, /## Commit Diff/);
+  assert.match(prompt, /-export const value = items\[0\];/);
+  assert.match(prompt, /\+export const value = items\[0\]\.id;/);
+  assert.match(prompt, /check the id access/);
+});
+
+test("adversarial review --commit handles a root commit", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "first.txt"), "first line\n");
+  run("git", ["add", "first.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "root"], { cwd: repo });
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--commit", "HEAD"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(result.status, 0, result.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.match(fakeState.lastTurnStart.prompt, /\+first line/);
+});
+
+test("review refuses --effort and unknown options instead of treating them as focus text", () => {
+  const repo = repoWithTwoCommits();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+
+  const effort = run("node", [SCRIPT, "review", "--effort", "high"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(effort.status, 1);
+  assert.match(effort.stderr, /does not take --effort/);
+
+  const unknown = run("node", [SCRIPT, "review", "--bse main"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Unknown option --bse for \/codex:review/);
+
+  const badEffort = run("node", [SCRIPT, "adversarial-review", "--effort", "huge"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(badEffort.status, 1);
+  assert.match(badEffort.stderr, /Unsupported reasoning effort "huge"/);
+});
+
+test("task warns about an unrecognized leading option but still runs", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const result = run("node", [SCRIPT, "task", "--backgrund fix the flaky test --keep-going"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /Warning: unrecognized option --backgrund; it was passed to Codex as prompt text\./);
+  assert.doesNotMatch(result.stderr, /--keep-going/);
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.lastTurnStart.prompt, "--backgrund fix the flaky test --keep-going");
+});

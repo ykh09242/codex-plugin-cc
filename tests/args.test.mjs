@@ -33,3 +33,14 @@ test("whitespace is collapsed and empty input gives no tokens", () => {
   assert.deepEqual(splitRawArgumentString(""), []);
   assert.deepEqual(splitRawArgumentString(null), []);
 });
+
+test("parseArgs reports only unrecognized options that come before any text", () => {
+  const { options, positionals, unknownOptions } = parseArgs(["--model", "x", "--bogus", "fix", "it", "--later"], {
+    valueOptions: ["model"]
+  });
+  assert.deepEqual(options, { model: "x" });
+  assert.deepEqual(positionals, ["--bogus", "fix", "it", "--later"]);
+  assert.deepEqual(unknownOptions, ["--bogus"]);
+  assert.deepEqual(parseArgs(["fix", "--bogus"]).unknownOptions, []);
+  assert.deepEqual(parseArgs(["--", "--bogus"]).unknownOptions, []);
+});

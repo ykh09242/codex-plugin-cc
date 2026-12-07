@@ -85,16 +85,20 @@ Use it when you want:
 
 - a review of your current uncommitted changes
 - a review of your branch compared to a base branch like `main`
+- a review of one existing commit, such as the last one you made
 
-Use `--base <ref>` for branch review. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
+Use `--base <ref>` for branch review and `--commit <ref>` to review the changes one commit introduced. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
 
 Examples:
 
 ```bash
 /codex:review
 /codex:review --base main
+/codex:review --commit HEAD
 /codex:review --background
 ```
+
+Unknown options and `--effort` are rejected with an error instead of being passed along, so a typo such as `--bse main` does not quietly turn into a working-tree review.
 
 This command is read-only and will not perform any changes. When run in the background you can use [`/codex:status`](#codexstatus) to check on the progress and [`/codex:cancel`](#codexcancel) to cancel the ongoing task.
 
@@ -104,8 +108,8 @@ Runs a **steerable** review that questions the chosen implementation and design.
 
 It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
 
-It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review.
-It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take extra focus text after the flags.
+It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review and `--commit <ref>` for one commit.
+It also supports `--wait`, `--background`, `--model` and `--effort`. Unlike `/codex:review`, it can take extra focus text after the flags.
 
 Use it when you want:
 
@@ -119,6 +123,7 @@ Examples:
 /codex:adversarial-review
 /codex:adversarial-review --base main challenge whether this was the right caching and retry design
 /codex:adversarial-review --background look for race conditions and question the chosen approach
+/codex:adversarial-review --commit HEAD~1 --effort high question the migration order
 ```
 
 This command is read-only. It does not fix code.

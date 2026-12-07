@@ -79,8 +79,8 @@ function printUsage() {
     [
       "Usage:",
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
-      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
+      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>]",
+      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
@@ -148,6 +148,12 @@ function parseCommandInput(argv, config = {}) {
       ...(config.aliasMap ?? {})
     }
   });
+}
+
+function warnAboutUnknownOptions(unknownOptions = [], treatedAs) {
+  for (const token of unknownOptions) {
+    process.stderr.write(`Warning: unrecognized option ${token}; it was passed to Codex as ${treatedAs}.\n`);
+  }
 }
 
 function resolveCommandCwd(options = {}) {
@@ -337,6 +343,10 @@ function buildNativeReviewTarget(target) {
     return { type: "baseBranch", branch: target.baseRef };
   }
 
+  if (target.mode === "commit") {
+    return { type: "commit", sha: target.commit, title: target.commitTitle ?? null };
+  }
+
   return null;
 }
 
@@ -433,7 +443,8 @@ async function executeReviewRun(request) {
 
   const target = resolveReviewTarget(request.cwd, {
     base: request.base,
-    scope: request.scope
+    scope: request.scope,
+    commit: request.commit
   });
   const focusText = request.focusText?.trim() ?? "";
   const reviewName = request.reviewName ?? "Review";
@@ -485,6 +496,7 @@ async function executeReviewRun(request) {
   const result = await runAppServerTurn(context.repoRoot, {
     prompt,
     model: request.model,
+    effort: request.effort,
     sandbox: "read-only",
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
     onProgress: request.onProgress
@@ -792,18 +804,33 @@ function enqueueBackgroundTask(cwd, job, request) {
 }
 
 async function handleReviewCommand(argv, config) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["base", "scope", "model", "cwd"],
+  const nativeReview = config.reviewName === "Review";
+  const { options, positionals, unknownOptions } = parseCommandInput(argv, {
+    valueOptions: ["base", "scope", "commit", "model", "effort", "cwd"],
     booleanOptions: ["json", "background", "wait"]
   });
+
+  if (nativeReview && unknownOptions.length > 0) {
+    throw new Error(
+      `Unknown option ${unknownOptions[0]} for /codex:review. It accepts --base <ref>, --scope <auto|working-tree|branch>, --commit <ref>, --model <model>, --wait and --background.`
+    );
+  }
+  warnAboutUnknownOptions(unknownOptions, "focus text");
+  if (nativeReview && options.effort != null) {
+    throw new Error(
+      "`/codex:review` runs the built-in reviewer, which does not take --effort. Use `/codex:adversarial-review --effort <level>` to pick the reasoning effort."
+    );
+  }
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
   const focusText = positionals.join(" ").trim();
   const target = resolveReviewTarget(cwd, {
     base: options.base,
-    scope: options.scope
+    scope: options.scope,
+    commit: options.commit
   });
 
   config.validateRequest?.(target, focusText);
@@ -823,7 +850,9 @@ async function handleReviewCommand(argv, config) {
         cwd,
         base: options.base,
         scope: options.scope,
+        commit: options.commit,
         model,
+        effort,
         focusText,
         reviewName: config.reviewName,
         onProgress: progress
@@ -840,10 +869,11 @@ async function handleReview(argv) {
 }
 
 async function handleTask(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
+  const { options, positionals, unknownOptions } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"]
   });
+  warnAboutUnknownOptions(unknownOptions, "prompt text");
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);

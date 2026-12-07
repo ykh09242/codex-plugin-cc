@@ -4,6 +4,9 @@ export function parseArgs(argv, config = {}) {
   const aliasMap = config.aliasMap ?? {};
   const options = {};
   const positionals = [];
+  // Unrecognized --options seen before any positional text: almost certainly a mistyped or
+  // unsupported flag rather than prompt text, so callers can warn or refuse.
+  const unknownOptions = [];
   let passthrough = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -49,6 +52,9 @@ export function parseArgs(argv, config = {}) {
         continue;
       }
 
+      if (positionals.length === 0) {
+        unknownOptions.push(token);
+      }
       positionals.push(token);
       continue;
     }
@@ -74,7 +80,7 @@ export function parseArgs(argv, config = {}) {
     positionals.push(token);
   }
 
-  return { options, positionals };
+  return { options, positionals, unknownOptions };
 }
 
 const QUOTES = new Set(["'", "\""]);

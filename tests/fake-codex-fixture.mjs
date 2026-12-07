@@ -181,6 +181,9 @@ function emitTurnCompletedLater(threadId, turnId, item, delayMs) {
 }
 
 function nativeReviewText(target) {
+  if (target.type === "commit") {
+    return "Reviewed commit " + target.sha + (target.title ? " (" + target.title + ")" : "") + ".\\nNo material issues found.";
+  }
   if (target.type === "baseBranch") {
     return "Reviewed changes against " + target.branch + ".\\nNo material issues found.";
   }
@@ -407,6 +410,8 @@ rl.on("line", (line) => {
       }
 
       case "review/start": {
+        state.lastReviewStart = { target: message.params.target };
+        saveState(state);
         const thread = ensureThread(state, message.params.threadId);
         let reviewThread = thread;
         if (message.params.delivery === "detached") {

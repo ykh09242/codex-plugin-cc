@@ -10,6 +10,9 @@
 - Review gate: pin its model and reasoning effort with `--review-gate-model` and `--review-gate-effort`
 - Review gate: share the setting across every git worktree of a repository
 - Review gate: pass the review prompt to Codex through a file instead of one long command-line argument
+- `/codex:review --commit <ref>` and `/codex:adversarial-review --commit <ref>` review the changes of one existing commit
+- `/codex:adversarial-review --effort <level>` sets the reasoning effort of the review turn
+- `/codex:review` rejects unknown options and `--effort` instead of quietly falling back to a working-tree review, and `task` warns when an unrecognized leading option is passed to Codex as prompt text
 
 ## 1.0.7
 
