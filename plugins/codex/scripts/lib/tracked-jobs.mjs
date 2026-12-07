@@ -16,6 +16,8 @@ function normalizeProgressEvent(value) {
       phase: typeof value.phase === "string" && value.phase.trim() ? value.phase.trim() : null,
       threadId: typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null,
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
+      model: typeof value.model === "string" && value.model.trim() ? value.model.trim() : null,
+      effort: typeof value.effort === "string" && value.effort.trim() ? value.effort.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
       logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
@@ -27,6 +29,8 @@ function normalizeProgressEvent(value) {
     phase: null,
     threadId: null,
     turnId: null,
+    model: null,
+    effort: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
     logBody: null
@@ -57,6 +61,21 @@ export function createJobLogFile(workspaceRoot, jobId, title) {
   return logFile;
 }
 
+// The model, reasoning effort and token usage a run reported, leaving out what it did not.
+function pickRuntime(execution) {
+  const runtime = {};
+  if (typeof execution?.model === "string" && execution.model) {
+    runtime.model = execution.model;
+  }
+  if (typeof execution?.effort === "string" && execution.effort) {
+    runtime.effort = execution.effort;
+  }
+  if (execution?.tokenUsage && typeof execution.tokenUsage === "object") {
+    runtime.tokenUsage = execution.tokenUsage;
+  }
+  return runtime;
+}
+
 export function createJobRecord(base, options = {}) {
   const env = options.env ?? process.env;
   const sessionId = env[options.sessionIdEnv ?? SESSION_ID_ENV];
@@ -71,6 +90,8 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastPhase = null;
   let lastThreadId = null;
   let lastTurnId = null;
+  let lastModel = null;
+  let lastEffort = null;
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
@@ -92,6 +113,18 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     if (normalized.turnId && normalized.turnId !== lastTurnId) {
       lastTurnId = normalized.turnId;
       patch.turnId = normalized.turnId;
+      changed = true;
+    }
+
+    if (normalized.model && normalized.model !== lastModel) {
+      lastModel = normalized.model;
+      patch.model = normalized.model;
+      changed = true;
+    }
+
+    if (normalized.effort && normalized.effort !== lastEffort) {
+      lastEffort = normalized.effort;
+      patch.effort = normalized.effort;
       changed = true;
     }
 
@@ -158,6 +191,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     // A turn can fail on the Codex side without throwing; keep its reason with the job.
     const failure =
       completionStatus === "failed" && execution.errorMessage ? { errorMessage: execution.errorMessage } : {};
+    const runtime = pickRuntime(execution);
     writeJobFile(job.workspaceRoot, job.id, {
       ...runningRecord,
       status: completionStatus,
@@ -167,6 +201,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       phase: completionStatus === "completed" ? "done" : "failed",
       completedAt,
       ...failure,
+      ...runtime,
       result: execution.payload,
       rendered: execution.rendered
     });
@@ -179,7 +214,8 @@ export async function runTrackedJob(job, runner, options = {}) {
       phase: completionStatus === "completed" ? "done" : "failed",
       pid: null,
       completedAt,
-      ...failure
+      ...failure,
+      ...runtime
     });
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;

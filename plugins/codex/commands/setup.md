@@ -35,3 +35,4 @@ Output rules:
 - Present the final setup output to the user.
 - If installation was skipped, present the original setup output.
 - If Codex is installed but not authenticated, preserve the guidance to run `!codex login`.
+- When the JSON has `rateLimits` with `available: true`, include each limit's used percentage and when its window resets (`resetsAt` is a Unix time in seconds; give it relative to now). If `available` is false, say usage limits are not available and why.

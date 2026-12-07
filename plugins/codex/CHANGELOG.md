@@ -17,6 +17,8 @@
 - Task results end with the list of files Codex changed (added, modified, deleted, moved), also in `/codex:result` and the `--json` payload as `fileChanges`
 - Patches Codex failed to apply are no longer counted in `touchedFiles`
 - The rescue agent passes the task text on stdin through a quoted heredoc, so quotes, backticks and `$` reach Codex unchanged
+- Job records keep the model and reasoning effort Codex resolved for the run (the `review_model` for `/codex:review`, the new model after a reroute) and the tokens the run used; `/codex:status`, `/codex:result` and the `--json` payloads show them
+- `/codex:setup` shows the account's Codex usage limits and when they reset
 
 ## 1.0.7
 

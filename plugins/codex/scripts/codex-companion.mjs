@@ -225,7 +225,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
   const codexStatus = getCodexAvailability(cwd);
-  const authStatus = await getCodexAuthStatus(cwd);
+  const { rateLimits = null, ...authStatus } = await getCodexAuthStatus(cwd, { includeRateLimits: true });
   const config = getConfig(workspaceRoot);
 
   const nextSteps = [];
@@ -246,6 +246,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     npm: npmStatus,
     codex: codexStatus,
     auth: authStatus,
+    rateLimits,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     reviewGate: {
@@ -456,6 +457,15 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
+/** The model, effort and token usage Codex reported for a run, as stored with its job. */
+function runtimeFields(result) {
+  return {
+    model: result.model ?? null,
+    effort: result.effort ?? null,
+    tokenUsage: result.tokenUsage ?? null
+  };
+}
+
 async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -479,6 +489,7 @@ async function executeReviewRun(request) {
       target,
       threadId: result.threadId,
       sourceThreadId: result.sourceThreadId,
+      ...runtimeFields(result),
       codex: {
         status: result.status,
         stderr: result.stderr,
@@ -500,6 +511,7 @@ async function executeReviewRun(request) {
       exitStatus: result.status,
       threadId: result.threadId,
       turnId: result.turnId,
+      ...runtimeFields(result),
       payload,
       rendered,
       errorMessage,
@@ -529,6 +541,7 @@ async function executeReviewRun(request) {
     review: reviewName,
     target,
     threadId: result.threadId,
+    ...runtimeFields(result),
     context: {
       repoRoot: context.repoRoot,
       branch: context.branch,
@@ -550,6 +563,7 @@ async function executeReviewRun(request) {
     exitStatus: result.status,
     threadId: result.threadId,
     turnId: result.turnId,
+    ...runtimeFields(result),
     payload,
     rendered: renderReviewResult(parsed, {
       reviewLabel: reviewName,
@@ -622,6 +636,7 @@ async function executeTaskRun(request) {
   const payload = {
     status: result.status,
     threadId: result.threadId,
+    ...runtimeFields(result),
     rawOutput,
     touchedFiles: result.touchedFiles,
     fileChanges: result.fileChangeList,
@@ -632,6 +647,7 @@ async function executeTaskRun(request) {
     exitStatus: result.status,
     threadId: result.threadId,
     turnId: result.turnId,
+    ...runtimeFields(result),
     payload,
     rendered,
     errorMessage,
