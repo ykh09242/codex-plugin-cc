@@ -2684,3 +2684,51 @@ test("task --resume-last continues the thread of a task whose worker died", () =
   assert.equal(resume.status, 0, resume.stderr);
   assert.equal(resume.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
 });
+
+test("a task whose turn fails on the Codex side stores the readable reason", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "turn-fails-with-error");
+  initGitRepo(repo);
+
+  const task = run("node", [SCRIPT, "task", "investigate the flaky test"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(task.status, 1);
+  assert.equal(
+    task.stdout,
+    "unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model.\n"
+  );
+  assert.match(task.stderr, /\[codex\] Codex error: unexpected status 400 Bad Request: Unsupported value: ultra/);
+
+  const status = run("node", [SCRIPT, "status", "--json"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(status.status, 0, status.stderr);
+  const job = JSON.parse(status.stdout).latestFinished;
+  assert.equal(job.status, "failed");
+  assert.equal(job.summary, "unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model.");
+  assert.equal(job.errorMessage, "unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model.");
+
+  const text = run("node", [SCRIPT, "status"], { cwd: repo, env: buildEnv(binDir) });
+  assert.match(text.stdout, /Error: unexpected status 400 Bad Request: Unsupported value: ultra is not supported with this model\./);
+});
+
+test("an error Codex will retry does not mark the task as failed", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "retry-then-complete");
+  initGitRepo(repo);
+
+  const task = run("node", [SCRIPT, "task", "investigate the flaky test"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(task.status, 0, task.stderr);
+  assert.match(task.stderr, /Codex is retrying after an error: stream disconnected before completion/);
+  assert.doesNotMatch(task.stderr, /Codex error:/);
+
+  const status = run("node", [SCRIPT, "status", "--json"], { cwd: repo, env: buildEnv(binDir) });
+  const job = JSON.parse(status.stdout).latestFinished;
+  assert.equal(job.status, "completed");
+  assert.equal(job.errorMessage, undefined);
+});
