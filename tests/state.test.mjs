@@ -4,8 +4,19 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { spawn, spawnSync } from "node:child_process";
+
 import { makeTempDir } from "./helpers.mjs";
-import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
+import {
+  loadState,
+  resolveJobFile,
+  resolveJobLogFile,
+  resolveStateDir,
+  resolveStateFile,
+  saveState,
+  upsertJob,
+  writeJobFile
+} from "../plugins/codex/scripts/lib/state.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -102,4 +113,73 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
   );
+});
+
+test("concurrent processes updating the same state keep every job", async () => {
+  const workspace = makeTempDir();
+  const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
+  const workers = 4;
+  const jobsPerWorker = 10;
+  const script = `
+    const { upsertJob } = await import(${JSON.stringify(stateModule)});
+    const [workspace, worker, count] = process.argv.slice(1);
+    for (let index = 0; index < Number(count); index += 1) {
+      upsertJob(workspace, { id: \`job-\${worker}-\${index}\`, status: "completed" });
+    }
+  `;
+
+  await Promise.all(
+    Array.from({ length: workers }, (_, worker) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script, workspace, String(worker), String(jobsPerWorker)], {
+          stdio: ["ignore", "ignore", "pipe"]
+        });
+        let stderr = "";
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(stderr || `exit ${code}`))));
+      })
+    )
+  );
+
+  const ids = loadState(workspace).jobs.map((job) => job.id).sort();
+  assert.equal(ids.length, workers * jobsPerWorker);
+  assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), "state.lock")), false);
+});
+
+test("a lock left behind by a dead process does not block state updates", () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  fs.mkdirSync(stateDir, { recursive: true });
+  const lockPath = path.join(stateDir, "state.lock");
+  const finished = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+  fs.writeFileSync(lockPath, finished.stdout, "utf8");
+
+  const startedAt = Date.now();
+  upsertJob(workspace, { id: "job-after-stale-lock", status: "completed" });
+
+  assert.ok(Date.now() - startedAt < 4000, "a stale lock should be broken instead of waited out");
+  assert.deepEqual(
+    loadState(workspace).jobs.map((job) => job.id),
+    ["job-after-stale-lock"]
+  );
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("state and job files are replaced atomically without leftover temp files", () => {
+  const workspace = makeTempDir();
+  upsertJob(workspace, { id: "job-a", status: "running" });
+  writeJobFile(workspace, "job-a", { id: "job-a", status: "running" });
+  upsertJob(workspace, { id: "job-a", status: "completed" });
+  writeJobFile(workspace, "job-a", { id: "job-a", status: "completed" });
+
+  const stateDir = resolveStateDir(workspace);
+  const leftovers = [...fs.readdirSync(stateDir), ...fs.readdirSync(path.join(stateDir, "jobs"))].filter((name) =>
+    name.endsWith(".tmp")
+  );
+  assert.deepEqual(leftovers, []);
+  assert.equal(loadState(workspace).jobs[0].status, "completed");
+  assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(workspace, "job-a"), "utf8")).status, "completed");
 });
