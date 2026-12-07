@@ -144,8 +144,28 @@ test("collectReviewContext skips broken untracked symlinks instead of crashing",
   const context = collectReviewContext(cwd, target);
 
   assert.equal(target.mode, "working-tree");
-  assert.match(context.content, /### broken-link/);
-  assert.match(context.content, /skipped: broken symlink or unreadable file/i);
+  assert.match(context.content, /### broken-link\n\(skipped: symlink\)/);
+});
+
+test("collectReviewContext never inlines the target of an untracked symlink", { skip: process.platform === "win32" }, () => {
+  const root = makeTempDir();
+  const cwd = path.join(root, "repo");
+  fs.mkdirSync(cwd);
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(root, "outside.txt"), "OUTSIDE_SECRET_MARKER\n");
+  fs.symlinkSync(path.join("..", "outside.txt"), path.join(cwd, "notes.txt"));
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v2');\n");
+
+  const target = resolveReviewTarget(cwd, {});
+  // The lightweight path (includeDiff: false) still inlines untracked files.
+  for (const options of [{ includeDiff: true }, { includeDiff: false }]) {
+    const context = collectReviewContext(cwd, target, options);
+    assert.match(context.content, /### notes\.txt\n\(skipped: symlink\)/);
+    assert.doesNotMatch(context.content, /OUTSIDE_SECRET_MARKER/);
+  }
 });
 
 test("collectReviewContext falls back to lightweight context for larger adversarial reviews", () => {
@@ -209,4 +229,21 @@ test("collectReviewContext keeps untracked file content in lightweight working t
   assert.doesNotMatch(context.content, /TRACKED_MARKER_[AB]/);
   assert.match(context.content, /## Untracked Files/);
   assert.match(context.content, /UNTRACKED_RISK_MARKER/);
+});
+
+test("collectReviewContext keeps the first status column and non-ASCII file names", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "a.js"), "one\n");
+  run("git", ["add", "a.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "a.js"), "two\n");
+  fs.writeFileSync(path.join(cwd, "café.js"), "const café = 1;\n");
+
+  const context = collectReviewContext(cwd, { mode: "working-tree", label: "working tree diff" });
+
+  // The index column of the first entry is blank; trimming the section used to drop it.
+  assert.match(context.content, /## Git Status\n\n M a\.js\n\?\? café\.js\n/);
+  assert.ok(context.changedFiles.includes("café.js"), JSON.stringify(context.changedFiles));
+  assert.match(context.content, /const café = 1;/);
 });

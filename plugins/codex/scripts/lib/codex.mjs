@@ -95,7 +95,8 @@ function shorten(text, limit = 72) {
   if (normalized.length <= limit) {
     return normalized;
   }
-  return `${normalized.slice(0, limit - 3)}...`;
+  // Don't cut a surrogate pair in half: app-server drops a request whose JSON has a lone surrogate.
+  return `${normalized.slice(0, limit - 3).replace(/[\uD800-\uDBFF]$/, "")}...`;
 }
 
 function looksLikeVerificationCommand(command) {
@@ -104,8 +105,16 @@ function looksLikeVerificationCommand(command) {
   );
 }
 
+// Prompts shaped by the gpt-5-4-prompting skill carry the job in a `<task>` block,
+// often after other instructions, so name the thread after that block when present.
+function taskThreadNameSource(prompt) {
+  const text = String(prompt ?? "");
+  const taskBlock = /<task>([\s\S]*?)(?:<\/task>|$)/.exec(text)?.[1];
+  return taskBlock?.trim() ? taskBlock : text;
+}
+
 function buildTaskThreadName(prompt) {
-  const excerpt = shorten(prompt, 56);
+  const excerpt = shorten(taskThreadNameSource(prompt), 56);
   return excerpt ? `${TASK_THREAD_PREFIX}: ${excerpt}` : TASK_THREAD_PREFIX;
 }
 
@@ -248,7 +257,10 @@ function describeStartedItem(state, item) {
         phase: looksLikeVerificationCommand(item.command) ? "verifying" : "running"
       };
     case "fileChange":
-      return { message: `Applying ${item.changes.length} file change(s).`, phase: "editing" };
+      return {
+        message: `Applying ${Array.isArray(item.changes) ? item.changes.length : 0} file change(s).`,
+        phase: "editing"
+      };
     case "mcpToolCall":
       return { message: `Calling ${item.server}/${item.tool}.`, phase: "investigating" };
     case "dynamicToolCall":
@@ -559,9 +571,12 @@ function applyTurnNotification(state, message) {
 async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
   const previousHandler = client.notificationHandler;
+  let startResponded = false;
 
   client.setNotificationHandler((message) => {
-    if (!state.turnId) {
+    // A turn/start response may omit turn.id. Buffer only until the start
+    // request settles, not until a turn ID happens to become available.
+    if (!startResponded) {
       state.bufferedNotifications.push(message);
       return;
     }
@@ -598,6 +613,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       }
     }
     state.bufferedNotifications.length = 0;
+    startResponded = true;
 
     if (response.turn?.status && response.turn.status !== "inProgress") {
       completeTurn(state, response.turn);
@@ -621,7 +637,8 @@ async function withAppServer(cwd, fn) {
     const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
     const shouldRetryDirect =
       (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
-      (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
+      (brokerRequested &&
+        (error?.code === "ENOENT" || error?.code === "ECONNREFUSED" || error?.code === "ETIMEDOUT"));
 
     if (client) {
       await client.close().catch(() => {});

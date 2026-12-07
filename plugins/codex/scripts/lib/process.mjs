@@ -66,7 +66,13 @@ export function terminateProcessTree(pid, options = {}) {
   if (platform === "win32") {
     const result = runCommandImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
       cwd: options.cwd,
-      env: options.env
+      env: options.env,
+      // runCommand prefers process.env.SHELL on Windows, so under Git Bash this
+      // ran as `bash -c "taskkill /PID ..."` and MSYS path conversion rewrote
+      // the /PID switch into C:/Program Files/Git/PID, failing every kill with
+      // "ERROR: Invalid argument/option". taskkill takes /-switches and an
+      // argument array, so it does not need a shell.
+      shell: false
     });
 
     if (!result.error && result.status === 0) {
@@ -100,20 +106,18 @@ export function terminateProcessTree(pid, options = {}) {
   try {
     killImpl(-pid, "SIGTERM");
     return { attempted: true, delivered: true, method: "process-group" };
-  } catch (error) {
-    if (error?.code !== "ESRCH") {
-      try {
-        killImpl(pid, "SIGTERM");
-        return { attempted: true, delivered: true, method: "process" };
-      } catch (innerError) {
-        if (innerError?.code === "ESRCH") {
-          return { attempted: true, delivered: false, method: "process" };
-        }
-        throw innerError;
+  } catch {
+    // The group kill also fails with ESRCH when the pid is alive but does not lead its
+    // own process group (e.g. a companion started in the foreground of a shell).
+    try {
+      killImpl(pid, "SIGTERM");
+      return { attempted: true, delivered: true, method: "process" };
+    } catch (error) {
+      if (error?.code === "ESRCH") {
+        return { attempted: true, delivered: false, method: "process" };
       }
+      throw error;
     }
-
-    return { attempted: true, delivered: false, method: "process-group" };
   }
 }
 

@@ -25,7 +25,7 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /run_in_background:\s*true/);
   assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" review "\$ARGUMENTS"`/);
   assert.match(source, /description:\s*"Codex review"/);
-  assert.match(source, /Do not call `BashOutput`/);
+  assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
@@ -53,7 +53,7 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /run_in_background:\s*true/);
   assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" adversarial-review "\$ARGUMENTS"`/);
   assert.match(source, /description:\s*"Codex adversarial review"/);
-  assert.match(source, /Do not call `BashOutput`/);
+  assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
@@ -104,7 +104,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(rescue, /--background\|--wait/);
   assert.match(rescue, /--resume\|--fresh/);
   assert.match(rescue, /--model <model\|spark>/);
-  assert.match(rescue, /--effort <none\|minimal\|low\|medium\|high\|xhigh>/);
+  assert.match(rescue, /--effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>/);
   assert.match(rescue, /task-resume-candidate --json/);
   assert.match(rescue, /AskUserQuestion/);
   assert.match(rescue, /Continue current Codex thread/);
@@ -150,7 +150,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /Map `spark` to `--model gpt-5\.3-codex-spark`/i);
   assert.match(runtimeSkill, /If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only/i);
   assert.match(runtimeSkill, /Strip it before calling `task`/i);
-  assert.match(runtimeSkill, /`--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`/i);
+  assert.match(runtimeSkill, /`--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`/i);
   assert.match(runtimeSkill, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
   assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return nothing/i);
   assert.match(readme, /`codex:codex-rescue` subagent/i);
@@ -208,6 +208,27 @@ test("hooks keep session-end cleanup and stop gating enabled", () => {
   assert.match(source, /SessionEnd/);
   assert.match(source, /stop-review-gate-hook\.mjs/);
   assert.match(source, /session-lifecycle-hook\.mjs/);
+});
+
+test("stop-review task timeout leaves headroom under the Stop hook timeout", () => {
+  const hookSource = read("scripts/stop-review-gate-hook.mjs");
+  const hooks = JSON.parse(read("hooks/hooks.json"));
+  const stopHook = hooks.hooks.Stop.flatMap((entry) => entry.hooks).find((hook) =>
+    String(hook.command ?? "").includes("stop-review-gate-hook.mjs")
+  );
+  const hookTimeoutMs = Number(stopHook?.timeout) * 1000;
+  const timeoutMatch = hookSource.match(/const STOP_REVIEW_TIMEOUT_MS = ([^;]+);/);
+  assert.ok(timeoutMatch, "STOP_REVIEW_TIMEOUT_MS should be declared");
+  assert.match(timeoutMatch[1], /^[\d\s.*+\-/()]+$/);
+  const innerTimeoutMs = new Function(`return (${timeoutMatch[1]});`)();
+  const timeoutMessageMatch = hookSource.match(/timed out after ([0-9]+) minutes/);
+
+  assert.equal(Number.isFinite(hookTimeoutMs), true);
+  assert.equal(hookTimeoutMs, 900000);
+  assert.equal(Number.isFinite(innerTimeoutMs), true);
+  assert.equal(innerTimeoutMs < hookTimeoutMs, true);
+  assert.equal(hookTimeoutMs - innerTimeoutMs >= 30000, true);
+  assert.equal(Number(timeoutMessageMatch?.[1]) * 60 * 1000, innerTimeoutMs);
 });
 
 test("setup command can offer Codex install and still points users to codex login", () => {
