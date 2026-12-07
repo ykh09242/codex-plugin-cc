@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - Serialize state updates with a per-workspace lock and write state and job files atomically, so concurrent jobs no longer drop each other's updates
 - Mark queued or running jobs whose process is gone as failed, so a crashed worker or a foreground run killed by a timeout no longer stays "running" and blocks `--resume`
