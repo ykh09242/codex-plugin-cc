@@ -49,7 +49,7 @@ test("buildSandboxOverride widens the thread's own policy and keeps its settings
   assert.equal(buildSandboxOverride({ type: "dangerFullAccess" }, { network: true }), null);
 });
 
-test("declineServerRequest answers questions meant for a person with a refusal", () => {
+test("declineServerRequest answers requests meant for a person with a refusal", () => {
   assert.deepEqual(declineServerRequest("item/commandExecution/requestApproval"), { decision: "decline" });
   assert.deepEqual(declineServerRequest("item/fileChange/requestApproval"), { decision: "decline" });
   assert.deepEqual(declineServerRequest("item/permissions/requestApproval"), { permissions: {}, scope: "turn" });

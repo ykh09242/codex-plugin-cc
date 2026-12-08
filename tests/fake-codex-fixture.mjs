@@ -960,6 +960,45 @@ rl.on("line", (line) => {
 	          const requestId = nextServerRequestId++;
 	          pendingServerRequests.set(requestId, () => emitTurnCompleted(thread.id, turnId, items));
 	          send({ id: requestId, method: "item/commandExecution/requestApproval", params: { kind: "command", threadId: thread.id, turnId, itemId: "cmd_1", startedAtMs: 1, environmentId: null, command: "curl https://example.com" } });
+	        } else if (BEHAVIOR === "asks-questions") {
+	          // A question mid-turn (request_user_input), then a final answer that ends with one.
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          const requestId = nextServerRequestId++;
+	          pendingServerRequests.set(requestId, () =>
+	            emitTurnCompleted(thread.id, turnId, [
+	              {
+	                completed: {
+	                  type: "agentMessage",
+	                  id: "msg_q_" + turnId,
+	                  text: "Planned the cache on Redis.",
+	                  phase: "final_answer",
+	                  questions: [{ title: "Should cached entries expire after an hour?", options: ["Yes", "No"] }]
+	                }
+	              }
+	            ])
+	          );
+	          send({
+	            id: requestId,
+	            method: "item/tool/requestUserInput",
+	            params: {
+	              threadId: thread.id,
+	              turnId,
+	              itemId: "rui_1",
+	              questions: [
+	                {
+	                  id: "db_choice",
+	                  header: "Database",
+	                  question: "Which database should the cache use?",
+	                  isOther: true,
+	                  isSecret: false,
+	                  options: [
+	                    { label: "Redis (Recommended)", description: "Fast, already deployed." },
+	                    { label: "SQLite", description: "No new service." }
+	                  ]
+	                }
+	              ]
+	            }
+	          });
 	        } else if (BEHAVIOR === "retry-then-complete") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          send({

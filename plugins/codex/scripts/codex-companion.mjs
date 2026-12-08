@@ -895,6 +895,7 @@ async function executeTaskRun(request) {
       fileChanges,
       diffFile: snapshot?.diffFile ?? null,
       autoReviews: result.autoReviews,
+      questions: result.questions ?? [],
       goal: result.goal ?? null,
       goalTurns: result.goalTurns ?? null,
       warnings: result.warnings
@@ -914,6 +915,7 @@ async function executeTaskRun(request) {
     fileChanges,
     diffFile: snapshot?.diffFile ?? null,
     autoReviews: result.autoReviews ?? [],
+    questions: result.questions ?? [],
     ...(result.goal ? { goal: result.goal, goalTurns: result.goalTurns } : {}),
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary

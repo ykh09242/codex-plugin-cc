@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Questions Codex asks during a run (request_user_input, which plan mode uses) now get a reply that tells Codex to go with the option it recommends and say what it assumed, instead of an empty answer, and results end with a `Questions from Codex:` list of them and their options, along with the questions Codex ends its answer with (`questions` in `--json`); answer them with `/codex:rescue --resume`
 - The plugin now opts into Codex's experimental API, which the new plan mode, permission profiles, follow-up queue and background process cleanup need; the stable requests and notifications it already used are unchanged. A shared Codex runtime that an older plugin version started in the current Claude Code session refuses those options, and the error now says to start a new session
 
 ## 1.2.1
