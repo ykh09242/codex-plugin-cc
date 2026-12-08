@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Codex rescue subagent
-argument-hint: "[--background|--wait] [--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>] [--output-schema <file>] [what Codex should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>] [--output-schema <file>] [--reasoning-summary <auto|concise|detailed|none>] [what Codex should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -26,6 +26,7 @@ Execution mode:
 - `--plan` runs the forwarded `task` call in Codex's plan mode: Codex explores read-only and answers with a proposed plan instead of making changes. Preserve it when present and never add it unless the user asked for a plan before any changes. It cannot be combined with `--goal`.
 - `--image <file>` (repeatable) sends an image file, such as a screenshot or mockup, to Codex with the task. Preserve it with its path, and add it when the user points at an image file the task is about.
 - `--output-schema <file>` makes Codex answer with JSON that follows the JSON Schema in the file. Preserve it with its path and never add it unless the user asked for a structured answer and gave or named a schema file. It cannot be combined with `--plan` or `--goal`.
+- `--reasoning-summary <auto|concise|detailed|none>` asks Codex for a summary of the model's reasoning at that level, which the result shows under `Reasoning:` (`none` turns it off). Preserve it when present and never add it unless the user asked to see how Codex reasoned.
 - `--keep-processes` leaves the commands Codex started in the background (a dev server, a watcher) running after the forwarded `task` call ends, instead of stopping them. Preserve it when present, and add it only when the user wants something Codex starts to keep running afterwards.
 - If the request includes `--resume`, do not ask whether to continue. The user already chose.
 - If the request includes `--fresh`, do not ask whether to continue. The user already chose.

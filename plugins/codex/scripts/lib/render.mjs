@@ -782,10 +782,23 @@ export function renderPlanNextStep(hasPlan) {
   return hasPlan ? "\nTo carry out this plan: /codex:rescue --resume --write <go ahead, or what to change>.\n" : "";
 }
 
+/**
+ * The Reasoning section of a task result, when the run asked for a reasoning summary with
+ * --reasoning-summary; without it the summary stays in --json only, as before.
+ */
+function renderRequestedReasoning(mode, reasoningSummary) {
+  if (!mode || mode === "none") {
+    return "";
+  }
+  const lines = [];
+  appendReasoningSection(lines, reasoningSummary);
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
-  const footer = `${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderRequestedReasoning(parsedResult?.reasoningSummaryMode, parsedResult?.reasoningSummary)}${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -928,7 +941,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 

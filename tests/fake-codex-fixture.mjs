@@ -1012,6 +1012,7 @@ rl.on("line", (line) => {
 	          serviceTier: message.params.serviceTier ?? null,
 	          serviceTierForTurn: message.params.serviceTierForTurn ?? null,
 	          outputSchema: message.params.outputSchema ?? null,
+	          summary: message.params.summary ?? null,
 	          prompt
 	        };
 	        saveState(state);
@@ -1185,7 +1186,7 @@ rl.on("line", (line) => {
                 }
               ]
             : []),
-          ...(BEHAVIOR === "with-reasoning"
+          ...(BEHAVIOR === "with-reasoning" && message.params.summary !== "none"
             ? [
                 {
                   completed: {
