@@ -1760,7 +1760,7 @@ export async function readCodexModelCatalog(cwd) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false, stopBackground = false }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -1788,9 +1788,19 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
     }
     await client.request("turn/interrupt", { threadId, turnId });
+    // The commands the job started in the background would otherwise keep running in the shared
+    // runtime until the session ends.
+    const backgroundStopped =
+      stopBackground && client.transport === "broker"
+        ? await client.request("thread/backgroundTerminals/clean", { threadId }).then(
+            () => true,
+            () => false
+          )
+        : false;
     return {
       attempted: true,
       interrupted: true,
+      backgroundStopped,
       transport: client.transport,
       detail: `Interrupted ${turnId} on ${threadId}.`
     };
@@ -1944,6 +1954,60 @@ export async function importExternalAgentSession(cwd, options = {}) {
   });
 }
 
+function describeBackgroundTerminal(entry) {
+  return {
+    command: String(entry?.command ?? "").trim() || "(unknown command)",
+    processId: entry?.processId != null ? String(entry.processId) : null,
+    cwd: entry?.cwd ?? null
+  };
+}
+
+/**
+ * Commands Codex started in the background (dev servers, watchers) keep running after the turn,
+ * in the app-server that ran it. The shared runtime lives for the whole Claude Code session, so
+ * once a run ends this stops the ones its threads left, or with `keep` only lists them. A one-off
+ * app-server takes them down when it exits, so there is nothing to do there. Returns
+ * `{ stopped, running }` lists, or null when Codex cannot list them (an older Codex or runtime).
+ */
+async function settleBackgroundTerminals(client, threadIds, { keep = false } = {}) {
+  if (client.transport !== "broker") {
+    return null;
+  }
+  const found = [];
+  try {
+    for (const threadId of threadIds) {
+      let cursor = null;
+      for (let page = 0; page < 5; page += 1) {
+        const response = await client.request("thread/backgroundTerminals/list", { threadId, ...(cursor ? { cursor } : {}) });
+        const entries = (response?.data ?? []).map(describeBackgroundTerminal);
+        if (entries.length > 0) {
+          found.push({ threadId, entries });
+        }
+        cursor = response?.nextCursor ?? null;
+        if (!cursor) {
+          break;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (keep || found.length === 0) {
+    return { stopped: [], running: found.flatMap((entry) => entry.entries) };
+  }
+  const stopped = [];
+  const running = [];
+  for (const { threadId, entries } of found) {
+    try {
+      await client.request("thread/backgroundTerminals/clean", { threadId });
+      stopped.push(...entries);
+    } catch {
+      running.push(...entries);
+    }
+  }
+  return { stopped, running };
+}
+
 /**
  * The collaboration mode a task turn sets, or null to keep the thread's. `--plan` runs the turn in
  * Codex's plan mode, which explores without editing and answers with a proposed plan; the mode
@@ -2095,6 +2159,15 @@ export async function runAppServerTurn(cwd, options = {}) {
         // The last goal update is enough.
       }
     }
+    const backgroundProcesses = await settleBackgroundTerminals(client, [...turnState.threadIds], {
+      keep: Boolean(options.keepProcesses)
+    });
+    if (backgroundProcesses?.stopped.length) {
+      emitProgress(
+        options.onProgress,
+        `Stopped ${backgroundProcesses.stopped.length} background process${backgroundProcesses.stopped.length === 1 ? "" : "es"} Codex left running.`
+      );
+    }
 
     return {
       status: buildResultStatus(turnState),
@@ -2108,6 +2181,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       autoReviews: turnState.autoReviews,
       questions: turnState.questions,
       proposedPlan: turnState.proposedPlan,
+      backgroundProcesses,
       goal: turnState.goal,
       goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
       finalMessage: turnState.lastAgentMessage,

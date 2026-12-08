@@ -578,6 +578,27 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/backgroundTerminals/list": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("thread/backgroundTerminals/list requires experimentalApi capability");
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        send({ id: message.id, result: { data: thread.backgroundTerminals || [], nextCursor: null } });
+        break;
+      }
+
+      case "thread/backgroundTerminals/clean": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("thread/backgroundTerminals/clean requires experimentalApi capability");
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        thread.backgroundTerminals = [];
+        state.backgroundCleaned = (state.backgroundCleaned || []).concat([message.params.threadId]);
+        saveState(state);
+        send({ id: message.id, result: {} });
+        break;
+      }
+
       case "thread/fork": {
         const source = state.threads.find((candidate) => candidate.id === message.params.threadId);
         if (!source) {
@@ -691,6 +712,12 @@ rl.on("line", (line) => {
 	        // Like Codex, a collaboration mode stays on the thread for later turns.
 	        if (message.params.collaborationMode) {
 	          thread.collaborationMode = message.params.collaborationMode;
+	        }
+	        // A command Codex leaves running in the background outlives the turn.
+	        if (prompt.includes("start the dev server")) {
+	          thread.backgroundTerminals = [
+	            { itemId: "cmd_bg_" + turnId, processId: "4242", command: "npm run dev", cwd: thread.cwd, osPid: null, cpuPercent: null, rssKb: null }
+	          ];
 	        }
 	        state.lastTurnStart = {
 	          threadId: message.params.threadId,

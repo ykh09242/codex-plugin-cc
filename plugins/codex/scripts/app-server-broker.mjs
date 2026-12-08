@@ -42,9 +42,9 @@ function send(socket, message) {
   socket.write(`${JSON.stringify(message)}\n`);
 }
 
-// Requests that act on another client's running turn: stopping it, adding to it, or pausing the
-// goal that keeps starting new turns.
-const TURN_CONTROL_METHODS = new Set(["turn/interrupt", "turn/steer", "thread/goal/clear"]);
+// Requests that act on another client's running turn: stopping it, adding to it, pausing the goal
+// that keeps starting new turns, or stopping the background processes it started.
+const TURN_CONTROL_METHODS = new Set(["turn/interrupt", "turn/steer", "thread/goal/clear", "thread/backgroundTerminals/clean"]);
 
 function isTurnControlRequest(message) {
   if (message?.method === "thread/goal/set") {

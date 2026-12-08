@@ -113,7 +113,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -885,6 +885,7 @@ async function executeTaskRun(request) {
     goal: request.goal ?? null,
     speed: request.speed ?? null,
     planMode: Boolean(request.plan),
+    keepProcesses: Boolean(request.keepProcesses),
     // A fork starts outside plan mode; a fork of a planning job says so, since the copied history
     // still carries plan mode's instructions.
     leavePlanMode: Boolean(forkSource?.planMode && !request.plan),
@@ -914,6 +915,7 @@ async function executeTaskRun(request) {
       autoReviews: result.autoReviews,
       questions: result.questions ?? [],
       proposedPlan: Boolean(result.proposedPlan),
+      backgroundProcesses: result.backgroundProcesses ?? null,
       goal: result.goal ?? null,
       goalTurns: result.goalTurns ?? null,
       warnings: result.warnings
@@ -935,6 +937,7 @@ async function executeTaskRun(request) {
     autoReviews: result.autoReviews ?? [],
     questions: result.questions ?? [],
     ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
+    ...(result.backgroundProcesses ? { backgroundProcesses: result.backgroundProcesses } : {}),
     ...(result.goal ? { goal: result.goal, goalTurns: result.goalTurns } : {}),
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary
@@ -1039,7 +1042,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
   return goal ? { ...withMode, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withMode;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, resumeLast, fork, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, resumeLast, fork, jobId }) {
   return {
     cwd,
     model,
@@ -1051,6 +1054,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     ...(access ? { access } : {}),
     ...(goal ? { goal } : {}),
     ...(plan ? { plan: true } : {}),
+    ...(keepProcesses ? { keepProcesses: true } : {}),
     resumeLast,
     ...(fork ? { fork: true } : {}),
     jobId
@@ -1221,7 +1225,7 @@ async function handleReview(argv) {
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan"]
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
   });
   warnAboutUnknownOptions(unknownOptions, "prompt text");
 
@@ -1249,6 +1253,7 @@ async function handleTask(argv) {
   const access = resolveTaskAccess(sandbox, options);
   const goal = resolveTaskGoal(options, prompt);
   const plan = Boolean(options.plan);
+  const keepProcesses = Boolean(options["keep-processes"]);
   if (plan && goal) {
     throw new Error("--plan only plans, so it cannot work toward a --goal. Plan first, then resume with --goal.");
   }
@@ -1273,6 +1278,7 @@ async function handleTask(argv) {
       goal,
       speed,
       plan,
+      keepProcesses,
       resumeLast,
       fork,
       jobId: job.id
@@ -1297,6 +1303,7 @@ async function handleTask(argv) {
         goal,
         speed,
         plan,
+        keepProcesses,
         resumeLast,
         fork,
         jobId: job.id,
@@ -1571,7 +1578,7 @@ async function handleCancel(argv) {
   const interruptCwd =
     workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
   const pauseGoal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
-  const interrupt = await interruptAppServerTurn(interruptCwd, { threadId, turnId, pauseGoal });
+  const interrupt = await interruptAppServerTurn(interruptCwd, { threadId, turnId, pauseGoal, stopBackground: true });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -1613,10 +1620,14 @@ async function handleCancel(argv) {
     status: "cancelled",
     title: job.title,
     turnInterruptAttempted: interrupt.attempted,
-    turnInterrupted: interrupt.interrupted
+    turnInterrupted: interrupt.interrupted,
+    backgroundStopped: Boolean(interrupt.backgroundStopped)
   };
+  if (interrupt.backgroundStopped) {
+    appendLogLine(job.logFile, "Stopped the background processes the job started.");
+  }
 
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  outputCommandResult(payload, renderCancelReport(nextJob, { backgroundStopped: Boolean(interrupt.backgroundStopped) }), options.json);
 }
 
 // Rescue job ids start with "task-"; any other first word belongs to the message.
