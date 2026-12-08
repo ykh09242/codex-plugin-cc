@@ -142,10 +142,11 @@ function formatTokenCount(value) {
 export function formatJobModel(job) {
   const model = typeof job?.model === "string" && job.model ? job.model : null;
   const effort = typeof job?.effort === "string" && job.effort ? job.effort : null;
+  const speed = typeof job?.speed === "string" && job.speed ? job.speed : null;
   if (!model && !effort) {
     return null;
   }
-  return [model ?? "default model", effort ? `effort ${effort}` : null].filter(Boolean).join(", ");
+  return [model ?? "default model", effort ? `effort ${effort}` : null, speed ? `${speed} speed` : null].filter(Boolean).join(", ");
 }
 
 /** "48.2k total, 41k input (30.1k cached), 7.2k output (1k reasoning)", or null without usage. */
@@ -588,7 +589,8 @@ function formatModelLine(entry) {
     return `- ${label}`;
   }
   const efforts = entry.efforts.map((effort) => (effort === entry.defaultEffort ? `${effort}*` : effort));
-  return `- ${label}: ${efforts.join(", ")}`;
+  const speeds = (entry.serviceTiers ?? []).map((tier) => tier.name.toLowerCase());
+  return `- ${label}: ${efforts.join(", ")}${speeds.length > 0 ? `; speeds: standard, ${speeds.join(", ")}` : ""}`;
 }
 
 /** The setup report's model lines: what this account can use and what each model takes. */
@@ -735,7 +737,7 @@ export function renderJobDiff(job, diff) {
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const resumeCommand = threadId ? `codex resume ${threadId}` : null;
-  const runtimeSource = { ...job, ...pickDefined(storedJob, ["model", "effort", "tokenUsage"]) };
+  const runtimeSource = { ...job, ...pickDefined(storedJob, ["model", "effort", "speed", "tokenUsage"]) };
   const trailer = [
     ...(threadId ? [`Codex session ID: ${threadId}`, `Resume in Codex: ${resumeCommand}`] : []),
     ...runtimeLines(runtimeSource)

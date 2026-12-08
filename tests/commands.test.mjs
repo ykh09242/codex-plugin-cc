@@ -147,7 +147,9 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /quoted heredoc/i);
   assert.match(runtimeSkill, /Never add `--sandbox danger-full-access` on your own/i);
   assert.match(runtimeSkill, /`--network`, `--allow-git` or `--auto-review`, pass them through to `task` unchanged\. Never add them on your own/i);
-  assert.match(rescue, /\[--goal\] \[--goal-budget <tokens>\]/);
+  assert.match(rescue, /\[--goal\] \[--goal-budget <tokens>\] \[--speed <fast\|standard>\]/);
+  assert.match(agent, /Pass `--speed <fast\|standard>` through when the request includes it, and never add it yourself/);
+  assert.match(runtimeSkill, /`--speed <fast\|standard>`, pass it through to `task` unchanged/);
   assert.match(agent, /Pass `--goal` and `--goal-budget <tokens>` through when the request includes them, and never add them yourself/);
   assert.match(runtimeSkill, /`--goal` or `--goal-budget <tokens>`, pass them through to `task` unchanged/);
   assert.match(agent, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);

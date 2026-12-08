@@ -112,7 +112,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -205,6 +205,21 @@ function resolveTaskAccess(sandbox, options) {
     throw new Error("--allow-git lets Codex write the repository's .git, which a read-only run cannot. Add --write or drop --allow-git.");
   }
   return access;
+}
+
+/**
+ * `--speed standard` runs on Codex's default service tier; any other name (`fast`) is checked
+ * against the tiers the model offers before the run starts.
+ */
+function normalizeSpeed(value) {
+  if (value == null) {
+    return null;
+  }
+  const speed = String(value).trim().toLowerCase();
+  if (!/^[a-z][a-z0-9_-]*$/.test(speed)) {
+    throw new Error(`--speed takes a speed name such as fast or standard; got "${value}".`);
+  }
+  return speed === "default" ? "standard" : speed;
 }
 
 /**
@@ -615,6 +630,7 @@ function runtimeFields(result) {
   return {
     model: result.model ?? null,
     effort: result.effort ?? null,
+    ...(result.speed ? { speed: result.speed } : {}),
     tokenUsage: result.tokenUsage ?? null
   };
 }
@@ -822,6 +838,7 @@ async function executeTaskRun(request) {
     writableRoots: access.allowGit ? getGitDirectories(workspaceRoot) : [],
     autoReview: Boolean(access.autoReview),
     goal: request.goal ?? null,
+    speed: request.speed ?? null,
     sandbox,
     onProgress: request.onProgress,
     planTool: true,
@@ -968,11 +985,12 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
   return goal ? { ...job, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : job;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, resumeLast, jobId }) {
   return {
     cwd,
     model,
     effort,
+    ...(speed ? { speed } : {}),
     prompt,
     write,
     sandbox,
@@ -1146,7 +1164,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget"],
+    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "network", "allow-git", "auto-review", "goal"]
   });
   warnAboutUnknownOptions(unknownOptions, "prompt text");
@@ -1155,6 +1173,7 @@ async function handleTask(argv) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
+  const speed = normalizeSpeed(options.speed);
   const prompt = readTaskPrompt(cwd, options, positionals);
 
   const resumeLast = Boolean(options["resume-last"] || options.resume);
@@ -1185,6 +1204,7 @@ async function handleTask(argv) {
       sandbox,
       access,
       goal,
+      speed,
       resumeLast,
       jobId: job.id
     });
@@ -1206,6 +1226,7 @@ async function handleTask(argv) {
         sandbox,
         access,
         goal,
+        speed,
         resumeLast,
         jobId: job.id,
         onProgress: progress

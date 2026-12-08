@@ -1261,9 +1261,41 @@ function listVisibleModels(catalog) {
  * a thread has started. `fallbackModel` is the model the run will use when none was requested.
  * Returns `{ warnings }`, or throws. Without a catalog it checks nothing.
  */
-export function checkModelRequest(catalog, { model = null, effort = null, fallbackModel = null } = {}) {
+/**
+ * The service tier for `--speed`: "standard" is Codex's default tier, any other name has to be a
+ * tier the model offers ("fast" is the "Fast" tier, id "priority"). Without a catalog entry to
+ * check against, "fast" maps to "priority" and other names pass through.
+ */
+function resolveSpeed(target, speed) {
+  if (!speed) {
+    return null;
+  }
+  if (speed === "standard") {
+    return { id: "default", label: "standard" };
+  }
+  if (!target) {
+    return { id: speed === "fast" ? "priority" : speed, label: speed };
+  }
+  const tier = (target.serviceTiers ?? []).find((entry) => entry.name.toLowerCase() === speed || entry.id.toLowerCase() === speed);
+  if (!tier) {
+    const offered = ["standard", ...(target.serviceTiers ?? []).map((entry) => entry.name.toLowerCase())];
+    throw new Error(`${target.model} has no "${speed}" speed. It offers: ${offered.join(", ")}.`);
+  }
+  return { id: tier.id, label: tier.name.toLowerCase() };
+}
+
+/** "fast" for a tier id the model lists, the id itself otherwise, null for Codex's default tier. */
+function labelServiceTier(target, tierId) {
+  if (!tierId || tierId === "default") {
+    return null;
+  }
+  const tier = (target?.serviceTiers ?? []).find((entry) => entry.id === tierId);
+  return tier ? tier.name.toLowerCase() : tierId;
+}
+
+export function checkModelRequest(catalog, { model = null, effort = null, fallbackModel = null, speed = null } = {}) {
   if (!catalog?.available) {
-    return { warnings: [] };
+    return { warnings: [], serviceTier: resolveSpeed(null, speed), target: null };
   }
   const warnings = [];
   if (model) {
@@ -1286,7 +1318,7 @@ export function checkModelRequest(catalog, { model = null, effort = null, fallba
   if (upgrade) {
     warnings.push(upgrade);
   }
-  return { warnings };
+  return { warnings, serviceTier: resolveSpeed(target, speed), target };
 }
 
 async function readConfiguredModels(client, cwd) {
@@ -1329,10 +1361,13 @@ async function checkModelRequestWithClient(client, cwd, request) {
   const catalog = await readModelCatalogForConfig(client, cwd);
   const configured = catalog.configured;
   if (!catalog.available) {
-    return { warnings: [], configured };
+    return { warnings: [], serviceTier: resolveSpeed(null, request.speed ?? null), target: null, configured };
   }
   const fallbackModel = request.review ? configured.reviewModel ?? configured.model : configured.model;
-  return { ...checkModelRequest(catalog, { model: request.model ?? null, effort: request.effort ?? null, fallbackModel }), configured };
+  return {
+    ...checkModelRequest(catalog, { model: request.model ?? null, effort: request.effort ?? null, fallbackModel, speed: request.speed ?? null }),
+    configured
+  };
 }
 
 function collectRunWarnings(...lists) {
@@ -1833,7 +1868,7 @@ export async function runAppServerTurn(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
-    const modelCheck = await checkModelRequestWithClient(client, cwd, { model: options.model, effort: options.effort });
+    const modelCheck = await checkModelRequestWithClient(client, cwd, { model: options.model, effort: options.effort, speed: options.speed });
     for (const warning of modelCheck.warnings) {
       emitProgress(options.onProgress, `Warning: ${warning}`);
     }
@@ -1870,11 +1905,15 @@ export async function runAppServerTurn(cwd, options = {}) {
     // an effort passed to turn/start overrides the thread's for this turn.
     const model = threadResponse.model || options.model || null;
     const effort = options.effort ?? threadResponse.reasoningEffort ?? null;
+    // A model can run on a faster tier by default; the label says so even without --speed.
+    const serviceTier = modelCheck.serviceTier ?? null;
+    const speed = serviceTier?.label ?? labelServiceTier(modelCheck.target, threadResponse.serviceTier ?? null);
 
     emitProgress(options.onProgress, `Thread ready (${threadId}).`, "starting", {
       threadId,
       model,
-      effort
+      effort,
+      ...(speed ? { speed } : {})
     });
 
     const prompt = options.prompt?.trim() || options.defaultPrompt || "";
@@ -1900,6 +1939,8 @@ export async function runAppServerTurn(cwd, options = {}) {
           model: options.model ?? null,
           effort: options.effort ?? null,
           ...(sandboxPolicy ? { sandboxPolicy } : {}),
+          // A goal's later turns start on their own, so its tier has to stay on the thread.
+          ...(serviceTier ? (goal ? { serviceTier: serviceTier.id } : { serviceTierForTurn: serviceTier.id }) : {}),
           outputSchema: options.outputSchema ?? null
         });
         if (goal) {
@@ -1938,6 +1979,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       turnId: turnState.turnId,
       model: turnState.modelReroute?.toModel ?? model,
       effort,
+      speed,
       tokenUsage: summarizeTokenUsage(turnState),
       warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
       autoReviews: turnState.autoReviews,

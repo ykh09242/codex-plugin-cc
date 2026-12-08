@@ -31,6 +31,7 @@ function normalizeProgressEvent(value) {
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
       model: typeof value.model === "string" && value.model.trim() ? value.model.trim() : null,
       effort: typeof value.effort === "string" && value.effort.trim() ? value.effort.trim() : null,
+      speed: typeof value.speed === "string" && value.speed.trim() ? value.speed.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
       logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
@@ -46,6 +47,7 @@ function normalizeProgressEvent(value) {
     turnId: null,
     model: null,
     effort: null,
+    speed: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
     logBody: null
@@ -107,6 +109,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastTurnId = null;
   let lastModel = null;
   let lastEffort = null;
+  let lastSpeed = null;
   let lastPlan = null;
   let lastGoal = null;
 
@@ -142,6 +145,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     if (normalized.effort && normalized.effort !== lastEffort) {
       lastEffort = normalized.effort;
       patch.effort = normalized.effort;
+      changed = true;
+    }
+
+    if (normalized.speed && normalized.speed !== lastSpeed) {
+      lastSpeed = normalized.speed;
+      patch.speed = normalized.speed;
       changed = true;
     }
 
