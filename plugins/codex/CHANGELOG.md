@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:clear --delete-threads` deletes the Codex threads of cleared rescue jobs for good, history included, instead of archiving them; like `--archive-threads` it leaves threads a kept job still uses. Archiving and deleting now go through the repository's shared Codex runtime first, which has the threads of recent runs open, so they no longer fail with "already has an active writer"
 - `/codex:rescue --fork <prompt>` copies the latest rescue thread into a new Codex thread and runs the prompt there, so another approach can start from the same context while the original thread stays as it was; it keeps the original run's model, works while that job is still running, and status shows `Forked from:`
 - `/codex:rescue --speed fast` runs the task on the model's Fast service tier and `--speed standard` on the regular one; the speed is checked against the tiers the model offers, `/codex:setup` lists each model's speeds, and status and results show the speed next to the model (also when a model runs fast by default)
 - `/codex:rescue --goal` makes the task a Codex goal: Codex keeps starting turns until it marks the goal complete (or blocked), and `--goal-budget <tokens>` caps the tokens it may spend. Results end with a `Goal:` line on how it ended, `/codex:status` shows the goal's status and tokens, and `/codex:cancel` pauses the goal before it stops the turn so no further turns start. The shared broker keeps a goal's stream open across its turns

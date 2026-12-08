@@ -271,12 +271,14 @@ Removes finished job records and their logs. Running and queued jobs are always 
 - `--all-workspaces` clears every repository, and also drops the plugin state of folders that no longer exist.
 - A job id clears just that job, from any repository.
 - `--archive-threads` also archives the Codex threads of cleared rescue tasks, so they leave `codex resume`'s list. A thread that a kept job still uses is left alone. Review threads are not kept by Codex, so there is nothing to archive for them.
+- `--delete-threads` deletes those threads instead, with their history, for good: `codex unarchive` cannot bring them back. The same threads are left alone. A thread another running Codex has open (another Claude Code session, a `codex` window) cannot be deleted until that Codex closes it; the report names any it could not delete.
 
 Examples:
 
 ```bash
 /codex:clear
 /codex:clear --all-workspaces --archive-threads
+/codex:clear --delete-threads
 /codex:clear task-abc123
 ```
 

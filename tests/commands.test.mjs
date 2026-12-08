@@ -278,7 +278,7 @@ test("setup command can offer Codex install and still points users to codex logi
 test("clear command runs the companion and keeps active jobs", () => {
   const clear = read("commands/clear.md");
   assert.match(clear, /disable-model-invocation: true/);
-  assert.match(clear, /argument-hint: '\[job-id\] \[--all-workspaces\] \[--archive-threads\]'/);
+  assert.match(clear, /argument-hint: '\[job-id\] \[--all-workspaces\] \[--archive-threads\|--delete-threads\]'/);
   assert.match(clear, /codex-companion\.mjs" clear "\$ARGUMENTS"/);
   assert.match(clear, /Running jobs are kept on purpose/);
   const status = read("commands/status.md");

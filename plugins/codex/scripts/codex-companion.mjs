@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
     archiveCodexThreads,
+    deleteCodexThreads,
     buildPersistentTaskThreadName,
     checkModelRequest,
     DEFAULT_CONTINUE_PROMPT,
@@ -1450,13 +1451,16 @@ function handleTaskResumeCandidate(argv) {
 async function handleClear(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json", "all-workspaces", "archive-threads"]
+    booleanOptions: ["json", "all-workspaces", "archive-threads", "delete-threads"]
   });
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   if (reference && options["all-workspaces"]) {
     throw new Error("Pass either a job id or --all-workspaces to /codex:clear, not both.");
+  }
+  if (options["archive-threads"] && options["delete-threads"]) {
+    throw new Error("Choose --archive-threads (reversible with `codex unarchive`) or --delete-threads (permanent), not both.");
   }
 
   let targets;
@@ -1481,7 +1485,8 @@ async function handleClear(argv) {
   );
 
   let archive = null;
-  if (options["archive-threads"]) {
+  let deletion = null;
+  if (options["archive-threads"] || options["delete-threads"]) {
     const keptThreads = new Set(results.flatMap((result) => result.remaining.map((job) => job.threadId)).filter(Boolean));
     // Only task threads persist in Codex; review threads are ephemeral and already gone.
     const candidates = [
@@ -1492,11 +1497,12 @@ async function handleClear(argv) {
       )
     ];
     const skipped = candidates.filter((threadId) => keptThreads.has(threadId));
-    const outcome = await archiveCodexThreads(
-      cwd,
-      candidates.filter((threadId) => !keptThreads.has(threadId))
-    );
-    archive = { ...outcome, skipped };
+    const threadIds = candidates.filter((threadId) => !keptThreads.has(threadId));
+    if (options["delete-threads"]) {
+      deletion = { ...(await deleteCodexThreads(cwd, threadIds)), skipped };
+    } else {
+      archive = { ...(await archiveCodexThreads(cwd, threadIds)), skipped };
+    }
   }
 
   const report = {
@@ -1508,9 +1514,10 @@ async function handleClear(argv) {
       kept: result.kept.map((job) => job.id),
       stateRemoved: result.stateRemoved
     })),
-    archive
+    archive,
+    ...(deletion ? { deletion } : {})
   };
-  if (archive && archive.failed.length > 0) {
+  if ((archive && archive.failed.length > 0) || (deletion && deletion.failed.length > 0)) {
     process.exitCode = 1;
   }
   outputCommandResult(report, renderClearReport(report), options.json);
