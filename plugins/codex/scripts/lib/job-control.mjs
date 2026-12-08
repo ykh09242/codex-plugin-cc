@@ -404,7 +404,9 @@ export function resolveResultJob(cwd, reference) {
   throw new Error("No finished Codex jobs found for this repository yet.");
 }
 
+/** The active job `/codex:<action>` acts on: the one named, or the session's only active job. */
 export function resolveCancelableJob(cwd, reference, options = {}) {
+  const action = options.action ?? "cancel";
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
@@ -436,14 +438,14 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
     return { workspaceRoot, job: sessionScopedActiveJobs[0] };
   }
   if (sessionScopedActiveJobs.length > 1) {
-    throw new Error("Multiple Codex jobs are active. Pass a job id to /codex:cancel.");
+    throw new Error(`Multiple Codex jobs are active. Pass a job id to /codex:${action}.`);
   }
 
   if (getCurrentSessionId(options)) {
-    throw new Error("No active Codex jobs to cancel for this session.");
+    throw new Error(`No active Codex jobs to ${action} for this session.`);
   }
 
-  throw new Error("No active Codex jobs to cancel.");
+  throw new Error(`No active Codex jobs to ${action}.`);
 }
 
 export const DEFAULT_MAX_ALL_WORKSPACE_JOBS = 20;

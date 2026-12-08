@@ -770,6 +770,18 @@ export function renderCancelReport(job) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+export function renderSteerReport(job, message) {
+  return [
+    "# Codex Steer",
+    "",
+    `Sent to ${job.id}: ${message}`,
+    "",
+    "Codex reads it at its next step and keeps going from there.",
+    `- Check progress: /codex:status ${job.id}`,
+    ""
+  ].join("\n");
+}
+
 function formatAgo(value, nowMs = Date.now()) {
   const time = Date.parse(value ?? "");
   if (!Number.isFinite(time)) {

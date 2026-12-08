@@ -42,8 +42,11 @@ function send(socket, message) {
   socket.write(`${JSON.stringify(message)}\n`);
 }
 
-function isInterruptRequest(message) {
-  return message?.method === "turn/interrupt";
+// Requests that act on another client's running turn: stopping it, or adding to it.
+const TURN_CONTROL_METHODS = new Set(["turn/interrupt", "turn/steer"]);
+
+function isTurnControlRequest(message) {
+  return TURN_CONTROL_METHODS.has(message?.method);
 }
 
 function writePidFile(pidFile) {
@@ -208,12 +211,12 @@ async function main() {
           continue;
         }
 
-        const allowInterruptDuringActiveStream =
-          isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
+        const allowTurnControlDuringActiveStream =
+          isTurnControlRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
 
         if (
           ((activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
-          !allowInterruptDuringActiveStream
+          !allowTurnControlDuringActiveStream
         ) {
           send(socket, {
             id: message.id,
@@ -222,7 +225,7 @@ async function main() {
           continue;
         }
 
-        if (allowInterruptDuringActiveStream) {
+        if (allowTurnControlDuringActiveStream) {
           try {
             const result = await appClient.request(message.method, message.params ?? {});
             send(socket, { id: message.id, result });

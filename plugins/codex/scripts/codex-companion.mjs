@@ -20,6 +20,7 @@ import {
     getSessionRuntimeStatus,
     importExternalAgentSession,
     interruptAppServerTurn,
+    steerAppServerTurn,
     parseStructuredOutput,
     readableCodexErrorMessage,
     readCodexModelCatalog,
@@ -82,6 +83,7 @@ import {
   renderJobDiff,
   renderStoredJobResult,
   renderCancelReport,
+  renderSteerReport,
   renderJobStatusReport,
   renderSetupReport,
   renderStatusReport,
@@ -115,6 +117,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "  node scripts/codex-companion.mjs steer [job-id] <message> [--json]",
       "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
     ].join("\n")
   );
@@ -880,7 +883,7 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
 }
 
 function renderQueuedTaskLaunch(payload) {
-  return `${payload.title} started in the background as ${payload.jobId}. Check /codex:status ${payload.jobId} for progress.\n`;
+  return `${payload.title} started in the background as ${payload.jobId}. Check /codex:status ${payload.jobId} for progress, or change its course with /codex:steer ${payload.jobId} <message>.\n`;
 }
 
 function getJobKindLabel(kind, jobClass) {
@@ -1482,6 +1485,44 @@ async function handleCancel(argv) {
   outputCommandResult(payload, renderCancelReport(nextJob), options.json);
 }
 
+// Rescue job ids start with "task-"; any other first word belongs to the message.
+const TASK_JOB_REFERENCE = /^task-[a-z0-9-]+$/i;
+
+async function handleSteer(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json"]
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const reference = TASK_JOB_REFERENCE.test(positionals[0] ?? "") ? positionals[0] : "";
+  const message = (reference ? positionals.slice(1) : positionals).join(" ").trim();
+  if (!message) {
+    throw new Error("Say what Codex should do differently: /codex:steer [job-id] <message>.");
+  }
+
+  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+    resolveCancelableJob(lookupCwd, reference, { env: process.env, action: "steer" })
+  );
+  if (job.jobClass !== "task") {
+    throw new Error(`Job ${job.id} is a review; only rescue jobs take new instructions while they run.`);
+  }
+  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
+  const threadId = existing.threadId ?? job.threadId ?? null;
+  const turnId = existing.turnId ?? job.turnId ?? null;
+
+  // The job's Codex runs in the broker of the repository that started it.
+  const steerCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
+  const steer = await steerAppServerTurn(steerCwd, { threadId, turnId, message });
+  if (!steer.sent) {
+    throw new Error(`Could not send the message to ${job.id}: ${steer.detail}`);
+  }
+  appendLogLine(job.logFile, `Steered by user: ${message}`);
+
+  const payload = { jobId: job.id, threadId, turnId, message, sent: true };
+  outputCommandResult(payload, renderSteerReport(job, message), options.json);
+}
+
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
@@ -1521,6 +1562,9 @@ async function main() {
       break;
     case "cancel":
       await handleCancel(argv);
+      break;
+    case "steer":
+      await handleSteer(argv);
       break;
     case "clear":
       await handleClear(argv);

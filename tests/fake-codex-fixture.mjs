@@ -818,7 +818,7 @@ rl.on("line", (line) => {
             }
             send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
           }, 60);
-        } else if (BEHAVIOR === "interruptible-slow-task") {
+        } else if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "interruptible-long-task") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const timer = setTimeout(() => {
 	            if (!interruptibleTurns.has(turnId)) {
@@ -831,7 +831,7 @@ rl.on("line", (line) => {
 	              }
 	            }
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
-	          }, 5000);
+	          }, BEHAVIOR === "interruptible-long-task" ? 30000 : 5000);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
@@ -899,6 +899,18 @@ rl.on("line", (line) => {
 	        } else {
 	          emitTurnCompleted(thread.id, turnId, items);
 	        }
+	        break;
+	      }
+
+	      case "turn/steer": {
+	        const active = interruptibleTurns.get(message.params.expectedTurnId);
+	        if (!active || active.threadId !== message.params.threadId) {
+	          throw new Error("expected active turn id " + message.params.expectedTurnId + " but found none");
+	        }
+	        const text = (message.params.input || []).filter((item) => item.type === "text").map((item) => item.text).join("\\n");
+	        state.steers = [...(state.steers || []), { threadId: message.params.threadId, turnId: message.params.expectedTurnId, text }];
+	        saveState(state);
+	        send({ id: message.id, result: { turnId: message.params.expectedTurnId } });
 	        break;
 	      }
 
