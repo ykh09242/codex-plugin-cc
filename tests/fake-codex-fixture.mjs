@@ -703,6 +703,31 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "turn/settings/update": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("turn/settings/update requires experimentalApi capability");
+        }
+        if (process.env.FAKE_CODEX_STEP_SWITCHING === "off") {
+          throw new Error("turn settings updates require the step_model_switching feature");
+        }
+        const running = interruptibleTurns.get(message.params.turnId);
+        const applied = Boolean(running && running.threadId === message.params.threadId);
+        const { threadId, turnId, ...changed } = message.params;
+        state.turnSettingsUpdates = (state.turnSettingsUpdates || []).concat([{ threadId, turnId, changed, applied }]);
+        saveState(state);
+        send({ id: message.id, result: { status: applied ? "applied" : "targetUnavailable" } });
+        break;
+      }
+
+      case "thread/settings/update": {
+        const { threadId, ...changed } = message.params;
+        ensureThread(state, threadId);
+        state.threadSettingsUpdates = (state.threadSettingsUpdates || []).concat([{ threadId, changed }]);
+        saveState(state);
+        send({ id: message.id, result: {} });
+        break;
+      }
+
       case "mcpServerStatus/list": {
         if (BEHAVIOR === "mcp-status-unsupported") {
           send({ id: message.id, error: { code: -32601, message: "Unsupported method: mcpServerStatus/list" } });

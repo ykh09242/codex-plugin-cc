@@ -6,7 +6,12 @@ import path from "node:path";
 import process from "node:process";
 
 import { parseArgs } from "./lib/args.mjs";
-import { BROKER_BUSY_RPC_CODE, CodexAppServerClient, FOLLOW_UP_QUEUED_NOTIFICATION } from "./lib/app-server.mjs";
+import {
+  BROKER_BUSY_RPC_CODE,
+  CodexAppServerClient,
+  FOLLOW_UP_QUEUED_NOTIFICATION,
+  SETTINGS_CHANGED_NOTIFICATION
+} from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
@@ -44,7 +49,8 @@ function send(socket, message) {
 
 // Requests that act on another client's running turn: stopping it, adding to it, queueing a
 // message for after it, pausing the goal that keeps starting new turns, stopping the background
-// processes it started, or asking it a side question that stays out of its thread.
+// processes it started, asking it a side question that stays out of its thread, or changing its
+// model, effort or speed (with the model catalog and config reads that check such a change).
 const TURN_CONTROL_METHODS = new Set([
   "turn/interrupt",
   "turn/steer",
@@ -52,8 +58,14 @@ const TURN_CONTROL_METHODS = new Set([
   "thread/goal/clear",
   "thread/backgroundTerminals/clean",
   "thread/turns/list",
-  "thread/sample"
+  "thread/sample",
+  "turn/settings/update",
+  "thread/settings/update",
+  "model/list",
+  "config/read"
 ]);
+
+const CHANGED_SETTING_FIELDS = ["model", "effort", "serviceTier"];
 
 function isTurnControlRequest(message) {
   if (message?.method === "thread/goal/set") {
@@ -299,6 +311,13 @@ async function main() {
             if (message.method === "thread/queue/add" && activeStreamSocket && !activeGoal && activeStreamThreadIds?.has(threadId)) {
               queuedFollowUps += 1;
               send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId } });
+            }
+            if (message.method === "thread/settings/update" && activeStreamSocket && activeStreamThreadIds?.has(threadId)) {
+              // The running job reports the model, effort and speed it ends with.
+              const changed = Object.fromEntries(
+                CHANGED_SETTING_FIELDS.filter((field) => message.params[field] !== undefined).map((field) => [field, message.params[field]])
+              );
+              send(activeStreamSocket, { method: SETTINGS_CHANGED_NOTIFICATION, params: { threadId, ...changed } });
             }
           } catch (error) {
             send(socket, {

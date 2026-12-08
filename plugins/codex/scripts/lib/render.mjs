@@ -961,18 +961,46 @@ export function renderAskReport(job, question, answer, options = {}) {
   return lines.join("\n");
 }
 
-export function renderSteerReport(job, message, options = {}) {
+function describeSteeredSettings(settings) {
   return [
-    "# Codex Steer",
-    "",
-    options.queued ? `Queued for ${job.id}: ${message}` : `Sent to ${job.id}: ${message}`,
-    "",
-    options.queued
-      ? "Codex starts a new turn with it when the current one ends; the job keeps running until that turn ends, and its result is that turn's answer."
-      : "Codex reads it at its next step and keeps going from there.",
-    `- Check progress: /codex:status ${job.id}`,
-    ""
-  ].join("\n");
+    settings.model ? `model ${settings.model}` : null,
+    settings.effort ? `effort ${settings.effort}` : null,
+    settings.speed ? `${settings.speed} speed` : null
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+export function renderSteerReport(job, message, options = {}) {
+  const lines = ["# Codex Steer", ""];
+  const settings = options.settings ?? null;
+  if (settings) {
+    lines.push(`Changed for ${job.id}: ${describeSteeredSettings(settings)}.`);
+    if (settings.runningTurn === "applied") {
+      lines.push("Codex uses them from the running turn's next step, and in the turns after it.");
+    } else {
+      const reason = settings.runningTurnDetail ? ` (${settings.runningTurnDetail})` : "";
+      lines.push(`The running turn keeps its settings${reason}; Codex uses the new ones from the next turn it starts.`);
+      if (!options.queued && !options.goal) {
+        lines.push(`This job runs one turn, so they reach Codex with a follow-up: /codex:steer ${job.id} --queue <message>`);
+      }
+    }
+    for (const warning of settings.warnings ?? []) {
+      lines.push(`Warning: ${warning}`);
+    }
+    lines.push("");
+  }
+  if (message) {
+    lines.push(
+      options.queued ? `Queued for ${job.id}: ${message}` : `Sent to ${job.id}: ${message}`,
+      "",
+      options.queued
+        ? "Codex starts a new turn with it when the current one ends; the job keeps running until that turn ends, and its result is that turn's answer."
+        : "Codex reads it at its next step and keeps going from there."
+    );
+  }
+  lines.push(`- Check progress: /codex:status ${job.id}`, "");
+  return lines.join("\n");
 }
 
 function formatAgo(value, nowMs = Date.now()) {
