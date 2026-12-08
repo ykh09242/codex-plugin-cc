@@ -1,6 +1,6 @@
 ---
 description: Show the stored final output for a finished Codex job; a job id from another repository works too
-argument-hint: '[job-id]'
+argument-hint: '[job-id] [--diff]'
 disable-model-invocation: true
 allowed-tools: Bash(node:*)
 ---
@@ -13,3 +13,5 @@ Present the full command output to the user. Do not summarize or condense it. Pr
 - File paths and line numbers exactly as reported
 - Any error messages or parse errors
 - Follow-up commands such as `/codex:status <id>` and `/codex:review`
+
+With `--diff`, the output is the patch of what changed in the working tree during a rescue run. Show it whole, in its diff block.

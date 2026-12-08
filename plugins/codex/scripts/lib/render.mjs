@@ -496,8 +496,11 @@ export function renderNativeReviewResult(result, meta) {
 
 const FILE_CHANGE_MARKERS = { added: "A", deleted: "D", modified: "M", moved: "R" };
 
-/** The "Files changed by Codex" footer for a task result, or "" when Codex changed nothing. */
-export function renderFileChanges(fileChanges) {
+/**
+ * The "Files changed by Codex" footer for a task result, or "" when Codex changed nothing. With a
+ * job whose patch was saved, it ends with the command that shows the patch.
+ */
+export function renderFileChanges(fileChanges, options = {}) {
   if (!Array.isArray(fileChanges) || fileChanges.length === 0) {
     return "";
   }
@@ -506,6 +509,9 @@ export function renderFileChanges(fileChanges) {
     const marker = FILE_CHANGE_MARKERS[entry?.change] ?? "M";
     const target = entry?.change === "moved" && entry.movedTo ? ` -> ${entry.movedTo}` : "";
     lines.push(`  ${marker} ${entry?.path ?? "(unknown)"}${target}`);
+  }
+  if (options.diffFile && options.jobId) {
+    lines.push(`Full diff: /codex:result ${options.jobId} --diff`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -564,7 +570,8 @@ function withNewline(text) {
 
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
-  const footer = `${renderFileChanges(parsedResult?.fileChanges)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
+  const footer = `${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -674,6 +681,15 @@ export function renderJobStatusReport(job, options = {}) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+/** `/codex:result --diff`: the patch of what changed in the working tree during a task run. */
+export function renderJobDiff(job, diff) {
+  if (!diff) {
+    return `No diff was saved for ${job.id}. A diff is saved for rescue runs that could write in a Git repository and changed files there.\n`;
+  }
+  const fence = diff.includes("```") ? "~~~~" : "```";
+  return `# Diff of ${job.id}\n\n${fence}diff\n${withNewline(diff)}${fence}\n`;
+}
+
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const resumeCommand = threadId ? `codex resume ${threadId}` : null;
@@ -694,7 +710,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 
