@@ -3,8 +3,8 @@ import process from "node:process";
 
 /**
  * The shell a command runs through when the caller does not choose: none on POSIX. On Windows,
- * npm installs `codex` and `npm` itself as .cmd shims, and Node starts those only through a shell.
- * Git Bash's SHELL is preferred over cmd.exe there.
+ * `codex` (installed by npm) and `npm` itself are .cmd shims, and Node starts those only through a
+ * shell. Git Bash's SHELL is preferred over cmd.exe there.
  */
 export function defaultShell() {
   return process.platform === "win32" ? (process.env.SHELL || true) : false;
@@ -16,8 +16,9 @@ const PLAIN_SHELL_WORD = /^[\w.:=@+\/-]+$/;
 /**
  * The file and arguments to give spawn or spawnSync for `command args...` under `shell`.
  *
- * With a shell, Node only joins the arguments with spaces, and Node 24+ warns about that on every
- * run (DEP0190). So the command line is joined here and handed over without arguments. Only plain
+ * With a shell, Node only joins the arguments with spaces, and Node 24+ warns about that (DEP0190)
+ * whenever arguments come with the shell option. So the command line is joined here and handed
+ * over without arguments. Only plain
  * words are accepted: anything a shell would read as syntax (spaces, quotes, &, |, $, %, ...) is
  * refused, so a command whose arguments carry such values must run with `shell: false`.
  */
