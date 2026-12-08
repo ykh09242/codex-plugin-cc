@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
 - Rescue runs that can write outside a Git repository now keep a diff too: with no working tree to compare, the plugin saves the diff Codex reports for the edits it made with its patch tool (`turn/diff/updated`, the latest per turn), so `Full diff: /codex:result <job> --diff` works there. The diff notes that shell edits are not in it, and `--json` marks it `diffSource: "codex"`
 - `/codex:rescue --output-schema <file>` makes Codex answer with JSON that follows the JSON Schema in the file (strict mode, so objects need `additionalProperties: false` and every property required). The result is the indented JSON and `--json` adds it parsed as `structuredOutput`; an answer that is not JSON is kept and flagged (`structuredOutputError`). A missing or invalid schema file stops before the run, it cannot be combined with `--plan` or `--goal`, and status shows `Output schema: <file>`
