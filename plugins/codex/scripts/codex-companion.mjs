@@ -29,13 +29,22 @@ import {
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
-import { collectReviewContext, ensureGitRepository, getGitDirectories, resolveReviewTarget } from "./lib/git.mjs";
+import {
+  collectReviewContext,
+  diffSnapshots,
+  ensureGitRepository,
+  getGitDirectories,
+  resolveReviewTarget,
+  snapshotPatch,
+  snapshotWorkingTree
+} from "./lib/git.mjs";
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
   resolveConfigRoot,
+  resolveJobDiffFile,
   setConfig,
   upsertJob,
   writeJobFile
@@ -70,6 +79,7 @@ import {
   renderCodexWarnings,
   renderNativeReviewResult,
   renderReviewResult,
+  renderJobDiff,
   renderStoredJobResult,
   renderCancelReport,
   renderJobStatusReport,
@@ -698,6 +708,53 @@ async function executeReviewRun(request) {
 }
 
 
+/**
+ * Compares the working tree with the snapshot taken before the run and saves the patch next to the
+ * job, for `/codex:result --diff`. Returns `{ root, changes, diffFile }`, or null without a snapshot.
+ */
+function recordWorkingTreeChanges(workspaceRoot, before, jobId) {
+  if (!before) {
+    return null;
+  }
+  const after = snapshotWorkingTree(workspaceRoot);
+  const changes = diffSnapshots(before, after);
+  if (!changes) {
+    return null;
+  }
+  let diffFile = null;
+  const patch = changes.length > 0 && jobId ? snapshotPatch(before, after) : null;
+  if (patch) {
+    diffFile = resolveJobDiffFile(workspaceRoot, jobId);
+    fs.writeFileSync(diffFile, patch, "utf8");
+  }
+  return { root: before.root, changes, diffFile };
+}
+
+/**
+ * The working tree comparison decides what changed for files it can see; Codex's own list adds the
+ * ones it cannot, such as ignored files and files outside the repository. Codex's order comes first.
+ */
+function mergeFileChanges(codexChanges, snapshotChanges) {
+  const snapshotByPath = new Map(snapshotChanges.map((entry) => [entry.path, entry]));
+  const merged = [];
+  const seen = new Set();
+  for (const entry of codexChanges ?? []) {
+    const fromSnapshot = snapshotByPath.get(entry.path);
+    const next = fromSnapshot ?? entry;
+    if (!seen.has(next.path)) {
+      seen.add(next.path);
+      merged.push(next);
+    }
+  }
+  for (const entry of snapshotChanges) {
+    if (!seen.has(entry.path)) {
+      seen.add(entry.path);
+      merged.push(entry);
+    }
+  }
+  return merged;
+}
+
 async function executeTaskRun(request) {
   const workspaceRoot = resolveWorkspaceRoot(request.cwd);
   ensureCodexAvailable(request.cwd);
@@ -723,6 +780,10 @@ async function executeTaskRun(request) {
   }
 
   const access = request.access ?? {};
+  const sandbox = request.sandbox ?? resolveTaskSandbox({ write: request.write });
+  // Codex reports the edits it makes with its patch tool, not the ones its shell commands make, so
+  // a run that can write compares the working tree before and after instead.
+  const before = sandbox === "read-only" ? null : snapshotWorkingTree(workspaceRoot);
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -732,12 +793,18 @@ async function executeTaskRun(request) {
     network: Boolean(access.network),
     writableRoots: access.allowGit ? getGitDirectories(workspaceRoot) : [],
     autoReview: Boolean(access.autoReview),
-    sandbox: request.sandbox ?? resolveTaskSandbox({ write: request.write }),
+    sandbox,
     onProgress: request.onProgress,
     planTool: true,
     persistThread: true,
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
+
+  const snapshot = recordWorkingTreeChanges(workspaceRoot, before, request.jobId);
+  const fileChanges = snapshot ? mergeFileChanges(result.fileChangeList, snapshot.changes) : result.fileChangeList;
+  const touchedFiles = snapshot
+    ? [...new Set([...result.touchedFiles, ...snapshot.changes.flatMap((entry) => [entry.path, entry.movedTo].filter(Boolean).map((file) => path.join(snapshot.root, file)))])]
+    : result.touchedFiles;
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const errorMessage = describeRunFailure(result, taskMetadata.title);
@@ -747,7 +814,8 @@ async function executeTaskRun(request) {
       rawOutput,
       failureMessage,
       reasoningSummary: result.reasoningSummary,
-      fileChanges: result.fileChangeList,
+      fileChanges,
+      diffFile: snapshot?.diffFile ?? null,
       autoReviews: result.autoReviews,
       warnings: result.warnings
     },
@@ -762,8 +830,9 @@ async function executeTaskRun(request) {
     threadId: result.threadId,
     ...runtimeFields(result),
     rawOutput,
-    touchedFiles: result.touchedFiles,
-    fileChanges: result.fileChangeList,
+    touchedFiles,
+    fileChanges,
+    diffFile: snapshot?.diffFile ?? null,
     autoReviews: result.autoReviews ?? [],
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary
@@ -1213,7 +1282,7 @@ async function handleStatus(argv) {
 async function handleResult(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json"]
+    booleanOptions: ["json", "diff"]
   });
 
   const cwd = resolveCommandCwd(options);
@@ -1222,12 +1291,25 @@ async function handleResult(argv) {
     resolveResultJob(lookupCwd, reference)
   );
   const storedJob = readStoredJob(workspaceRoot, job.id);
+  if (options.diff) {
+    const diff = readJobDiff(storedJob);
+    outputCommandResult({ job, diff }, renderJobDiff(job, diff), options.json);
+    return;
+  }
   const payload = {
     job,
     storedJob
   };
 
   outputCommandResult(payload, renderStoredJobResult(job, storedJob), options.json);
+}
+
+function readJobDiff(storedJob) {
+  const diffFile = storedJob?.result?.diffFile ?? null;
+  if (!diffFile || !fs.existsSync(diffFile)) {
+    return null;
+  }
+  return fs.readFileSync(diffFile, "utf8");
 }
 
 function handleTaskResumeCandidate(argv) {

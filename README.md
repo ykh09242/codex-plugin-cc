@@ -228,7 +228,10 @@ Examples:
 ```bash
 /codex:result
 /codex:result task-abc123
+/codex:result task-abc123 --diff
 ```
+
+For a rescue run that could write files in a Git repository, the plugin compares the working tree before and after the run, so `Files changed by Codex:` also lists the files Codex changed with shell commands (a formatter, `sed`, a code generator), not only the ones it edited with its patch tool. Ignored files only show up when Codex edited them with its patch tool. The comparison covers the whole working tree, so edits someone else makes in the repository during the run show up too. `--diff` prints the patch of those changes. The plugin builds the snapshots in a temporary index, so your index, stash and branches stay as they are.
 
 A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status` and `/codex:cancel` look it up in the repository that recorded it.
 

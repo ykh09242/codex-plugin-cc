@@ -835,6 +835,14 @@ rl.on("line", (line) => {
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
+	        } else if (BEHAVIOR === "shell-edits") {
+	          // Edits made by shell commands: no fileChange items, only the files on disk.
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          fs.appendFileSync(path.join(thread.cwd, "README.md"), "formatted\\n");
+	          fs.mkdirSync(path.join(thread.cwd, "gen"), { recursive: true });
+	          fs.writeFileSync(path.join(thread.cwd, "gen", "out.txt"), "generated\\n");
+	          fs.writeFileSync(path.join(thread.cwd, "build.log"), "ignored\\n");
+	          emitTurnCompleted(thread.id, turnId, items);
 	        } else if (BEHAVIOR === "with-plan") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const planUpdate = (threadId, plan) => ({ method: "turn/plan/updated", params: { threadId, turnId, explanation: threadId === thread.id ? "Fix the parser first." : null, plan } });

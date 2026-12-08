@@ -295,6 +295,7 @@ function saveStateLocked(cwd, state) {
     }
     removeJobFile(resolveJobFile(cwd, job.id));
     removeFileIfExists(job.logFile);
+    removeFileIfExists(resolveJobDiffFile(cwd, job.id));
   }
 
   writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
@@ -420,6 +421,12 @@ function removeJobFile(jobFile) {
 export function resolveJobLogFile(cwd, jobId) {
   ensureStateDir(cwd);
   return path.join(resolveJobsDir(cwd), `${jobId}.log`);
+}
+
+/** Where a task job keeps the patch of what changed in the working tree during its run. */
+export function resolveJobDiffFile(cwd, jobId) {
+  ensureStateDir(cwd);
+  return path.join(resolveJobsDir(cwd), `${jobId}.diff`);
 }
 
 export function resolveJobFile(cwd, jobId) {

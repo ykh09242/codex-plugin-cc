@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import process from "node:process";
 
 import { isProbablyText } from "./fs.mjs";
 import { formatCommandFailure, runCommand, runCommandChecked } from "./process.mjs";
@@ -118,6 +120,86 @@ export function getGitDirectories(cwd) {
       return dir;
     }
   });
+}
+
+const SNAPSHOT_MAX_BUFFER = 64 * 1024 * 1024;
+const SNAPSHOT_CHANGE_KINDS = { A: "added", D: "deleted", M: "modified", T: "modified", R: "moved" };
+
+/**
+ * Records the working tree as a git tree object: tracked and untracked files, ignored ones left
+ * out. It stages into a temporary copy of the index, so the user's index, stash and refs stay as
+ * they are. Returns `{ root, tree }`, or null outside a repository or when git fails.
+ */
+export function snapshotWorkingTree(cwd) {
+  const top = git(cwd, ["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0 || top.error) {
+    return null;
+  }
+  const root = top.stdout.trim();
+  const indexPath = git(root, ["rev-parse", "--git-path", "index"]);
+  if (indexPath.status !== 0 || indexPath.error) {
+    return null;
+  }
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-snapshot-"));
+  try {
+    const tempIndex = path.join(tempDir, "index");
+    const realIndex = path.resolve(root, indexPath.stdout.trim());
+    // Starting from the real index lets git skip hashing every file it already knows unchanged.
+    if (fs.existsSync(realIndex)) {
+      fs.copyFileSync(realIndex, tempIndex);
+    }
+    const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
+    const added = git(root, ["add", "--all", "--", "."], { env, maxBuffer: SNAPSHOT_MAX_BUFFER });
+    if (added.status !== 0 || added.error) {
+      return null;
+    }
+    const tree = git(root, ["write-tree"], { env });
+    return tree.status === 0 && !tree.error ? { root, tree: tree.stdout.trim() } : null;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The files that differ between two snapshots of the same repository, as
+ * `{ path, change: "added" | "deleted" | "modified" | "moved", movedTo? }` with paths relative to
+ * the repository root. Null when git cannot compare them.
+ */
+export function diffSnapshots(before, after) {
+  if (!before || !after || before.root !== after.root) {
+    return null;
+  }
+  const result = git(before.root, ["diff-tree", "-r", "-M", "--name-status", "-z", before.tree, after.tree], {
+    maxBuffer: SNAPSHOT_MAX_BUFFER
+  });
+  if (result.status !== 0 || result.error) {
+    return null;
+  }
+  const fields = result.stdout.split("\0").filter(Boolean);
+  const changes = [];
+  for (let index = 0; index < fields.length; ) {
+    const code = fields[index++];
+    const change = SNAPSHOT_CHANGE_KINDS[code[0]] ?? "modified";
+    if (code[0] === "R" || code[0] === "C") {
+      const from = fields[index++];
+      const to = fields[index++];
+      changes.push(code[0] === "R" ? { path: from, change: "moved", movedTo: to } : { path: to, change: "added" });
+    } else {
+      changes.push({ path: fields[index++], change });
+    }
+  }
+  return changes;
+}
+
+/** The patch between two snapshots (renames detected, binary files noted), or null when git fails. */
+export function snapshotPatch(before, after) {
+  if (!before || !after || before.root !== after.root) {
+    return null;
+  }
+  const result = git(before.root, ["diff", "--no-color", "--no-ext-diff", "-M", before.tree, after.tree], {
+    maxBuffer: SNAPSHOT_MAX_BUFFER
+  });
+  return result.status === 0 && !result.error ? result.stdout : null;
 }
 
 export function getRepoRoot(cwd) {
