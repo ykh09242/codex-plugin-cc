@@ -879,6 +879,19 @@ async function executeReviewRun(request) {
 
 
 /**
+ * Without a working tree snapshot (outside a Git repository), saves Codex's own diff of the edits
+ * it made with its patch tool, for `/codex:result --diff`. Returns the file, or null.
+ */
+function recordCodexTurnDiff(workspaceRoot, turnDiff, jobId) {
+  if (!jobId || !turnDiff?.trim()) {
+    return null;
+  }
+  const diffFile = resolveJobDiffFile(workspaceRoot, jobId);
+  fs.writeFileSync(diffFile, turnDiff, "utf8");
+  return diffFile;
+}
+
+/**
  * Compares the working tree with the snapshot taken before the run and saves the patch next to the
  * job, for `/codex:result --diff`. Returns `{ root, changes, diffFile }`, or null without a snapshot.
  */
@@ -1009,6 +1022,9 @@ async function executeTaskRun(request) {
   });
 
   const snapshot = recordWorkingTreeChanges(workspaceRoot, before, request.jobId);
+  const codexDiffFile = snapshot || readOnly ? null : recordCodexTurnDiff(workspaceRoot, result.turnDiff, request.jobId);
+  const diffFile = snapshot?.diffFile ?? codexDiffFile;
+  const diffSource = snapshot?.diffFile ? "workingTree" : codexDiffFile ? "codex" : null;
   const fileChanges = snapshot ? mergeFileChanges(result.fileChangeList, snapshot.changes) : result.fileChangeList;
   const touchedFiles = snapshot
     ? [...new Set([...result.touchedFiles, ...snapshot.changes.flatMap((entry) => [entry.path, entry.movedTo].filter(Boolean).map((file) => path.join(snapshot.root, file)))])]
@@ -1025,7 +1041,7 @@ async function executeTaskRun(request) {
       failureMessage,
       reasoningSummary: result.reasoningSummary,
       fileChanges,
-      diffFile: snapshot?.diffFile ?? null,
+      diffFile,
       autoReviews: result.autoReviews,
       questions: result.questions ?? [],
       proposedPlan: Boolean(result.proposedPlan),
@@ -1048,7 +1064,8 @@ async function executeTaskRun(request) {
     rawOutput,
     touchedFiles,
     fileChanges,
-    diffFile: snapshot?.diffFile ?? null,
+    diffFile,
+    ...(diffSource ? { diffSource } : {}),
     autoReviews: result.autoReviews ?? [],
     questions: result.questions ?? [],
     ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
@@ -1565,7 +1582,8 @@ async function handleResult(argv) {
   const storedJob = readStoredJob(workspaceRoot, job.id);
   if (options.diff) {
     const diff = readJobDiff(storedJob);
-    outputCommandResult({ job, diff }, renderJobDiff(job, diff), options.json);
+    const diffSource = diff ? storedJob?.result?.diffSource ?? "workingTree" : null;
+    outputCommandResult({ job, diff, diffSource }, renderJobDiff(job, diff, diffSource), options.json);
     return;
   }
   const payload = {

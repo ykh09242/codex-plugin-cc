@@ -30,6 +30,7 @@
  *   error: unknown,
  *   messages: Array<{ lifecycle: string, phase: string | null, text: string }>,
  *   fileChanges: ThreadItem[],
+ *   turnDiffs: Map<string, string>,
  *   commandExecutions: ThreadItem[],
  *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
@@ -502,6 +503,7 @@ function createTurnCaptureState(threadId, options = {}) {
     error: null,
     messages: [],
     fileChanges: [],
+    turnDiffs: new Map(),
     commandExecutions: [],
     tokenUsageByThread: new Map(),
     modelReroute: null,
@@ -939,6 +941,14 @@ function recordItem(state, item, lifecycle, threadId = null) {
   }
 }
 
+/** The run's patch-tool edits as one patch: the last diff of each turn, in the order they began. */
+function joinTurnDiffs(turnDiffs) {
+  return [...turnDiffs.values()]
+    .filter((diff) => diff.trim())
+    .map((diff) => (diff.endsWith("\n") ? diff : `${diff}\n`))
+    .join("");
+}
+
 function applyTurnNotification(state, message) {
   switch (message.method) {
     case "thread/started":
@@ -993,6 +1003,12 @@ function applyTurnNotification(state, message) {
       break;
     case "thread/tokenUsage/updated":
       recordTokenUsage(state, message.params.threadId ?? null, message.params.tokenUsage);
+      break;
+    case "turn/diff/updated":
+      // Each update carries the turn's whole diff of patch-tool edits so far; keep the latest.
+      if (message.params.threadId && message.params.turnId) {
+        state.turnDiffs.set(`${message.params.threadId}:${message.params.turnId}`, String(message.params.diff ?? ""));
+      }
       break;
     case "model/rerouted":
       if ((message.params.threadId ?? null) === state.threadId) {
@@ -2440,6 +2456,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       fileChanges: turnState.fileChanges,
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
       fileChangeList: collectFileChangeList(turnState.fileChanges, cwd),
+      turnDiff: joinTurnDiffs(turnState.turnDiffs),
       commandExecutions: turnState.commandExecutions
     };
   });

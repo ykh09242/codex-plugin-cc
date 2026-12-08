@@ -1074,6 +1074,27 @@ rl.on("line", (line) => {
 	          setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), 2500);
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
+	        } else if (BEHAVIOR === "patch-diff") {
+	          // Edits made with the patch tool: Codex sends the turn's aggregated diff as it grows.
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          const notesDiff = "diff --git a/notes.txt b/notes.txt\\n--- a/notes.txt\\n+++ b/notes.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n";
+	          const addedDiff = "diff --git a/added.txt b/added.txt\\nnew file mode 100644\\n--- /dev/null\\n+++ b/added.txt\\n@@ -0,0 +1 @@\\n+fresh\\n";
+	          send({ method: "turn/diff/updated", params: { threadId: thread.id, turnId, diff: notesDiff } });
+	          send({ method: "turn/diff/updated", params: { threadId: "thr_elsewhere", turnId: "turn_elsewhere", diff: "diff --git a/other.txt b/other.txt\\n" } });
+	          send({ method: "turn/diff/updated", params: { threadId: thread.id, turnId, diff: notesDiff + addedDiff } });
+	          emitTurnCompleted(thread.id, turnId, items.concat([
+	            {
+	              completed: {
+	                type: "fileChange",
+	                id: "fc_patch_" + turnId,
+	                status: "completed",
+	                changes: [
+	                  { path: path.join(thread.cwd, "notes.txt"), kind: { type: "update", move_path: null }, diff: "" },
+	                  { path: path.join(thread.cwd, "added.txt"), kind: { type: "add" }, diff: "" }
+	                ]
+	              }
+	            }
+	          ]));
 	        } else if (BEHAVIOR === "shell-edits") {
 	          // Edits made by shell commands: no fileChange items, only the files on disk.
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
