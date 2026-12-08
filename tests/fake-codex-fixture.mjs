@@ -87,6 +87,10 @@ function buildConfigReadResult() {
   switch (BEHAVIOR) {
     case "review-model-configured":
       return { config: { model_provider: "openai", review_model: "gpt-6.2-astra" }, origins: {} };
+    case "retiring-config-model":
+      return { config: { model_provider: "openai", model: "gpt-5.6-sol", review_model: "gpt-9-imaginary" }, origins: {} };
+    case "luna-config-model":
+      return { config: { model_provider: "openai", model: "gpt-6-luna" }, origins: {} };
     case "provider-no-auth":
       return {
         config: { model_provider: "ollama" },
@@ -112,6 +116,42 @@ function buildConfigReadResult() {
         origins: {}
       };
   }
+}
+
+function catalogModel(model, options = {}) {
+  const efforts = options.efforts || ["low", "medium", "high", "xhigh", "max", "ultra"];
+  return {
+    id: model,
+    model,
+    upgrade: options.upgrade || null,
+    upgradeInfo: options.upgrade ? { model: options.upgrade, upgradeCopy: null, modelLink: null, migrationMarkdown: null, retirementAt: options.retirementAt || null } : null,
+    availabilityNux: null,
+    displayName: model,
+    description: "",
+    modelSpecialty: null,
+    hidden: Boolean(options.hidden),
+    supportedReasoningEfforts: efforts.map((effort) => ({ reasoningEffort: effort, description: "" })),
+    defaultReasoningEffort: options.defaultEffort || "medium",
+    inputModalities: ["text"],
+    supportsPersonality: false,
+    multiAgentVersion: null,
+    additionalSpeedTiers: [],
+    serviceTiers: options.serviceTiers || [],
+    defaultServiceTier: null,
+    availableAccessPrograms: null,
+    isDefault: Boolean(options.isDefault)
+  };
+}
+
+function modelCatalog() {
+  return [
+    catalogModel("gpt-6.2-sol", { isDefault: true, serviceTiers: [{ id: "priority", name: "Fast", description: "" }, { id: "ultrafast", name: "Ultrafast", description: "" }] }),
+    catalogModel("gpt-6.2-astra", { serviceTiers: [{ id: "priority", name: "Fast", description: "" }] }),
+    catalogModel("gpt-6-astra", { defaultEffort: "low" }),
+    catalogModel("gpt-6.1-sol"),
+    catalogModel("gpt-6-luna", { efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high" }),
+    catalogModel("gpt-5.6-sol", { hidden: true, upgrade: "gpt-6.2-sol", retirementAt: 1798070400 })
+  ];
 }
 
 function send(message) {
@@ -364,6 +404,20 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "model/list": {
+        if (BEHAVIOR === "models-unsupported") {
+          send({ id: message.id, error: { code: -32601, message: "Unsupported method: model/list" } });
+          break;
+        }
+        state.modelListCalls = (state.modelListCalls || 0) + 1;
+        saveState(state);
+        const models = modelCatalog().filter((model) => message.params.includeHidden || !model.hidden);
+        // Two pages, so callers must follow nextCursor.
+        const firstPage = !message.params.cursor;
+        send({ id: message.id, result: { data: firstPage ? models.slice(0, 3) : models.slice(3), nextCursor: firstPage ? "page-2" : null } });
+        break;
+      }
+
       case "config/read":
         if (BEHAVIOR === "config-read-fails") {
           throw new Error("config/read failed for cwd");
@@ -383,6 +437,10 @@ rl.on("line", (line) => {
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
+        if (BEHAVIOR === "with-deprecation-notice") {
+          send({ method: "deprecationNotice", params: { summary: "The \\"on-failure\\" approval policy is deprecated.", details: "Use on-request instead." } });
+          send({ method: "configWarning", params: { summary: "Unknown key ignored: experimental_thing", details: null, path: "/home/me/.codex/config.toml" } });
+        }
         break;
       }
 

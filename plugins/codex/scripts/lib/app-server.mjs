@@ -41,6 +41,22 @@ const DEFAULT_CAPABILITIES = {
   ]
 };
 
+// Notifications that carry a warning for the user, such as a model or setting Codex is retiring.
+// They can arrive outside any turn (on initialize or thread/start), so every client keeps them.
+const WARNING_NOTIFICATIONS = new Set(["deprecationNotice", "configWarning", "warning", "guardianWarning"]);
+
+/** One line for a Codex warning notification, or null when it has no text. */
+export function describeCodexWarning(message) {
+  const params = message?.params ?? {};
+  const summary = String(params.summary ?? params.message ?? "").trim();
+  if (!summary) {
+    return null;
+  }
+  const details = String(params.details ?? "").trim();
+  const where = typeof params.path === "string" && params.path ? ` (${params.path})` : "";
+  return `${summary}${where}${details ? ` ${details}` : ""}`.replace(/\s+/g, " ");
+}
+
 function buildJsonRpcError(code, message, data) {
   return data === undefined ? { code, message } : { code, message, data };
 }
@@ -67,6 +83,8 @@ class AppServerClientBase {
     this.notificationHandler = null;
     this.lineBuffer = "";
     this.transport = "unknown";
+    /** @type {string[]} */
+    this.warnings = [];
 
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
@@ -146,6 +164,13 @@ class AppServerClientBase {
         pending.resolve(message.result ?? {});
       }
       return;
+    }
+
+    if (message.method && WARNING_NOTIFICATIONS.has(message.method)) {
+      const warning = describeCodexWarning(message);
+      if (warning && !this.warnings.includes(warning)) {
+        this.warnings.push(warning);
+      }
     }
 
     if (message.method && this.notificationHandler) {

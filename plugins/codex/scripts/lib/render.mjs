@@ -327,6 +327,15 @@ export function renderSetupReport(report) {
     lines.push("Usage limits:", ...usageLines, "");
   }
 
+  const modelLines = renderModelLines(report.models);
+  if (modelLines.length > 0) {
+    lines.push("Models:", ...modelLines, "");
+  }
+
+  if (report.modelWarnings?.length > 0) {
+    lines.push("Model warnings:", ...report.modelWarnings.map((warning) => `- ${warning}`), "");
+  }
+
   if (report.actionsTaken.length > 0) {
     lines.push("Actions taken:");
     for (const action of report.actionsTaken) {
@@ -465,13 +474,42 @@ export function renderFileChanges(fileChanges) {
   return `${lines.join("\n")}\n`;
 }
 
+/** The "Codex warnings" footer (retiring models, config problems), or "" when there are none. */
+export function renderCodexWarnings(warnings) {
+  if (!Array.isArray(warnings) || warnings.length === 0) {
+    return "";
+  }
+  return `${["", "Codex warnings:", ...warnings.map((warning) => `- ${warning}`)].join("\n")}\n`;
+}
+
+function formatModelLine(entry) {
+  const label = entry.isDefault ? `${entry.model} (default)` : entry.model;
+  if (entry.efforts.length === 0) {
+    return `- ${label}`;
+  }
+  const efforts = entry.efforts.map((effort) => (effort === entry.defaultEffort ? `${effort}*` : effort));
+  return `- ${label}: ${efforts.join(", ")}`;
+}
+
+/** The setup report's model lines: what this account can use and what each model takes. */
+export function renderModelLines(models) {
+  if (!models) {
+    return [];
+  }
+  if (!models.available) {
+    return [`- not available${models.detail ? ` (${models.detail})` : ""}`];
+  }
+  const visible = models.models.filter((entry) => !entry.hidden);
+  return [...visible.map(formatModelLine), "  (reasoning efforts each model takes; * marks its default)"];
+}
+
 function withNewline(text) {
   return text.endsWith("\n") ? text : `${text}\n`;
 }
 
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
-  const footer = renderFileChanges(parsedResult?.fileChanges);
+  const footer = `${renderFileChanges(parsedResult?.fileChanges)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -569,7 +607,9 @@ export function renderStoredJobResult(job, storedJob) {
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
   if (rawOutput) {
-    return withTrailer(`${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}`);
+    return withTrailer(
+      `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+    );
   }
 
   if (storedJob?.rendered) {

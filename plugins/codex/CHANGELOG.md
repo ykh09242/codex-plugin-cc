@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Check `--model` and `--effort` against the models Codex offers before a run starts, so a misspelled model or an effort the model does not take stops at once with the valid choices; `/codex:setup --review-gate-model/--review-gate-effort` are checked the same way
+- `/codex:setup` lists the models Codex offers with the reasoning efforts each takes, and warns when your config's `model` or `review_model`, or the review gate's model, is unavailable or being retired
+- Results end with a `Codex warnings:` list when Codex is retiring the run's model or reports a deprecated or broken setting (also in `/codex:result` and the `--json` payload as `warnings`)
 - Tests run in a temp folder of their own and ignore the plugin state a Claude Code session exports to its shell, so running `npm test` inside Claude Code no longer adds test jobs to your real `/codex:status --all-workspaces`; they also stop the app-server brokers they started and delete their temp folders when they finish
 
 ## 1.1.1
