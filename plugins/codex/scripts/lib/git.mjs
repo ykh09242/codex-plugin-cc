@@ -74,10 +74,14 @@ function normalizeMaxInlineDiffBytes(value) {
   return Math.floor(parsed);
 }
 
-function measureGitOutputBytes(cwd, args, maxBytes) {
+/**
+ * git's output when it fits in `maxBytes`, as `{ bytes, stdout }`; past that git is stopped and
+ * stdout is null. A diff small enough to inline is then used as read instead of asked for again.
+ */
+function readGitOutputWithin(cwd, args, maxBytes) {
   const result = git(cwd, args, { maxBuffer: maxBytes + 1 });
   if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOBUFS") {
-    return maxBytes + 1;
+    return { bytes: maxBytes + 1, stdout: null };
   }
   if (result.error) {
     throw result.error;
@@ -85,23 +89,30 @@ function measureGitOutputBytes(cwd, args, maxBytes) {
   if (result.status !== 0) {
     throw new Error(formatCommandFailure(result));
   }
-  return Buffer.byteLength(result.stdout, "utf8");
+  return { bytes: Buffer.byteLength(result.stdout, "utf8"), stdout: result.stdout };
 }
 
-function measureCombinedGitOutputBytes(cwd, argSets, maxBytes) {
+/** Like readGitOutputWithin for several commands sharing the budget; `outputs` is null past it. */
+function readCombinedGitOutputWithin(cwd, argSets, maxBytes) {
   let totalBytes = 0;
+  const outputs = [];
   for (const args of argSets) {
     const remainingBytes = maxBytes - totalBytes;
     if (remainingBytes < 0) {
-      return maxBytes + 1;
+      return { bytes: maxBytes + 1, outputs: null };
     }
-    totalBytes += measureGitOutputBytes(cwd, args, remainingBytes);
+    const output = readGitOutputWithin(cwd, args, remainingBytes);
+    totalBytes += output.bytes;
     if (totalBytes > maxBytes) {
-      return totalBytes;
+      return { bytes: totalBytes, outputs: null };
     }
+    outputs.push(output.stdout);
   }
-  return totalBytes;
+  return { bytes: totalBytes, outputs };
 }
+
+const STAGED_DIFF_ARGS = ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"];
+const UNSTAGED_DIFF_ARGS = ["diff", "--binary", "--no-ext-diff", "--submodule=diff"];
 
 function buildBranchComparison(cwd, baseRef) {
   const mergeBase = gitChecked(cwd, ["merge-base", "HEAD", baseRef]).stdout.trim();
@@ -513,8 +524,7 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
 
   let parts;
   if (includeDiff) {
-    const stagedDiff = gitChecked(cwd, ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
-    const unstagedDiff = gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
+    const [stagedDiff, unstagedDiff] = options.diffs ?? [gitChecked(cwd, STAGED_DIFF_ARGS).stdout, gitChecked(cwd, UNSTAGED_DIFF_ARGS).stdout];
     const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
     parts = [
       formatSection("Git Status", status),
@@ -546,8 +556,8 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
 function collectBranchContext(cwd, baseRef, options = {}) {
   const includeDiff = options.includeDiff !== false;
   const comparison = options.comparison ?? buildBranchComparison(cwd, baseRef);
-  const currentBranch = getCurrentBranch(cwd);
-  const changedFiles = listFilesZ(cwd, ["diff", "--name-only", comparison.commitRange]);
+  const currentBranch = options.currentBranch ?? getCurrentBranch(cwd);
+  const changedFiles = options.changedFiles ?? listFilesZ(cwd, ["diff", "--name-only", comparison.commitRange]);
   const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
   const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
 
@@ -560,7 +570,7 @@ function collectBranchContext(cwd, baseRef, options = {}) {
           formatSection("Diff Stat", diffStat),
           formatSection(
             "Branch Diff",
-            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange]).stdout
+            options.diff ?? gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange]).stdout
           )
         ].join("\n")
       : [
@@ -576,7 +586,7 @@ function collectBranchContext(cwd, baseRef, options = {}) {
 function collectCommitContext(cwd, target, base, options = {}) {
   const includeDiff = options.includeDiff !== false;
   const header = gitChecked(cwd, ["show", "-s", "--format=fuller", target.commit]).stdout.trim();
-  const changedFiles = listFilesZ(cwd, ["diff", "--name-only", base, target.commit]);
+  const changedFiles = options.changedFiles ?? listFilesZ(cwd, ["diff", "--name-only", base, target.commit]);
   const diffStat = gitChecked(cwd, ["diff", "--stat", base, target.commit]).stdout.trim();
 
   return {
@@ -588,7 +598,7 @@ function collectCommitContext(cwd, target, base, options = {}) {
           formatSection("Diff Stat", diffStat),
           formatSection(
             "Commit Diff",
-            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff", base, target.commit]).stdout
+            options.diff ?? gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff", base, target.commit]).stdout
           )
         ].join("\n")
       : [formatSection("Commit", header), formatSection("Diff Stat", diffStat), formatSection("Changed Files", changedFiles.join("\n"))].join(
@@ -619,41 +629,44 @@ export function collectReviewContext(cwd, target, options = {}) {
   let includeDiff;
   let diffBytes;
 
+  // Each diff is read once: to size it, and when small enough, as the diff the prompt inlines.
   if (target.mode === "working-tree") {
     const state = getWorkingTreeState(repoRoot);
-    diffBytes = measureCombinedGitOutputBytes(
-      repoRoot,
-      [
-        ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"],
-        ["diff", "--binary", "--no-ext-diff", "--submodule=diff"]
-      ],
-      maxInlineDiffBytes
-    );
+    const measured = readCombinedGitOutputWithin(repoRoot, [STAGED_DIFF_ARGS, UNSTAGED_DIFF_ARGS], maxInlineDiffBytes);
+    diffBytes = measured.bytes;
     includeDiff =
       options.includeDiff ??
       (listUniqueFiles(state.staged, state.unstaged, state.untracked).length <= maxInlineFiles &&
         diffBytes <= maxInlineDiffBytes);
-    details = collectWorkingTreeContext(repoRoot, state, { includeDiff });
+    details = collectWorkingTreeContext(repoRoot, state, { includeDiff, diffs: measured.outputs ?? undefined });
   } else if (target.mode === "commit") {
     const base = resolveCommitBase(repoRoot, target.commit);
-    const fileCount = listFilesZ(repoRoot, ["diff", "--name-only", base, target.commit]).length;
-    diffBytes = measureGitOutputBytes(
+    const changedFiles = listFilesZ(repoRoot, ["diff", "--name-only", base, target.commit]);
+    const measured = readGitOutputWithin(
       repoRoot,
       ["diff", "--binary", "--no-ext-diff", "--submodule=diff", base, target.commit],
       maxInlineDiffBytes
     );
-    includeDiff = options.includeDiff ?? (fileCount <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);
-    details = collectCommitContext(repoRoot, target, base, { includeDiff });
+    diffBytes = measured.bytes;
+    includeDiff = options.includeDiff ?? (changedFiles.length <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);
+    details = collectCommitContext(repoRoot, target, base, { includeDiff, changedFiles, diff: measured.stdout ?? undefined });
   } else {
     const comparison = buildBranchComparison(repoRoot, target.baseRef);
-    const fileCount = listFilesZ(repoRoot, ["diff", "--name-only", comparison.commitRange]).length;
-    diffBytes = measureGitOutputBytes(
+    const changedFiles = listFilesZ(repoRoot, ["diff", "--name-only", comparison.commitRange]);
+    const measured = readGitOutputWithin(
       repoRoot,
       ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange],
       maxInlineDiffBytes
     );
-    includeDiff = options.includeDiff ?? (fileCount <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);
-    details = collectBranchContext(repoRoot, target.baseRef, { includeDiff, comparison });
+    diffBytes = measured.bytes;
+    includeDiff = options.includeDiff ?? (changedFiles.length <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);
+    details = collectBranchContext(repoRoot, target.baseRef, {
+      includeDiff,
+      comparison,
+      currentBranch,
+      changedFiles,
+      diff: measured.stdout ?? undefined
+    });
   }
 
   return {

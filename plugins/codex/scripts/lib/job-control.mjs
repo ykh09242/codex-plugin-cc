@@ -157,21 +157,51 @@ function isProgressBlockTitle(line) {
   );
 }
 
-export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_LINES) {
-  if (!logFile || maxLines <= 0 || !fs.existsSync(logFile)) {
-    return [];
-  }
-
-  const lines = fs
-    .readFileSync(logFile, "utf8")
+function progressLines(text) {
+  return text
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
     .filter(Boolean)
     .filter((line) => line.startsWith("["))
     .map(stripLogPrefix)
     .filter((line) => line && !isProgressBlockTitle(line));
+}
 
-  return lines.slice(-maxLines);
+// A long job's log grows to megabytes (every message, plan and command Codex reported), and
+// status reads the preview of every running and failed job, every two seconds under --wait.
+const PROGRESS_TAIL_BYTES = 64 * 1024;
+
+/** The last `maxLines` progress lines of a job log, read from its end rather than whole. */
+export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_LINES) {
+  if (!logFile || maxLines <= 0) {
+    return [];
+  }
+  let fd;
+  try {
+    fd = fs.openSync(logFile, "r");
+  } catch {
+    return [];
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    // Large blocks (a long answer) can push the progress lines out of the tail: read further back.
+    for (let window = PROGRESS_TAIL_BYTES; ; window *= 4) {
+      const start = Math.max(0, size - window);
+      const buffer = Buffer.alloc(size - start);
+      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, start);
+      let text = buffer.subarray(0, bytesRead).toString("utf8");
+      if (start > 0) {
+        // The first line is cut, a character in it maybe too.
+        text = text.slice(text.indexOf("\n") + 1);
+      }
+      const lines = progressLines(text);
+      if (lines.length >= maxLines || start === 0) {
+        return lines.slice(-maxLines);
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function formatElapsedDuration(startValue, endValue = null) {
