@@ -500,6 +500,10 @@ function taskPayload(prompt, resume) {
 }
 
 const args = process.argv.slice(2);
+// Tests count how often the plugin starts Codex only to check that it is installed.
+if (args[0] === "--version" || args[1] === "--help") {
+  fs.appendFileSync(STATE_PATH + ".probes", args.join(" ") + "\\n");
+}
 if (args[0] === "--version") {
   console.log("codex-cli test");
   process.exit(0);

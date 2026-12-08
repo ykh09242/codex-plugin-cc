@@ -19,6 +19,7 @@ import {
     findLatestTaskThread,
     getCodexAuthStatus,
     getCodexAvailability,
+    getRunAvailability,
     getSessionRuntimeStatus,
     importExternalAgentSession,
     interruptAppServerTurn,
@@ -665,7 +666,7 @@ async function handleSetup(argv) {
   }
 
   if (sandboxMode) {
-    ensureCodexAvailable(cwd);
+    ensureCodexAvailable(cwd, { ownRuntime: true });
     const setup = await setUpWindowsSandbox(cwd, { mode: sandboxMode });
     if (!setup.success) {
       throw new Error(`Codex could not set up its ${sandboxMode} Windows sandbox: ${setup.error ?? "it gave no reason"}`);
@@ -688,8 +689,8 @@ function buildAdversarialReviewPrompt(context, focusText) {
   });
 }
 
-function ensureCodexAvailable(cwd) {
-  const availability = getCodexAvailability(cwd);
+function ensureCodexAvailable(cwd, { ownRuntime = false } = {}) {
+  const availability = ownRuntime ? getCodexAvailability(cwd) : getRunAvailability(cwd);
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
   }

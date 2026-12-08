@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { getCodexAvailability } from "./lib/codex.mjs";
+import { getRunAvailability } from "./lib/codex.mjs";
 import { createTempDir, readStdinSync } from "./lib/fs.mjs";
 import { getWorkingTreeFingerprint } from "./lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
@@ -59,7 +59,7 @@ function buildStopReviewPrompt(input = {}) {
 }
 
 function buildSetupNote(cwd) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getRunAvailability(cwd);
   if (availability.available) {
     return null;
   }

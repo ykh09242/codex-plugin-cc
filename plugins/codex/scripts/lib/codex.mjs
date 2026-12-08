@@ -2030,7 +2030,20 @@ async function getCodexAuthStatusFromClient(client, cwd) {
   }
 }
 
+// One answer per folder for the life of a command: commands checked twice or more per run (the
+// command, then the run it starts), and each check starts Codex twice, which on Windows, through
+// its .cmd shim and a shell, costs a good part of a second every time.
+const availabilityByCwd = new Map();
+
 export function getCodexAvailability(cwd) {
+  const key = path.resolve(cwd ?? process.cwd());
+  if (!availabilityByCwd.has(key)) {
+    availabilityByCwd.set(key, checkCodexAvailability(cwd));
+  }
+  return availabilityByCwd.get(key);
+}
+
+function checkCodexAvailability(cwd) {
   const versionStatus = binaryAvailable("codex", ["--version"], { cwd });
   if (!versionStatus.available) {
     return versionStatus;
@@ -2048,6 +2061,19 @@ export function getCodexAvailability(cwd) {
     available: true,
     detail: `${versionStatus.detail}; advanced runtime available`
   };
+}
+
+/**
+ * Whether a command can reach Codex: through the repository's shared runtime when one is up,
+ * which is Codex running already, so nothing has to be started to find out; else by checking the
+ * installed CLI. Commands that always start Codex on their own (setup, transfer, archiving
+ * threads) use getCodexAvailability instead.
+ */
+export function getRunAvailability(cwd) {
+  if (process.env[BROKER_ENDPOINT_ENV] || loadBrokerSession(cwd)?.endpoint) {
+    return { available: true, detail: "shared Codex runtime" };
+  }
+  return getCodexAvailability(cwd);
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
@@ -2179,7 +2205,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
  * pinning the review gate's model). `{ available: false }` when Codex cannot list models.
  */
 export async function readCodexModelCatalog(cwd) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getRunAvailability(cwd);
   if (!availability.available) {
     return { available: false, detail: availability.detail, models: [], configured: { model: null, reviewModel: null, provider: null } };
   }
@@ -2274,7 +2300,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
     };
   }
 
-  const availability = getCodexAvailability(cwd);
+  const availability = getRunAvailability(cwd);
   if (!availability.available) {
     return {
       attempted: false,
@@ -2712,7 +2738,7 @@ export async function changeAppServerSettings(cwd, { threadId, model = null, eff
 }
 
 export async function runAppServerReview(cwd, options = {}) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getRunAvailability(cwd);
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
   }
@@ -2921,7 +2947,7 @@ function resolveCollaborationMode(threadResponse, { planMode, leavePlanMode, mod
 }
 
 export async function runAppServerTurn(cwd, options = {}) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getRunAvailability(cwd);
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
   }
@@ -3175,7 +3201,7 @@ async function requestForEachThread(cwd, threadIds, method) {
 }
 
 export async function findLatestTaskThread(cwd) {
-  const availability = getCodexAvailability(cwd);
+  const availability = getRunAvailability(cwd);
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
   }
