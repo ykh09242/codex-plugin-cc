@@ -8,11 +8,23 @@ permissions:
 
 jobs:
   ci:
-    name: CI
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: CI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    strategy:
+      # Let each platform finish, so a Windows-only failure does not hide the Linux result.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
 
     steps:
+      # Windows runners check files out with CRLF line endings by default; the tests and the
+      # plugin's prompt files expect the LF endings the repository stores.
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -31,5 +43,8 @@ jobs:
       - name: Run test suite
         run: npm test
 
+      # The build only type-checks the scripts against Codex's protocol types, which is the same on
+      # every platform, and its prebuild step uses POSIX `mkdir -p`.
       - name: Run build
+        if: runner.os == 'Linux'
         run: npm run build
