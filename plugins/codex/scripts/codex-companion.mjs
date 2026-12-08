@@ -113,7 +113,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -583,13 +583,13 @@ async function resolveForkSource(cwd, options = {}) {
   const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const source = filterJobsForCurrentClaudeSession(jobs).find((job) => job.jobClass === "task" && job.threadId);
   if (source) {
-    return { threadId: source.threadId, jobId: source.id, model: source.model ?? null };
+    return { threadId: source.threadId, jobId: source.id, model: source.model ?? null, planMode: Boolean(source.planMode) };
   }
   if (getCurrentClaudeSessionId()) {
     return null;
   }
   const thread = await findLatestTaskThread(workspaceRoot);
-  return thread ? { threadId: thread.id, jobId: null, model: null } : null;
+  return thread ? { threadId: thread.id, jobId: null, model: null, planMode: false } : null;
 }
 
 function findLatestResumableTaskJob(jobs) {
@@ -818,6 +818,19 @@ function mergeFileChanges(codexChanges, snapshotChanges) {
   return merged;
 }
 
+/**
+ * A task's answer: Codex's last message, and in plan mode the plan it proposed, which Codex sends
+ * as its own item rather than in the message.
+ */
+function composeTaskOutput(result) {
+  const message = typeof result.finalMessage === "string" ? result.finalMessage.trim() : "";
+  const plan = typeof result.proposedPlan === "string" ? result.proposedPlan.trim() : "";
+  if (!plan) {
+    return typeof result.finalMessage === "string" ? result.finalMessage : "";
+  }
+  return message && !message.includes(plan) ? `${message}\n\n${plan}` : plan;
+}
+
 async function executeTaskRun(request) {
   const workspaceRoot = resolveWorkspaceRoot(request.cwd);
   ensureCodexAvailable(request.cwd);
@@ -871,6 +884,10 @@ async function executeTaskRun(request) {
     autoReview: Boolean(access.autoReview),
     goal: request.goal ?? null,
     speed: request.speed ?? null,
+    planMode: Boolean(request.plan),
+    // A fork starts outside plan mode; a fork of a planning job says so, since the copied history
+    // still carries plan mode's instructions.
+    leavePlanMode: Boolean(forkSource?.planMode && !request.plan),
     sandbox,
     onProgress: request.onProgress,
     planTool: true,
@@ -884,7 +901,7 @@ async function executeTaskRun(request) {
     ? [...new Set([...result.touchedFiles, ...snapshot.changes.flatMap((entry) => [entry.path, entry.movedTo].filter(Boolean).map((file) => path.join(snapshot.root, file)))])]
     : result.touchedFiles;
 
-  const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
+  const rawOutput = composeTaskOutput(result);
   const errorMessage = describeRunFailure(result, taskMetadata.title);
   const failureMessage = errorMessage ?? result.stderr ?? "";
   const rendered = renderTaskResult(
@@ -896,6 +913,7 @@ async function executeTaskRun(request) {
       diffFile: snapshot?.diffFile ?? null,
       autoReviews: result.autoReviews,
       questions: result.questions ?? [],
+      proposedPlan: Boolean(result.proposedPlan),
       goal: result.goal ?? null,
       goalTurns: result.goalTurns ?? null,
       warnings: result.warnings
@@ -916,6 +934,7 @@ async function executeTaskRun(request) {
     diffFile: snapshot?.diffFile ?? null,
     autoReviews: result.autoReviews ?? [],
     questions: result.questions ?? [],
+    ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
     ...(result.goal ? { goal: result.goal, goalTurns: result.goalTurns } : {}),
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary
@@ -1003,7 +1022,7 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, goal = null) {
+function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, goal = null, plan = false) {
   const job = createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -1015,11 +1034,12 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
     sandbox,
     access
   });
+  const withMode = plan ? { ...job, planMode: true } : job;
   // The objective is the prompt; Codex's own goal updates fill in the status and token counts.
-  return goal ? { ...job, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : job;
+  return goal ? { ...withMode, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withMode;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, resumeLast, fork, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, resumeLast, fork, jobId }) {
   return {
     cwd,
     model,
@@ -1030,6 +1050,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     sandbox,
     ...(access ? { access } : {}),
     ...(goal ? { goal } : {}),
+    ...(plan ? { plan: true } : {}),
     resumeLast,
     ...(fork ? { fork: true } : {}),
     jobId
@@ -1200,7 +1221,7 @@ async function handleReview(argv) {
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal"]
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan"]
   });
   warnAboutUnknownOptions(unknownOptions, "prompt text");
 
@@ -1227,6 +1248,10 @@ async function handleTask(argv) {
   const write = sandbox !== "read-only";
   const access = resolveTaskAccess(sandbox, options);
   const goal = resolveTaskGoal(options, prompt);
+  const plan = Boolean(options.plan);
+  if (plan && goal) {
+    throw new Error("--plan only plans, so it cannot work toward a --goal. Plan first, then resume with --goal.");
+  }
   const taskMetadata = buildTaskRunMetadata({
     prompt,
     resumeLast
@@ -1236,7 +1261,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan);
     const request = buildTaskRequest({
       cwd,
       model,
@@ -1247,6 +1272,7 @@ async function handleTask(argv) {
       access,
       goal,
       speed,
+      plan,
       resumeLast,
       fork,
       jobId: job.id
@@ -1256,7 +1282,7 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan);
   await runForegroundCommand(
     job,
     (progress) =>
@@ -1270,6 +1296,7 @@ async function handleTask(argv) {
         access,
         goal,
         speed,
+        plan,
         resumeLast,
         fork,
         jobId: job.id,

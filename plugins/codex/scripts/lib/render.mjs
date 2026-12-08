@@ -209,6 +209,9 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.forkedFrom?.threadId) {
     lines.push(`  Forked from: ${job.forkedFrom.jobId ?? job.forkedFrom.threadId}`);
   }
+  if (job.planMode) {
+    lines.push("  Mode: plan (Codex proposes a plan and edits nothing)");
+  }
   const goalLine = formatGoalLine(job.goal);
   if (goalLine) {
     lines.push(`  Goal: ${goalLine}`);
@@ -637,10 +640,15 @@ function withNewline(text) {
   return text.endsWith("\n") ? text : `${text}\n`;
 }
 
+/** After a proposed plan: how to have Codex carry it out on the same thread. */
+export function renderPlanNextStep(hasPlan) {
+  return hasPlan ? "\nTo carry out this plan: /codex:rescue --resume --write <go ahead, or what to change>.\n" : "";
+}
+
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
-  const footer = `${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -779,7 +787,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 

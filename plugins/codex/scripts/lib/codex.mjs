@@ -37,6 +37,7 @@
  *   guardianMessages: string[],
  *   plan: Array<{ step: string, status: string }> | null,
  *   questions: Array<{ header: string | null, question: string, options: string[], assumed: boolean }>,
+ *   proposedPlan: string | null,
  *   goalMode: boolean,
  *   goal: CodexGoal | null,
  *   goalTurnActive: boolean,
@@ -487,6 +488,7 @@ function createTurnCaptureState(threadId, options = {}) {
     guardianMessages: [],
     plan: null,
     questions: [],
+    proposedPlan: null,
     goalMode: Boolean(options.goalMode),
     goal: null,
     goalTurnActive: Boolean(options.goalMode),
@@ -816,6 +818,21 @@ function recordItem(state, item, lifecycle, threadId = null) {
           logBody: item.text
         });
       }
+    }
+    return;
+  }
+
+  // Plan mode's answer: Codex wraps the plan in a <proposed_plan> block, which arrives as its own item.
+  if (item.type === "plan" && lifecycle === "completed" && (!threadId || threadId === state.threadId)) {
+    state.proposedPlan = String(item.text ?? "").trim() || null;
+    if (state.proposedPlan) {
+      emitLogEvent(state.onProgress, {
+        message: "Proposed plan captured.",
+        stderrMessage: null,
+        phase: "finalizing",
+        logTitle: "Proposed plan",
+        logBody: state.proposedPlan
+      });
     }
     return;
   }
@@ -1927,6 +1944,30 @@ export async function importExternalAgentSession(cwd, options = {}) {
   });
 }
 
+/**
+ * The collaboration mode a task turn sets, or null to keep the thread's. `--plan` runs the turn in
+ * Codex's plan mode, which explores without editing and answers with a proposed plan; the mode
+ * stays on the thread, so a later run on it (a resume, or a fork of a planning job) sets the
+ * default mode again unless it plans too. A mode's settings replace the turn's model and effort,
+ * and a null effort would drop to the model's default, so they carry the run's own.
+ */
+function resolveCollaborationMode(threadResponse, { planMode, leavePlanMode, model, effort }) {
+  const inPlanMode = threadResponse?.collaborationMode?.mode === "plan" || leavePlanMode;
+  if (!planMode && !inPlanMode) {
+    return null;
+  }
+  if (!model) {
+    if (planMode) {
+      throw new Error("Codex did not report the thread's model, which plan mode needs. Pass --model.");
+    }
+    return null;
+  }
+  return {
+    mode: planMode ? "plan" : "default",
+    settings: { model, reasoning_effort: effort ?? null, developer_instructions: null }
+  };
+}
+
 export async function runAppServerTurn(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
@@ -2001,6 +2042,12 @@ export async function runAppServerTurn(cwd, options = {}) {
     });
 
     const goal = options.goal ?? null;
+    const collaborationMode = resolveCollaborationMode(threadResponse, {
+      planMode: Boolean(options.planMode),
+      leavePlanMode: Boolean(options.leavePlanMode),
+      model,
+      effort
+    });
     const turnState = await captureTurn(
       client,
       threadId,
@@ -2016,6 +2063,7 @@ export async function runAppServerTurn(cwd, options = {}) {
           ...(sandboxPolicy ? { sandboxPolicy } : {}),
           // A goal's later turns start on their own, so its tier has to stay on the thread.
           ...(serviceTier ? (goal ? { serviceTier: serviceTier.id } : { serviceTierForTurn: serviceTier.id }) : {}),
+          ...(collaborationMode ? { collaborationMode } : {}),
           outputSchema: options.outputSchema ?? null
         });
         if (goal) {
@@ -2059,6 +2107,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
       autoReviews: turnState.autoReviews,
       questions: turnState.questions,
+      proposedPlan: turnState.proposedPlan,
       goal: turnState.goal,
       goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
       finalMessage: turnState.lastAgentMessage,

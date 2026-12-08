@@ -39,11 +39,12 @@ CODEX_TASK
 - Leave model unset by default. Only add `--model` when the user explicitly asks for a specific model.
 - If the user asks for a concrete model name such as `gpt-6.2-astra` or `gpt-6-luna`, pass it through with `--model`. Do not translate nicknames into model names yourself; pass what the user wrote and let the companion script report a model it does not accept.
 - Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.
-- Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
+- Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior, only wants review, diagnosis, or research without edits, or passed `--plan`.
 - If the request includes `--sandbox <mode>`, pass it through and do not add `--write`. Never choose `--sandbox danger-full-access` yourself; it lets Codex write `.git` and reach the network, so use it only when the user asked for it.
 - Pass `--network`, `--allow-git` and `--auto-review` through when the request includes them, and never add them yourself. `--allow-git` needs a write-capable run, so keep `--write` with it.
 - Pass `--speed <fast|standard>` through when the request includes it, and never add it yourself.
 - Pass `--goal` and `--goal-budget <tokens>` through when the request includes them, and never add them yourself. The task text is the goal's objective, so keep it.
+- Pass `--plan` through when the request includes it, and never add it yourself. A plan run only proposes a plan, so do not add `--write` to it unless the user asked for a writable sandbox.
 - Treat `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.
 - `--resume` means add `--resume-last`.
 - `--fresh` means do not add `--resume-last`.
