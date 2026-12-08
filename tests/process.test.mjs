@@ -1,7 +1,52 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import process from "node:process";
 
-import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import { spawnInvocation, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+
+const PROCESS_MODULE_URL = new URL("../plugins/codex/scripts/lib/process.mjs", import.meta.url).href;
+
+test("spawnInvocation passes arguments as an array when there is no shell", () => {
+  assert.deepEqual(spawnInvocation("codex", ["app-server"], false), {
+    file: "codex",
+    args: ["app-server"]
+  });
+});
+
+test("spawnInvocation joins the command line itself when a shell runs the command", () => {
+  // Node 24+ warns (DEP0190) whenever arguments go alongside the shell option.
+  assert.deepEqual(spawnInvocation("codex", ["app-server", "--help"], true), {
+    file: "codex app-server --help",
+    args: []
+  });
+  assert.deepEqual(spawnInvocation("npm", ["--version"], "C:\\Program Files\\Git\\bin\\bash.exe"), {
+    file: "npm --version",
+    args: []
+  });
+});
+
+test("spawnInvocation refuses words a shell would read as syntax", () => {
+  for (const word of ["two words", "a&b", "x|y", "$(id)", "`id`", "%PATH%", "a;b", "it's", "\"q\"", "C:\\dir", ""]) {
+    assert.throws(() => spawnInvocation("codex", [word], true), /through a shell/, word);
+  }
+  assert.throws(() => spawnInvocation("co dex", [], true), /through a shell/);
+});
+
+test("runCommand through a shell does not trigger the DEP0190 warning", () => {
+  const script = `
+    import { runCommand } from ${JSON.stringify(PROCESS_MODULE_URL)};
+    const result = runCommand("echo", ["ok"], { shell: true });
+    process.stdout.write(result.stdout);
+  `;
+  const result = spawnSync(process.execPath, ["--throw-deprecation", "--input-type=module", "-e", script], {
+    encoding: "utf8"
+  });
+
+  assert.equal(result.stderr, "");
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout.trim(), "ok");
+});
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
