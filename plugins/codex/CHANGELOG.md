@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:review --model <model>` now reviews with that model even when your Codex config sets `review_model`; the built-in reviewer used to read only `review_model` and quietly ignore `--model`
 - Check `--model` and `--effort` against the models Codex offers before a run starts, so a misspelled model or an effort the model does not take stops at once with the valid choices; `/codex:setup --review-gate-model/--review-gate-effort` are checked the same way. The check only applies to OpenAI's provider: with another `model_provider` (a local server, a gateway, Bedrock) model names pass through unchecked
 - `/codex:setup` lists the models Codex offers with the reasoning efforts each takes, and warns when your config's `model` or `review_model`, or the review gate's model, is unavailable or being retired
 - Results end with a `Codex warnings:` list when Codex is retiring the run's model or reports a deprecated or broken setting (also in `/codex:result` and the `--json` payload as `warnings`)

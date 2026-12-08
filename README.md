@@ -87,7 +87,7 @@ Use it when you want:
 - a review of your branch compared to a base branch like `main`
 - a review of one existing commit, such as the last one you made
 
-Use `--base <ref>` for branch review and `--commit <ref>` to review the changes one commit introduced. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
+Use `--base <ref>` for branch review and `--commit <ref>` to review the changes one commit introduced. `--model <model>` picks the reviewing model for this run, ahead of the `review_model` in your Codex config. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
 
 Examples:
 
