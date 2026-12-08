@@ -574,7 +574,7 @@ rl.on("line", (line) => {
         thread.updatedAt = now();
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
         break;
       }
 
@@ -685,11 +685,19 @@ rl.on("line", (line) => {
           .join("\\n");
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
+	        if (requiresExperimental("collaborationMode", message, state)) {
+	          throw new Error("turn/start.collaborationMode requires experimentalApi capability");
+	        }
+	        // Like Codex, a collaboration mode stays on the thread for later turns.
+	        if (message.params.collaborationMode) {
+	          thread.collaborationMode = message.params.collaborationMode;
+	        }
 	        state.lastTurnStart = {
 	          threadId: message.params.threadId,
 	          turnId,
 	          model: message.params.model ?? null,
 	          effort: message.params.effort ?? null,
+	          collaborationMode: message.params.collaborationMode ?? null,
 	          sandboxPolicy: message.params.sandboxPolicy ?? null,
 	          serviceTier: message.params.serviceTier ?? null,
 	          serviceTierForTurn: message.params.serviceTierForTurn ?? null,
@@ -876,9 +884,12 @@ rl.on("line", (line) => {
               }
             ]
             : []),
-          {
-            completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" }
-          }
+          ...(thread.collaborationMode && thread.collaborationMode.mode === "plan"
+            ? [
+                { completed: { type: "agentMessage", id: "msg_pre_" + turnId, text: "Explored the parser before planning.", phase: "commentary" } },
+                { completed: { type: "plan", id: "plan_" + turnId, text: "# Fix the parser\\n\\n1. Guard the empty input.\\n2. Add a regression test.\\n" } }
+              ]
+            : [{ completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" } }])
         ];
 
         if (BEHAVIOR === "missing-turn-id" || BEHAVIOR === "missing-turn-id-with-early-event") {

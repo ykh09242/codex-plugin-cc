@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Codex rescue subagent
-argument-hint: "[--background|--wait] [--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [what Codex should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [what Codex should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -22,6 +22,7 @@ Execution mode:
 - `--network`, `--allow-git` and `--auto-review` widen the sandbox for the forwarded `task` call (network access, writing the repository's `.git` so Codex can commit, and letting Codex's reviewer agent approve requests to go further). Preserve them when present and never add them unless the user asked for that access.
 - `--speed <fast|standard>` is a runtime-selection flag. Preserve it for the forwarded `task` call and never add it unless the user asked for a speed: `fast` uses more of the user's Codex usage.
 - `--goal` and `--goal-budget <tokens>` make the forwarded `task` call a Codex goal that keeps running turns until Codex marks it complete. Preserve them when present and never add them unless the user asked for a goal, an objective to pursue until done, or a token budget. Goal runs can take long, so prefer `--background` for them when the user did not choose.
+- `--plan` runs the forwarded `task` call in Codex's plan mode: Codex explores read-only and answers with a proposed plan instead of making changes. Preserve it when present and never add it unless the user asked for a plan before any changes. It cannot be combined with `--goal`.
 - If the request includes `--resume`, do not ask whether to continue. The user already chose.
 - If the request includes `--fresh`, do not ask whether to continue. The user already chose.
 - If the request includes `--fork`, do not ask whether to continue. The user chose to copy the latest rescue thread into a new one.
