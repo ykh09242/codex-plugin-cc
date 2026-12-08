@@ -1205,7 +1205,7 @@ async function handleStatus(argv) {
     return;
   }
 
-  const report = buildStatusSnapshot(cwd, { all: options.all });
+  const report = buildStatusSnapshot(cwd, { all: options.all, includeElsewhere: true });
   outputResult(renderStatusPayload(report, options.json), options.json);
 }
 
