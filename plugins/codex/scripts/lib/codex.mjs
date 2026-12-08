@@ -2229,6 +2229,41 @@ async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKE
   }
 }
 
+/**
+ * Stops what the given jobs still run in the shared runtime at `endpoint`: their goals, their
+ * turns and the commands they left in the background. For jobs whose Claude session ended while
+ * the runtime stays up for another session's jobs: their workers are gone, and nothing else would
+ * stop Codex from going on with their turns. Best effort; it never throws.
+ */
+// The session-end hook has a few seconds in all.
+const SESSION_END_RETRY = { timeoutMs: 1000 };
+
+export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
+  const targets = (jobs ?? []).filter((job) => job?.threadId);
+  if (!endpoint || targets.length === 0) {
+    return;
+  }
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint: endpoint });
+    for (const job of targets) {
+      const threadId = job.threadId;
+      if (job.goal) {
+        await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
+      }
+      const turnId = (await readRunningTurnId(client, threadId)) ?? job.turnId ?? null;
+      if (turnId) {
+        await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId }, SESSION_END_RETRY).catch(() => {});
+      }
+      await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId }, SESSION_END_RETRY).catch(() => {});
+    }
+  } catch {
+    // The runtime is gone or refuses: nothing of these jobs runs there then.
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false, stopBackground = false }) {
   if (!threadId || !turnId) {
     return {
