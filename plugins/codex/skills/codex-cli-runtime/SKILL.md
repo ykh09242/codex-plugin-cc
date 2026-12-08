@@ -30,6 +30,7 @@ Command selection:
 - If the forwarded request includes `--effort`, pass it through to `task`.
 - If the forwarded request includes `--sandbox <read-only|workspace-write|danger-full-access>`, pass it through to `task` instead of adding `--write`. Never add `--sandbox danger-full-access` on your own.
 - If the forwarded request includes `--network`, `--allow-git` or `--auto-review`, pass them through to `task` unchanged. Never add them on your own.
+- If the forwarded request includes `--speed <fast|standard>`, pass it through to `task` unchanged. Never add it on your own.
 - If the forwarded request includes `--goal` or `--goal-budget <tokens>`, pass them through to `task` unchanged. Never add them on your own.
 - If the forwarded request includes `--resume`, strip that token from the task text and add `--resume-last`.
 - If the forwarded request includes `--fresh`, strip that token from the task text and do not add `--resume-last`.

@@ -38,19 +38,23 @@ const CATALOG = {
 };
 
 test("checkModelRequest checks names and efforts against the catalog", () => {
-  assert.deepEqual(checkModelRequest(CATALOG, { model: "gpt-6-luna", effort: "max" }), { warnings: [] });
+  assert.deepEqual(checkModelRequest(CATALOG, { model: "gpt-6-luna", effort: "max" }).warnings, []);
   assert.throws(() => checkModelRequest(CATALOG, { model: "gpt-6-lunar" }), /does not offer the model "gpt-6-lunar".*gpt-6.2-sol \(default\), gpt-6-luna\./);
   assert.throws(() => checkModelRequest(CATALOG, { model: "GPT-6-Luna" }), /Did you mean gpt-6-luna\?/);
   assert.throws(() => checkModelRequest(CATALOG, { model: "gpt-6-luna", effort: "ultra" }), /gpt-6-luna does not take the "ultra" reasoning effort\. It takes: low, max\./);
   // No model requested: the effort is checked against the configured model, else the default.
   assert.throws(() => checkModelRequest(CATALOG, { effort: "ultra", fallbackModel: "gpt-6-luna" }), /gpt-6-luna does not take/);
-  assert.deepEqual(checkModelRequest(CATALOG, { effort: "ultra" }), { warnings: [] });
+  assert.deepEqual(checkModelRequest(CATALOG, { effort: "ultra" }).warnings, []);
   // A hidden model is valid, and a retiring one comes with a warning.
   assert.deepEqual(checkModelRequest(CATALOG, { model: "gpt-5.6-sol" }).warnings, [
     "Codex is retiring gpt-5.6-sol and recommends gpt-6.2-sol instead."
   ]);
   // Without a catalog (older Codex, other providers) nothing is checked.
-  assert.deepEqual(checkModelRequest({ available: false, models: [] }, { model: "anything", effort: "ultra" }), { warnings: [] });
+  assert.deepEqual(checkModelRequest({ available: false, models: [] }, { model: "anything", effort: "ultra" }), {
+    warnings: [],
+    serviceTier: null,
+    target: null
+  });
 });
 
 test("task stops before starting a thread when Codex does not offer the model", () => {
@@ -144,7 +148,7 @@ test("setup lists the models Codex offers and flags pinned models it is dropping
   ]);
 
   const text = run("node", [SCRIPT, "setup"], { cwd: repo, env }).stdout;
-  assert.match(text, /Models:\n- gpt-6\.2-sol \(default\): low, medium\*, high, xhigh, max, ultra\n- gpt-6\.2-astra:/);
+  assert.match(text, /Models:\n- gpt-6\.2-sol \(default\): low, medium\*, high, xhigh, max, ultra; speeds: standard, fast, ultrafast\n- gpt-6\.2-astra:/);
   assert.match(text, /- gpt-6-luna: low, medium, high\*, xhigh, max\n/);
   assert.doesNotMatch(text, /- gpt-5\.6-sol/);
   assert.match(text, /Model warnings:\n- Your Codex config's `model`: Codex is retiring gpt-5\.6-sol/);
