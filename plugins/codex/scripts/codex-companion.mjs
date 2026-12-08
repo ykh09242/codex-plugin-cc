@@ -112,7 +112,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -205,6 +205,31 @@ function resolveTaskAccess(sandbox, options) {
     throw new Error("--allow-git lets Codex write the repository's .git, which a read-only run cannot. Add --write or drop --allow-git.");
   }
   return access;
+}
+
+/**
+ * `--goal` turns the prompt into a Codex goal: Codex keeps starting turns until it marks the goal
+ * complete or blocked. `--goal-budget <tokens>` caps the tokens it may spend and implies `--goal`.
+ */
+function resolveTaskGoal(options, prompt) {
+  const rawBudget = options["goal-budget"];
+  if (!options.goal && rawBudget == null) {
+    return null;
+  }
+  let tokenBudget = null;
+  if (rawBudget != null) {
+    const text = String(rawBudget).trim().toLowerCase().replace(/[,_]/g, "");
+    const match = /^(\d+(?:\.\d+)?)([km]?)$/.exec(text);
+    const value = match ? Number(match[1]) * (match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1) : NaN;
+    if (!Number.isFinite(value) || value < 1) {
+      throw new Error(`--goal-budget takes a positive number of tokens, such as 200000, 200k or 1.5m; got "${rawBudget}".`);
+    }
+    tokenBudget = Math.round(value);
+  }
+  if (!String(prompt ?? "").trim()) {
+    throw new Error("--goal needs an objective: say what Codex should achieve.");
+  }
+  return { tokenBudget };
 }
 
 function normalizeArgv(argv) {
@@ -796,6 +821,7 @@ async function executeTaskRun(request) {
     network: Boolean(access.network),
     writableRoots: access.allowGit ? getGitDirectories(workspaceRoot) : [],
     autoReview: Boolean(access.autoReview),
+    goal: request.goal ?? null,
     sandbox,
     onProgress: request.onProgress,
     planTool: true,
@@ -820,6 +846,8 @@ async function executeTaskRun(request) {
       fileChanges,
       diffFile: snapshot?.diffFile ?? null,
       autoReviews: result.autoReviews,
+      goal: result.goal ?? null,
+      goalTurns: result.goalTurns ?? null,
       warnings: result.warnings
     },
     {
@@ -837,6 +865,7 @@ async function executeTaskRun(request) {
     fileChanges,
     diffFile: snapshot?.diffFile ?? null,
     autoReviews: result.autoReviews ?? [],
+    ...(result.goal ? { goal: result.goal, goalTurns: result.goalTurns } : {}),
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary
   };
@@ -923,8 +952,8 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}) {
-  return createCompanionJob({
+function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, goal = null) {
+  const job = createCompanionJob({
     prefix: "task",
     kind: "task",
     title: taskMetadata.title,
@@ -935,9 +964,11 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}) 
     sandbox,
     access
   });
+  // The objective is the prompt; Codex's own goal updates fill in the status and token counts.
+  return goal ? { ...job, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : job;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, resumeLast, jobId }) {
   return {
     cwd,
     model,
@@ -946,6 +977,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     write,
     sandbox,
     ...(access ? { access } : {}),
+    ...(goal ? { goal } : {}),
     resumeLast,
     jobId
   };
@@ -1114,8 +1146,8 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "network", "allow-git", "auto-review"]
+    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "network", "allow-git", "auto-review", "goal"]
   });
   warnAboutUnknownOptions(unknownOptions, "prompt text");
 
@@ -1133,6 +1165,7 @@ async function handleTask(argv) {
   const sandbox = resolveTaskSandbox({ write: Boolean(options.write), sandbox: options.sandbox ?? null });
   const write = sandbox !== "read-only";
   const access = resolveTaskAccess(sandbox, options);
+  const goal = resolveTaskGoal(options, prompt);
   const taskMetadata = buildTaskRunMetadata({
     prompt,
     resumeLast
@@ -1142,7 +1175,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal);
     const request = buildTaskRequest({
       cwd,
       model,
@@ -1151,6 +1184,7 @@ async function handleTask(argv) {
       write,
       sandbox,
       access,
+      goal,
       resumeLast,
       jobId: job.id
     });
@@ -1159,7 +1193,7 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal);
   await runForegroundCommand(
     job,
     (progress) =>
@@ -1171,6 +1205,7 @@ async function handleTask(argv) {
         write,
         sandbox,
         access,
+        goal,
         resumeLast,
         jobId: job.id,
         onProgress: progress
@@ -1437,7 +1472,8 @@ async function handleCancel(argv) {
   // A job from another repository is interrupted from that repository when it still exists.
   const interruptCwd =
     workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
-  const interrupt = await interruptAppServerTurn(interruptCwd, { threadId, turnId });
+  const pauseGoal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
+  const interrupt = await interruptAppServerTurn(interruptCwd, { threadId, turnId, pauseGoal });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,

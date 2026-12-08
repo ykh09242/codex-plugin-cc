@@ -171,6 +171,52 @@ function sandboxPolicyFor(mode) {
 const pendingServerRequests = new Map();
 let nextServerRequestId = 1000;
 
+// Goal runs: Codex keeps starting turns while a thread's goal is active.
+const goals = new Map();
+const GOAL_SCRIPTS = {
+  "goal-run": [
+    { text: "Working on it." },
+    { text: "Still working." },
+    { text: "All done.", status: "complete" }
+  ],
+  "goal-budget": [
+    { text: "Working on it." },
+    { text: "Out of budget.", status: "budgetLimited" }
+  ]
+};
+
+function sendGoalUpdate(threadId, turnId) {
+  send({ method: "thread/goal/updated", params: { threadId, turnId, goal: goals.get(threadId) } });
+}
+
+function runGoalTurn(threadId, turnId, index) {
+  send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+  const delay = BEHAVIOR === "goal-slow" ? 300 : 60;
+  const timer = setTimeout(() => {
+    interruptibleTurns.delete(turnId);
+    const goal = goals.get(threadId);
+    const script = GOAL_SCRIPTS[BEHAVIOR] || [];
+    const step = script[index] || { text: "Still working " + index + "." };
+    if (goal) {
+      goal.tokensUsed += 1000;
+      if (step.status && goal.status === "active") {
+        goal.status = step.status;
+      }
+      sendGoalUpdate(threadId, turnId);
+    }
+    send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "msg_" + turnId, text: step.text, phase: "final_answer" } } });
+    send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
+    const state = loadState();
+    state.goalTurns = (state.goalTurns || 0) + 1;
+    saveState(state);
+    if (goal && goal.status === "active" && index < 50) {
+      runGoalTurn(threadId, nextTurnId(state), index + 1);
+      saveState(state);
+    }
+  }, delay);
+  interruptibleTurns.set(turnId, { threadId, timer });
+}
+
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\\n");
 }
@@ -843,6 +889,9 @@ rl.on("line", (line) => {
 	          fs.writeFileSync(path.join(thread.cwd, "gen", "out.txt"), "generated\\n");
 	          fs.writeFileSync(path.join(thread.cwd, "build.log"), "ignored\\n");
 	          emitTurnCompleted(thread.id, turnId, items);
+	        } else if (BEHAVIOR === "goal-run" || BEHAVIOR === "goal-budget" || BEHAVIOR === "goal-slow") {
+	          // turn/start already answered; the goal set next takes this turn over.
+	          setImmediate(() => runGoalTurn(thread.id, turnId, 0));
 	        } else if (BEHAVIOR === "with-plan") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const planUpdate = (threadId, plan) => ({ method: "turn/plan/updated", params: { threadId, turnId, explanation: threadId === thread.id ? "Fix the parser first." : null, plan } });
@@ -899,6 +948,31 @@ rl.on("line", (line) => {
 	        } else {
 	          emitTurnCompleted(thread.id, turnId, items);
 	        }
+	        break;
+	      }
+
+	      case "thread/goal/set": {
+	        const existing = goals.get(message.params.threadId);
+	        const goal = existing || { threadId: message.params.threadId, objective: "", status: "active", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 };
+	        if (message.params.objective != null) {
+	          goal.objective = message.params.objective;
+	        }
+	        if (message.params.status != null) {
+	          goal.status = message.params.status;
+	        }
+	        if (message.params.tokenBudget != null) {
+	          goal.tokenBudget = message.params.tokenBudget;
+	        }
+	        goals.set(message.params.threadId, goal);
+	        state.goalSets = [...(state.goalSets || []), message.params];
+	        saveState(state);
+	        send({ id: message.id, result: { goal } });
+	        sendGoalUpdate(message.params.threadId, null);
+	        break;
+	      }
+
+	      case "thread/goal/get": {
+	        send({ id: message.id, result: { goal: goals.get(message.params.threadId) || null } });
 	        break;
 	      }
 

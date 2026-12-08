@@ -142,7 +142,7 @@ Use it when you want Codex to:
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 
-It supports `--background`, `--wait`, `--resume`, `--fresh`, `--sandbox`, `--network`, `--allow-git` and `--auto-review`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal` and `--goal-budget`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
 Examples:
 
@@ -157,6 +157,7 @@ Examples:
 /codex:rescue --allow-git commit the fix on a new branch
 /codex:rescue --auto-review fix the build and commit it
 /codex:rescue --sandbox danger-full-access commit the fix and push the branch
+/codex:rescue --background --goal --goal-budget 500k make every test in packages/api pass
 ```
 
 You can also just ask for a task to be delegated to Codex:
@@ -178,7 +179,8 @@ Ask Codex to redesign the database connection to be more resilient.
   - `--auto-review` lets Codex ask to go past its sandbox (a command that needs the network or `.git`, a file outside the workspace), and Codex's reviewer agent approves or denies each request instead of you. The result ends with an `Auto-review decisions:` list of what was asked, the verdict, its risk level and the reason. Reviews use your Codex usage too.
   - `danger-full-access` still lifts every restriction; it cannot be combined with these flags.
 - when Codex asks for an approval or a form in the middle of a run (without `--auto-review`), the plugin declines it, the way you would by pressing "no", and Codex carries on.
-- when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). It covers edits Codex makes through its edit tool. Files changed by shell commands it runs are not listed, so check `git status` for the full picture.
+- when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). In a Git repository a run that can write also lists the files its shell commands changed, and `/codex:result <job> --diff` shows the patch (see [`/codex:result`](#codexresult)).
+- `--goal` makes the task a Codex goal: instead of stopping after one answer, Codex keeps starting new turns until it marks the goal complete, or blocked when it cannot make progress on its own. `--goal-budget <tokens>` (such as `500k` or `2m`) caps what it may spend and implies `--goal`; without it the goal runs until it is done, blocked or your Codex usage limit stops it. The result ends with a `Goal:` line that says how it ended, after how many turns and with how many tokens, `/codex:status` shows the goal's status and tokens while it runs, `/codex:steer` can redirect it, and `/codex:cancel` pauses the goal before it stops the turn, so Codex starts no more turns. Use it in the background for long work.
 
 ### `/codex:transfer`
 
