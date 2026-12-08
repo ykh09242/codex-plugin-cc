@@ -1074,19 +1074,43 @@ async function readConfiguredModels(client, cwd) {
   try {
     const response = await client.request("config/read", { includeLayers: false, cwd });
     const pick = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
-    return { model: pick(response?.config?.model), reviewModel: pick(response?.config?.review_model) };
+    return {
+      model: pick(response?.config?.model),
+      reviewModel: pick(response?.config?.review_model),
+      provider: pick(response?.config?.model_provider)
+    };
   } catch {
-    return { model: null, reviewModel: null };
+    return { model: null, reviewModel: null, provider: null };
   }
+}
+
+/**
+ * The catalog the plugin checks models against, with the configured models. `model/list` lists
+ * Codex's OpenAI catalog even when the config selects another provider (a local server, a
+ * gateway, Bedrock), whose model names it knows nothing about, so the catalog only counts when
+ * the active provider is OpenAI's.
+ */
+async function readModelCatalogForConfig(client, cwd) {
+  const configured = await readConfiguredModels(client, cwd);
+  if (configured.provider && configured.provider !== "openai") {
+    return {
+      available: false,
+      skipped: true,
+      detail: `the ${configured.provider} provider manages its own models`,
+      models: [],
+      configured
+    };
+  }
+  return { ...(await readModelCatalogFromClient(client)), configured };
 }
 
 /** Reads the catalog and the configured models, then checks the request (see checkModelRequest). */
 async function checkModelRequestWithClient(client, cwd, request) {
-  const catalog = await readModelCatalogFromClient(client);
+  const catalog = await readModelCatalogForConfig(client, cwd);
   if (!catalog.available) {
     return { warnings: [] };
   }
-  const configured = await readConfiguredModels(client, cwd);
+  const configured = catalog.configured;
   const fallbackModel = request.review ? configured.reviewModel ?? configured.model : configured.model;
   return checkModelRequest(catalog, { model: request.model ?? null, effort: request.effort ?? null, fallbackModel });
 }
@@ -1362,7 +1386,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
       ...status,
       ...(options.includeRateLimits ? { rateLimits: await readRateLimitsFromClient(client) } : {}),
       ...(options.includeModels
-        ? { models: { ...(await readModelCatalogFromClient(client)), configured: await readConfiguredModels(client, cwd) } }
+        ? { models: await readModelCatalogForConfig(client, cwd) }
         : {})
     };
   } catch (error) {
@@ -1385,14 +1409,14 @@ export async function getCodexAuthStatus(cwd, options = {}) {
 export async function readCodexModelCatalog(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    return { available: false, detail: availability.detail, models: [], configured: { model: null, reviewModel: null } };
+    return { available: false, detail: availability.detail, models: [], configured: { model: null, reviewModel: null, provider: null } };
   }
   let client = null;
   try {
     client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
-    return { ...(await readModelCatalogFromClient(client)), configured: await readConfiguredModels(client, cwd) };
+    return await readModelCatalogForConfig(client, cwd);
   } catch (error) {
-    return { available: false, detail: readableCodexErrorMessage(error), models: [], configured: { model: null, reviewModel: null } };
+    return { available: false, detail: readableCodexErrorMessage(error), models: [], configured: { model: null, reviewModel: null, provider: null } };
   } finally {
     await client?.close().catch(() => {});
   }

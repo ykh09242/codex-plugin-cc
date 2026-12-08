@@ -89,6 +89,8 @@ function buildConfigReadResult() {
       return { config: { model_provider: "openai", review_model: "gpt-6.2-astra" }, origins: {} };
     case "retiring-config-model":
       return { config: { model_provider: "openai", model: "gpt-5.6-sol", review_model: "gpt-9-imaginary" }, origins: {} };
+    case "custom-provider":
+      return { config: { model_provider: "local-llm", model: "qwen-coder", model_providers: { "local-llm": { name: "Local LLM", requires_openai_auth: false } } }, origins: {} };
     case "luna-config-model":
       return { config: { model_provider: "openai", model: "gpt-6-luna" }, origins: {} };
     case "provider-no-auth":

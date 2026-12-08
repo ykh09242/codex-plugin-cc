@@ -496,6 +496,9 @@ export function renderModelLines(models) {
   if (!models) {
     return [];
   }
+  if (models.skipped) {
+    return [`- not checked: ${models.detail}`];
+  }
   if (!models.available) {
     return [`- not available${models.detail ? ` (${models.detail})` : ""}`];
   }
