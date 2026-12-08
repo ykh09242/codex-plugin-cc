@@ -359,6 +359,19 @@ function emitTurnCompleted(threadId, turnId, item) {
   if (BEHAVIOR === "model-rerouted") {
     send({ method: "model/rerouted", params: { threadId, turnId, fromModel: "gpt-6.2-sol", toModel: "gpt-6-luna", reason: "highRiskCyberActivity" } });
   }
+  if (BEHAVIOR === "hooks-and-compaction") {
+    // Shaped like Codex 0.174's: a PreToolUse hook that exits 2, one that passes, a failing Stop
+    // hook, and the item Codex adds when it compacts the thread.
+    const hookRun = (id, eventName, status, entries) => ({ id, eventName, handlerType: "command", executionMode: "sync", scope: "turn", sourcePath: "/home/me/.codex/hooks.json", source: "user", displayOrder: 0, status, statusMessage: "Checking command", startedAt: 1, completedAt: 1, durationMs: 4, entries });
+    send({ method: "hook/started", params: { threadId, turnId, run: hookRun("h1", "preToolUse", "running", []) } });
+    send({ method: "hook/completed", params: { threadId, turnId, run: hookRun("h1", "preToolUse", "blocked", [{ kind: "feedback", text: "rm is not allowed here" }]) } });
+    send({ method: "hook/completed", params: { threadId, turnId, run: hookRun("h2", "postToolUse", "completed", []) } });
+    send({ method: "hook/completed", params: { threadId, turnId, run: hookRun("h3", "stop", "failed", [{ kind: "error", text: "hook exited with code 1" }]) } });
+    for (let index = 0; index < 2; index += 1) {
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "contextCompaction", id: "compact_" + index } } });
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "contextCompaction", id: "compact_" + index } } });
+    }
+  }
   for (const entry of items) {
     if (entry && entry.started) {
       send({ method: "item/started", params: { threadId, turnId, item: entry.started } });

@@ -748,6 +748,31 @@ export function renderBackgroundProcesses(backgroundProcesses) {
   return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }
 
+/**
+ * The footer on Codex hooks that blocked, stopped or failed during the run (PreToolUse blocking a
+ * command, say), so the answer's gaps have a visible cause.
+ */
+export function renderHookRuns(hookRuns) {
+  if (!Array.isArray(hookRuns) || hookRuns.length === 0) {
+    return "";
+  }
+  const lines = ["", "Codex hooks that blocked, stopped or failed:"];
+  for (const run of hookRuns) {
+    const source = run.source ? ` (${run.source})` : "";
+    lines.push(`- ${run.event} hook ${run.status}${run.message ? `: ${run.message}` : ""}${source}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** A note that Codex compacted its context, so it worked from a summary of the earlier conversation. */
+export function renderCompactions(compactions) {
+  if (!Number.isInteger(compactions) || compactions <= 0) {
+    return "";
+  }
+  const times = compactions === 1 ? "once" : `${compactions} times`;
+  return `\nCodex compacted its context ${times} during this run: it went on from a summary of the conversation before that.\n`;
+}
+
 /** After a proposed plan: how to have Codex carry it out on the same thread. */
 export function renderStructuredOutputError(error) {
   return error ? `\nCodex's answer is not the JSON that --output-schema asked for (${error}).\n` : "";
@@ -760,7 +785,7 @@ export function renderPlanNextStep(hasPlan) {
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
-  const footer = `${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -903,7 +928,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 
