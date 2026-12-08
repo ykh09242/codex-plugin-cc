@@ -56,6 +56,7 @@ import {
   resolveJobDiffFile,
   resolveJobUndoDir,
   setConfig,
+  updateState,
   upsertJob,
   writeJobFile
 } from "./lib/state.mjs";
@@ -65,6 +66,7 @@ import {
   buildStatusSnapshot,
   clearFinishedJobs,
   findJobWorkspace,
+  isStopGateJob,
   listKnownWorkspaces,
   readStoredJob,
   reconcileStaleJobs,
@@ -776,7 +778,7 @@ function describeForkSource(job) {
 async function resolveForkSource(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
-  const source = filterJobsForCurrentClaudeSession(jobs).find((job) => job.jobClass === "task" && job.threadId);
+  const source = filterJobsForCurrentClaudeSession(jobs).find((job) => job.jobClass === "task" && job.threadId && !isStopGateJob(job));
   if (source) {
     return describeForkSource(source);
   }
@@ -787,12 +789,14 @@ async function resolveForkSource(cwd, options = {}) {
   return thread ? { threadId: thread.id, jobId: null, model: null, planMode: false } : null;
 }
 
+// The review gate's own reviews run as tasks too, but they are not work to continue or copy.
 function findLatestResumableTaskJob(jobs) {
   return (
     jobs.find(
       (job) =>
         job.jobClass === "task" &&
         job.threadId &&
+        !isStopGateJob(job) &&
         job.status !== "queued" &&
         job.status !== "running"
     ) ?? null
@@ -822,7 +826,9 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const sessionId = getCurrentClaudeSessionId();
   const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
-  const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
+  const activeTask = visibleJobs.find(
+    (job) => job.jobClass === "task" && !isStopGateJob(job) && (job.status === "queued" || job.status === "running")
+  );
   if (activeTask) {
     throw new Error(`Task ${activeTask.id} is still running. Use /codex:status before continuing it.`);
   }
@@ -1126,7 +1132,9 @@ async function executeTaskRun(request) {
     sandbox,
     onProgress: request.onProgress,
     planTool: true,
-    persistThread: true,
+    // A review gate's thread is a one-off check, not work to come back to: keep it out of the
+    // threads `codex resume` and the latest-thread lookup list.
+    persistThread: !taskMetadata.stopGate,
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
@@ -1222,7 +1230,8 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
   if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
     return {
       title: "Codex Stop Gate Review",
-      summary: "Stop-gate review of previous Claude turn"
+      summary: "Stop-gate review of previous Claude turn",
+      stopGate: true
     };
   }
 
@@ -1290,8 +1299,9 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
   const withSchema = outputSchema ? { ...job, outputSchema: outputSchema.file } : job;
   const withProfile = permissions ? { ...withSchema, permissions } : withSchema;
   const withMode = plan ? { ...withProfile, planMode: true } : withProfile;
+  const withGate = taskMetadata.stopGate ? { ...withMode, stopGate: true } : withMode;
   // The objective is the prompt; Codex's own goal updates fill in the status and token counts.
-  return goal ? { ...withMode, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withMode;
+  return goal ? { ...withGate, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withGate;
 }
 
 function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, permissions, outputSchema, reasoningSummary, resumeLast, fork, sourceJob, jobId }) {
@@ -1382,6 +1392,8 @@ function spawnDetachedTaskWorker(cwd, jobId) {
     stdio: "ignore",
     windowsHide: true
   });
+  // A failed start is reported through the missing pid; unheard, the error event would crash this.
+  child.on("error", () => {});
   child.unref();
   return child;
 }
@@ -1390,17 +1402,35 @@ function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const child = spawnDetachedTaskWorker(cwd, job.id);
+  // Recorded before the worker starts: a worker that started first could miss its job, and the
+  // queued record, written while it already ran, put it back to queued in the job list.
   const queuedRecord = {
     ...job,
     status: "queued",
     phase: "queued",
-    pid: child.pid ?? null,
+    pid: null,
     logFile,
     request
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
   upsertJob(job.workspaceRoot, queuedRecord);
+
+  const child = spawnDetachedTaskWorker(cwd, job.id);
+  if (child.pid) {
+    // The job list knows the worker by its pid, so a worker that dies is found out; the worker
+    // records it too, and a finished job keeps none.
+    updateState(job.workspaceRoot, (state) => {
+      const queued = state.jobs.find((entry) => entry.id === job.id);
+      if (queued && queued.status === "queued" && !queued.pid) {
+        queued.pid = child.pid;
+      }
+    });
+  } else {
+    const failure = { status: "failed", phase: "failed", errorMessage: "The background worker could not be started.", completedAt: nowIso() };
+    writeJobFile(job.workspaceRoot, job.id, { ...queuedRecord, ...failure });
+    upsertJob(job.workspaceRoot, { id: job.id, ...failure });
+    throw new Error(failure.errorMessage);
+  }
 
   return {
     payload: {
