@@ -69,7 +69,8 @@ function buildThreadParams(cwd, options = {}) {
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only",
     serviceName: SERVICE_NAME,
-    ephemeral: options.ephemeral ?? true
+    ephemeral: options.ephemeral ?? true,
+    ...(options.config ? { config: options.config } : {})
   };
 }
 
@@ -1476,15 +1477,17 @@ export async function runAppServerReview(cwd, options = {}) {
       emitProgress(options.onProgress, `Warning: ${warning}`);
     }
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
+    // The built-in reviewer uses `review_model` when the config sets one and ignores the thread's
+    // model, so a requested model has to override `review_model` for this thread too.
     const thread = await startThread(client, cwd, {
       model: options.model,
       sandbox: "read-only",
       ephemeral: true,
-      threadName: options.threadName
+      threadName: options.threadName,
+      ...(options.model ? { config: { review_model: options.model } } : {})
     });
     const sourceThreadId = thread.thread.id;
-    // Codex reviews with `review_model` when it is configured, else with the thread's model.
-    const reviewModel = (await readConfiguredReviewModel(client, cwd)) ?? thread.model ?? options.model ?? null;
+    const reviewModel = options.model || ((await readConfiguredReviewModel(client, cwd)) ?? thread.model ?? null);
     emitProgress(options.onProgress, `Thread ready (${sourceThreadId}).`, "starting", {
       threadId: sourceThreadId,
       model: reviewModel

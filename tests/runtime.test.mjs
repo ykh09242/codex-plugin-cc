@@ -3236,6 +3236,19 @@ test("native review records the configured review model and a reroute replaces t
   assert.equal(payload.model, "gpt-6.2-astra");
   assert.equal(payload.effort, null);
   assert.equal(payload.tokenUsage.totalTokens, 2400);
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).lastThreadStart.config, null);
+
+  // --model wins over the configured review_model: the built-in reviewer only reads review_model.
+  const pinned = run("node", [SCRIPT, "review", "--commit", "HEAD", "--model", "gpt-6-luna", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(pinned.status, 0, pinned.stderr);
+  assert.equal(JSON.parse(pinned.stdout).model, "gpt-6-luna");
+  const pinnedStart = JSON.parse(fs.readFileSync(statePath, "utf8")).lastThreadStart;
+  assert.equal(pinnedStart.model, "gpt-6-luna");
+  assert.deepEqual(pinnedStart.config, { review_model: "gpt-6-luna" });
 
   // A separate repository, so the run does not reuse the first fake's app-server.
   const rerouteRepo = initTaskRepo();
