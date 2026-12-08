@@ -1164,6 +1164,15 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
   const previousHandler = client.notificationHandler;
   let startResponded = false;
+  // The completion may fail before anything awaits it (the start request failing first).
+  void state.completion.catch(() => {});
+  // A Codex that exits (or a shared runtime that stops) mid-turn never sends turn/completed: fail
+  // the run then instead of waiting forever, which let the process exit without a word.
+  void client.exitPromise?.then(() => {
+    if (!state.completed) {
+      state.rejectCompletion(client.exitError ?? new Error(client.describeLostConnection?.() ?? "codex app-server connection closed."));
+    }
+  });
 
   client.setNotificationHandler((message) => {
     // A turn/start response may omit turn.id. Buffer only until the start

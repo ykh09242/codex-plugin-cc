@@ -1104,6 +1104,16 @@ rl.on("line", (line) => {
           send({ id: message.id, result: { turn: buildTurn(turnId) } });
         }
 
+        if (prompt.includes("crash the app server")) {
+          // Codex dying in the middle of a turn: the turn never completes.
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          setTimeout(() => {
+            process.stderr.write("fatal: the model stream panicked\\n");
+            process.exit(3);
+          }, 50);
+          break;
+        }
+
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
           : message.params.outputSchema
