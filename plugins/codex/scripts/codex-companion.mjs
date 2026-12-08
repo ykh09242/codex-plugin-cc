@@ -134,7 +134,8 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "  node scripts/codex-companion.mjs steer [job-id] [--queue] [--model <model>] [--effort <effort>] [--speed <fast|standard>] [message] [--json]",
-      "  node scripts/codex-companion.mjs steer [job-id] --queued|--unqueue <number|all> [--json]",
+      "  node scripts/codex-companion.mjs steer [job-id] --queued|--unqueue <number|all>|--send-now <number|all> [--json]",
+      "  node scripts/codex-companion.mjs steer [job-id] --edit <number> <message> [--json]",
       "  node scripts/codex-companion.mjs ask [job-id] <question> [--json]",
       "  node scripts/codex-companion.mjs undo [job-id] [--dry-run] [--json]",
       "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
@@ -2019,7 +2020,7 @@ async function handleUndo(argv) {
 
 async function handleSteer(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "model", "effort", "speed", "unqueue"],
+    valueOptions: ["cwd", "model", "effort", "speed", "unqueue", "edit", "send-now"],
     booleanOptions: ["json", "queue", "queued"]
   });
   const queue = Boolean(options.queue);
@@ -2028,16 +2029,30 @@ async function handleSteer(argv) {
   const speed = normalizeSpeed(options.speed);
   const changesSettings = Boolean(model || effort || speed);
   const unqueue = options.unqueue === undefined ? null : String(options.unqueue).trim();
-  const managesQueue = Boolean(options.queued) || unqueue !== null;
+  const editTarget = options.edit === undefined ? null : String(options.edit).trim();
+  const sendNow = options["send-now"] === undefined ? null : String(options["send-now"]).trim();
+  const queueActions = [unqueue, editTarget, sendNow].filter((value) => value !== null).length;
+  const managesQueue = Boolean(options.queued) || queueActions > 0;
 
   const cwd = resolveCommandCwd(options);
   const reference = TASK_JOB_REFERENCE.test(positionals[0] ?? "") ? positionals[0] : "";
   const message = (reference ? positionals.slice(1) : positionals).join(" ").trim();
-  if (managesQueue && (message || queue || changesSettings)) {
-    throw new Error("--queued and --unqueue only list or remove queued messages; send new instructions with a /codex:steer of their own.");
+  if (queueActions > 1) {
+    throw new Error("Use one of --unqueue, --edit and --send-now at a time.");
   }
-  if (unqueue === "") {
-    throw new Error("--unqueue takes the number /codex:steer --queued shows for a message, or all.");
+  if (managesQueue && (queue || changesSettings || (message && editTarget === null))) {
+    throw new Error(
+      "--queued, --unqueue, --edit and --send-now only manage queued messages; send new instructions with a /codex:steer of their own."
+    );
+  }
+  if (unqueue === "" || sendNow === "") {
+    throw new Error(`--${unqueue === "" ? "unqueue" : "send-now"} takes the number /codex:steer --queued shows for a message, or all.`);
+  }
+  if (editTarget !== null && editTarget.toLowerCase() === "all") {
+    throw new Error("--edit changes one queued message; give the number /codex:steer --queued shows for it.");
+  }
+  if (editTarget !== null && (!editTarget || !message)) {
+    throw new Error("--edit takes the number /codex:steer --queued shows for a message, followed by its new text: /codex:steer --edit 2 <message>.");
   }
   if (!message && !changesSettings && !managesQueue) {
     throw new Error(
@@ -2066,20 +2081,38 @@ async function handleSteer(argv) {
   }
 
   if (managesQueue) {
-    const outcome = await manageQueuedFollowUps(steerCwd, { threadId, drop: unqueue });
+    const outcome = await manageQueuedFollowUps(steerCwd, {
+      threadId,
+      drop: unqueue,
+      edit: editTarget !== null ? { target: editTarget, message } : null,
+      sendNow
+    });
     if (!outcome.ok) {
-      throw new Error(`Could not ${unqueue !== null ? "remove" : "list"} the queued messages of ${job.id}: ${outcome.detail}`);
+      const action = unqueue !== null ? "remove" : editTarget !== null ? "edit" : sendNow !== null ? "send" : "list";
+      throw new Error(`Could not ${action} the queued messages of ${job.id}: ${outcome.detail}`);
     }
     for (const entry of outcome.dropped) {
       appendLogLine(job.logFile, `Follow-up removed by user: ${entry.text}`);
+    }
+    if (outcome.edited) {
+      appendLogLine(job.logFile, `Follow-up edited by user: ${outcome.edited.previous} -> ${outcome.edited.text}`);
+    }
+    for (const entry of outcome.sent) {
+      appendLogLine(job.logFile, `Follow-up sent into the running turn by user: ${entry.text}`);
     }
     const payload = {
       jobId: job.id,
       threadId,
       queued: outcome.queued,
-      ...(unqueue !== null ? { dropped: outcome.dropped } : {})
+      ...(unqueue !== null ? { dropped: outcome.dropped } : {}),
+      ...(editTarget !== null ? { edited: outcome.edited } : {}),
+      ...(sendNow !== null ? { sent: outcome.sent } : {})
     };
-    outputCommandResult(payload, renderQueueReport(job, outcome, { dropping: unqueue !== null }), options.json);
+    outputCommandResult(
+      payload,
+      renderQueueReport(job, outcome, { dropping: unqueue !== null, editing: editTarget !== null, sending: sendNow !== null }),
+      options.json
+    );
     return;
   }
 

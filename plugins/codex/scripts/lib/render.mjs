@@ -1204,12 +1204,28 @@ export function renderQueueReport(job, outcome, options = {}) {
     }
     lines.push("");
   }
+  if (options.editing && outcome.edited) {
+    lines.push(`Edited in ${job.id}'s queue: ${outcome.edited.text}`, `It said before: ${outcome.edited.previous}`, "");
+  }
+  if (options.sending) {
+    for (const entry of outcome.sent) {
+      lines.push(`Sent into ${job.id}'s running turn: ${entry.text}`);
+      if (entry.alsoStartedAsTurn) {
+        lines.push("  The turn had just ended, so Codex had already started it as a turn of its own too.");
+      }
+    }
+    lines.push("Codex reads it at its next step instead of waiting for the turn to end.", "");
+  }
+  const changed = options.dropping || options.sending;
   if (outcome.queued.length === 0) {
-    lines.push(`Nothing ${options.dropping ? "else " : ""}is queued for ${job.id}.`);
+    lines.push(`Nothing ${changed ? "else " : ""}is queued for ${job.id}.`);
   } else {
     lines.push(`Queued for ${job.id}, in the order Codex starts them as new turns:`);
     outcome.queued.forEach((entry, index) => lines.push(`${index + 1}. ${entry.text}`));
-    lines.push("", `Remove one with /codex:steer ${job.id} --unqueue <number>, or all of them with --unqueue all.`);
+    lines.push(
+      "",
+      `Remove one with /codex:steer ${job.id} --unqueue <number> (or all with --unqueue all), change one with --edit <number> <message>, or send one into the running turn now with --send-now <number>.`
+    );
   }
   lines.push(`- Check progress: /codex:status ${job.id}`, "");
   return lines.join("\n");

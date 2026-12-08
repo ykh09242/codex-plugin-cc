@@ -390,6 +390,11 @@ function emitTurnCompleted(threadId, turnId, item) {
 
 // Like Codex: when a turn ends, each message queued on the thread starts a turn of its own.
 function finishTurnThenQueued(threadId, turnId, items) {
+  const running = interruptibleTurns.get(turnId);
+  if (running) {
+    clearTimeout(running.timer);
+    interruptibleTurns.delete(turnId);
+  }
   for (const entry of items) {
     if (entry && entry.completed) {
       send({ method: "item/completed", params: { threadId, turnId, item: entry.completed } });
@@ -728,6 +733,24 @@ rl.on("line", (line) => {
           responsesapiClientMetadata: null
         }));
         send({ id: message.id, result: { data, nextCursor: null } });
+        break;
+      }
+
+      case "thread/queue/update": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("thread/queue/update requires experimentalApi capability");
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        const index = (thread.queuedIds || []).indexOf(message.params.queuedSubmissionId);
+        if (index < 0) {
+          throw new Error("queued submission not found: " + message.params.queuedSubmissionId);
+        }
+        const text = (message.params.input || []).filter((item) => item.type === "text").map((item) => item.text).join("\\n");
+        thread.queued[index] = text;
+        state.queueUpdates = (state.queueUpdates || []).concat([{ id: message.params.queuedSubmissionId, text }]);
+        saveState(state);
+        send({ id: message.id, result: { queuedSubmission: { id: message.params.queuedSubmissionId, clientUserMessageId: "client_" + index, input: message.params.input, responsesapiClientMetadata: null } } });
+        send({ method: "thread/queue/changed", params: { threadId: thread.id } });
         break;
       }
 
@@ -1288,7 +1311,9 @@ rl.on("line", (line) => {
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "queue-task" || BEHAVIOR === "queue-task-slow") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
-	          setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), BEHAVIOR === "queue-task-slow" ? 7000 : 2500);
+	          // A running turn, so it can be steered or interrupted like Codex's.
+	          const timer = setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), BEHAVIOR === "queue-task-slow" ? 7000 : 2500);
+	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
 	        } else if (BEHAVIOR === "patch-diff") {
