@@ -404,6 +404,33 @@ export function resolveResultJob(cwd, reference) {
   throw new Error("No finished Codex jobs found for this repository yet.");
 }
 
+/**
+ * The rescue job `/codex:ask` asks: the one named (running or finished), else the session's only
+ * running rescue job, else its latest finished one.
+ */
+export function resolveAskableJob(cwd, reference, options = {}) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
+  const jobs = allJobs.filter((job) => job.jobClass === "task");
+  if (reference) {
+    const review = allJobs.find((job) => job.jobClass !== "task" && job.id === reference);
+    if (review) {
+      throw new Error(`Job ${review.id} is a review; /codex:ask asks rescue jobs.`);
+    }
+    return { workspaceRoot, job: matchJobReference(jobs, reference) };
+  }
+  const sessionJobs = filterJobsForCurrentSession(jobs, options);
+  const active = sessionJobs.filter((job) => isActiveStatus(job.status));
+  if (active.length > 1) {
+    throw new Error("Multiple rescue jobs are running. Pass a job id to /codex:ask.");
+  }
+  const job = active[0] ?? sessionJobs[0] ?? null;
+  if (!job) {
+    throw new Error("No Codex rescue job to ask yet. Start one with /codex:rescue.");
+  }
+  return { workspaceRoot, job };
+}
+
 /** The active job `/codex:<action>` acts on: the one named, or the session's only active job. */
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const action = options.action ?? "cancel";

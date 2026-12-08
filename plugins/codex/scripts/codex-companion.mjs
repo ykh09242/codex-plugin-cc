@@ -23,6 +23,7 @@ import {
     interruptAppServerTurn,
     queueAppServerFollowUp,
     steerAppServerTurn,
+    askAppServerThread,
     parseStructuredOutput,
     readableCodexErrorMessage,
     readCodexModelCatalog,
@@ -62,6 +63,7 @@ import {
   readStoredJob,
   reconcileStaleJobs,
   resolveCancelableJob,
+  resolveAskableJob,
   resolveResultJob,
   sortJobsNewestFirst
 } from "./lib/job-control.mjs";
@@ -86,6 +88,7 @@ import {
   renderStoredJobResult,
   renderCancelReport,
   renderSteerReport,
+  renderAskReport,
   renderJobStatusReport,
   renderSetupReport,
   renderStatusReport,
@@ -120,6 +123,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "  node scripts/codex-companion.mjs steer [job-id] [--queue] <message> [--json]",
+      "  node scripts/codex-companion.mjs ask [job-id] <question> [--json]",
       "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
     ].join("\n")
   );
@@ -1785,6 +1789,38 @@ async function handleCancel(argv) {
 
 // Rescue job ids start with "task-"; any other first word belongs to the message.
 const TASK_JOB_REFERENCE = /^task-[a-z0-9-]+$/i;
+const ANY_JOB_REFERENCE = /^(task|review)-[a-z0-9-]+$/i;
+
+async function handleAsk(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json"]
+  });
+  const cwd = resolveCommandCwd(options);
+  // A review's id is taken as a reference too, so the error can say why it cannot be asked.
+  const reference = ANY_JOB_REFERENCE.test(positionals[0] ?? "") ? positionals[0] : "";
+  const question = (reference ? positionals.slice(1) : positionals).join(" ").trim();
+  if (!question) {
+    throw new Error("Say what to ask Codex: /codex:ask [job-id] <question>.");
+  }
+
+  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+    resolveAskableJob(lookupCwd, reference, { env: process.env })
+  );
+  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
+  const threadId = existing.threadId ?? job.threadId ?? null;
+  const running = isActiveJobStatus(job.status);
+  // The job's Codex runs in the broker of the repository that started it.
+  const askCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
+  const answer = await askAppServerThread(askCwd, { threadId, question, running });
+  if (!answer.answered) {
+    throw new Error(`Could not ask ${job.id}: ${answer.detail}`);
+  }
+  appendLogLine(job.logFile, `Asked by user (not added to the thread): ${question}`);
+
+  const payload = { jobId: job.id, threadId, turnId: answer.turnId, running, question, answer: answer.text };
+  outputCommandResult(payload, renderAskReport(job, question, answer.text, { running }), options.json);
+}
 
 async function handleSteer(argv) {
   const { options, positionals } = parseCommandInput(argv, {
@@ -1871,6 +1907,9 @@ async function main() {
       break;
     case "steer":
       await handleSteer(argv);
+      break;
+    case "ask":
+      await handleAsk(argv);
       break;
     case "clear":
       await handleClear(argv);

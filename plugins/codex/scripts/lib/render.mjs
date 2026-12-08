@@ -942,6 +942,22 @@ export function renderCancelReport(job, options = {}) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+export function renderAskReport(job, question, answer, options = {}) {
+  const lines = ["# Codex Answer", "", `Asked ${job.id}${options.running ? " (still running)" : ""}: ${question}`, ""];
+  if (answer) {
+    lines.push(answer, "");
+  } else {
+    lines.push("Codex did not answer in words: it tried to use a tool, which a side question cannot. Ask about what it has already seen or done.", "");
+  }
+  lines.push(
+    options.running
+      ? "The question and answer stay out of the job's thread, and the job keeps running."
+      : "The question and answer stay out of the job's thread; continue it with /codex:rescue --resume.",
+    ""
+  );
+  return lines.join("\n");
+}
+
 export function renderSteerReport(job, message, options = {}) {
   return [
     "# Codex Steer",

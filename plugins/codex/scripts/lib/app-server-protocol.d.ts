@@ -9,6 +9,10 @@ import type {
   ExternalAgentConfigImportParams,
   PermissionProfileListParams,
   PermissionProfileListResponse,
+  ThreadSampleParams,
+  ThreadSampleResponse,
+  ThreadTurnsListParams,
+  ThreadTurnsListResponse,
   ExternalAgentConfigImportResponse,
   ReviewStartParams,
   ReviewStartResponse,
@@ -84,6 +88,8 @@ export interface AppServerMethodMap {
   "thread/goal/get": { params: ThreadGoalGetParams; result: ThreadGoalGetResponse };
   "thread/queue/add": { params: ThreadQueueAddParams; result: ThreadQueueAddResponse };
   "permissionProfile/list": { params: PermissionProfileListParams; result: PermissionProfileListResponse };
+  "thread/turns/list": { params: ThreadTurnsListParams; result: ThreadTurnsListResponse };
+  "thread/sample": { params: ThreadSampleParams; result: ThreadSampleResponse };
   "thread/backgroundTerminals/list": { params: ThreadBackgroundTerminalsListParams; result: ThreadBackgroundTerminalsListResponse };
   "thread/backgroundTerminals/clean": { params: ThreadBackgroundTerminalsCleanParams; result: ThreadBackgroundTerminalsCleanResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };
