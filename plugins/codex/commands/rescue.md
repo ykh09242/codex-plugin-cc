@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Codex rescue subagent
-argument-hint: "[--background|--wait] [--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>] [what Codex should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>] [what Codex should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -19,6 +19,7 @@ Execution mode:
 - `--background` and `--wait` are execution flags for Claude Code. Do not forward them to `task`, and do not treat them as part of the natural-language task text.
 - `--model` and `--effort` are runtime-selection flags. Preserve them for the forwarded `task` call, but do not treat them as part of the natural-language task text.
 - `--sandbox` is a runtime-selection flag too. Preserve it for the forwarded `task` call. Never add `--sandbox danger-full-access` unless the user asked for it.
+- `--permissions <profile>` runs the forwarded `task` call under a Codex permission profile (such as `:workspace` or a profile from the user's Codex config) instead of a sandbox mode. Preserve it when present and never add it unless the user named a profile. It replaces `--sandbox`, `--network` and `--allow-git`.
 - `--network`, `--allow-git` and `--auto-review` widen the sandbox for the forwarded `task` call (network access, writing the repository's `.git` so Codex can commit, and letting Codex's reviewer agent approve requests to go further). Preserve them when present and never add them unless the user asked for that access.
 - `--speed <fast|standard>` is a runtime-selection flag. Preserve it for the forwarded `task` call and never add it unless the user asked for a speed: `fast` uses more of the user's Codex usage.
 - `--goal` and `--goal-budget <tokens>` make the forwarded `task` call a Codex goal that keeps running turns until Codex marks it complete. Preserve them when present and never add them unless the user asked for a goal, an objective to pursue until done, or a token budget. Goal runs can take long, so prefer `--background` for them when the user did not choose.

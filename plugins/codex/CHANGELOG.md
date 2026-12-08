@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:rescue --permissions <profile>` runs the task under a Codex permission profile instead of a sandbox mode: a built-in (`:read-only`, `:workspace`, `:danger-full-access`, the colon optional) or a `[permissions.<name>]` table of your Codex config. The plugin checks the name against the profiles Codex offers for the folder, so an unknown or forbidden profile stops before the run with the list; it cannot be combined with `--sandbox`, `--network` or `--allow-git`, and status shows `Permissions: <profile>`
 - `/codex:steer --queue <message>` queues the message for after the job's current turn instead of sending it into that turn: Codex starts a new turn with it on the same thread, the job waits for that turn and reports its answer, and the log records the message. The shared broker keeps the job's stream open for the queued turn. Goal jobs, which start their own turns, refuse it
 - `/codex:rescue --image <file>` sends a screenshot, mockup or diagram (PNG, JPEG, GIF or WebP) to Codex with the prompt; it can be repeated, and a missing file or another file type stops before the run starts
 - Commands Codex starts in the background during a rescue run (a dev server, a watcher) no longer keep running in the session's shared Codex runtime after the run: the run stops the ones its threads left and lists them under `Stopped the background processes Codex left running:` (`backgroundProcesses` in `--json`), `--keep-processes` leaves them running and lists them instead, and `/codex:cancel` stops the ones of the job it cancels

@@ -142,7 +142,7 @@ Use it when you want Codex to:
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 
-It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget`, `--speed`, `--plan`, `--keep-processes` and `--image`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget`, `--speed`, `--plan`, `--keep-processes`, `--image` and `--permissions`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
 Examples:
 
@@ -183,6 +183,7 @@ Ask Codex to redesign the database connection to be more resilient.
   - `--allow-git` lets Codex write the repository's `.git` (in a worktree, its own git folder and the shared one), so it can commit, with the network still off. Git hooks live there too and run outside the sandbox later, so use it only for tasks you trust.
   - `--auto-review` lets Codex ask to go past its sandbox (a command that needs the network or `.git`, a file outside the workspace), and Codex's reviewer agent approves or denies each request instead of you. The result ends with an `Auto-review decisions:` list of what was asked, the verdict, its risk level and the reason. Reviews use your Codex usage too.
   - `danger-full-access` still lifts every restriction; it cannot be combined with these flags.
+  - `--permissions <profile>` runs the task under a Codex permission profile instead of a sandbox mode: one of the built-ins (`:read-only`, `:workspace`, `:danger-full-access`, which can be named without the colon) or a `[permissions.<name>]` table of your Codex `config.toml`, which can say exactly which folders Codex may write and which hosts it may reach. The profile decides file and network access, so `--sandbox`, `--network` and `--allow-git` cannot be combined with it, and `--write` changes nothing. An unknown profile, or one your Codex requirements forbid, stops before the run starts with the list Codex offers. `/codex:status` shows `Permissions: <profile>` for the job.
 - when Codex asks for an approval or a form in the middle of a run (without `--auto-review`), the plugin declines it, the way you would by pressing "no", and Codex carries on.
 - when Codex asks you a question in the middle of a run (it does in plan mode), nobody can answer it then, so the plugin tells Codex to go with the option it recommends and say what it assumed. The result ends with a `Questions from Codex:` list of those questions and their options, and of any Codex ends its answer with; answer them with `/codex:rescue --resume <your answers>`.
 - when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). In a Git repository a run that can write also lists the files its shell commands changed, and `/codex:result <job> --diff` shows the patch (see [`/codex:result`](#codexresult)).

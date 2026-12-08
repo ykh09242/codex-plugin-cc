@@ -209,6 +209,9 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.forkedFrom?.threadId) {
     lines.push(`  Forked from: ${job.forkedFrom.jobId ?? job.forkedFrom.threadId}`);
   }
+  if (job.permissions) {
+    lines.push(`  Permissions: ${job.permissions}`);
+  }
   if (job.planMode) {
     lines.push("  Mode: plan (Codex proposes a plan and edits nothing)");
   }
