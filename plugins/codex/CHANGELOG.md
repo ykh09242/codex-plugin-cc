@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:rescue --fork <prompt>` copies the latest rescue thread into a new Codex thread and runs the prompt there, so another approach can start from the same context while the original thread stays as it was; it keeps the original run's model, works while that job is still running, and status shows `Forked from:`
 - `/codex:rescue --speed fast` runs the task on the model's Fast service tier and `--speed standard` on the regular one; the speed is checked against the tiers the model offers, `/codex:setup` lists each model's speeds, and status and results show the speed next to the model (also when a model runs fast by default)
 - `/codex:rescue --goal` makes the task a Codex goal: Codex keeps starting turns until it marks the goal complete (or blocked), and `--goal-budget <tokens>` caps the tokens it may spend. Results end with a `Goal:` line on how it ended, `/codex:status` shows the goal's status and tokens, and `/codex:cancel` pauses the goal before it stops the turn so no further turns start. The shared broker keeps a goal's stream open across its turns
 - `/codex:steer [job-id] <message>` sends new instructions to a background rescue job while it runs: Codex reads the message at its next step instead of starting over, and the job log records it

@@ -1155,6 +1155,29 @@ async function resumeThread(client, threadId, cwd, options = {}) {
   return client.request("thread/resume", buildResumeParams(threadId, cwd, options));
 }
 
+/**
+ * Copies a thread's history into a new thread that continues on its own; the source thread stays
+ * as it was. Forking a thread whose turn is still running copies that turn as interrupted.
+ */
+async function forkThread(client, threadId, cwd, options = {}) {
+  const response = await client.request("thread/fork", {
+    ...buildResumeParams(threadId, cwd, options),
+    ephemeral: false,
+    excludeTurns: true
+  });
+  if (options.threadName) {
+    try {
+      await client.request("thread/name/set", { threadId: response.thread.id, name: options.threadName });
+    } catch (err) {
+      const msg = String(err?.message ?? err ?? "");
+      if (!msg.includes("unknown variant") && !msg.includes("unknown method")) {
+        throw err;
+      }
+    }
+  }
+  return response;
+}
+
 async function readConfiguredReviewModel(client, cwd) {
   try {
     const response = await client.request("config/read", { includeLayers: false, cwd });
@@ -1880,7 +1903,16 @@ export async function runAppServerTurn(cwd, options = {}) {
     // so status can show how far Codex got, unless the user's config turns it off on purpose.
     const config = options.planTool && modelCheck.configured?.planTool !== false ? { "tools.update_plan.enabled": true } : null;
 
-    if (options.resumeThreadId) {
+    if (options.forkThreadId) {
+      emitProgress(options.onProgress, `Forking thread ${options.forkThreadId}.`, "starting");
+      threadResponse = await forkThread(client, options.forkThreadId, cwd, {
+        model: options.model,
+        sandbox: options.sandbox,
+        ...approvalOptions,
+        config,
+        threadName: options.threadName ?? null
+      });
+    } else if (options.resumeThreadId) {
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
       threadResponse = await resumeThread(client, options.resumeThreadId, cwd, {
         model: options.model,

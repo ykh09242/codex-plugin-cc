@@ -13,6 +13,8 @@ import type {
   ReviewTarget,
   Thread,
   ThreadItem,
+  ThreadForkParams,
+  ThreadForkResponse,
   ThreadGoalGetParams,
   ThreadGoalGetResponse,
   ThreadGoalSetParams,
@@ -69,6 +71,7 @@ export interface AppServerMethodMap {
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
   "thread/name/set": { params: ThreadSetNameParams; result: ThreadSetNameResponse };
   "thread/list": { params: ThreadListParams; result: ThreadListResponse };
+  "thread/fork": { params: ThreadForkParams; result: ThreadForkResponse };
   "thread/goal/set": { params: ThreadGoalSetParams; result: ThreadGoalSetResponse };
   "thread/goal/get": { params: ThreadGoalGetParams; result: ThreadGoalGetResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };

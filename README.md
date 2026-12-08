@@ -142,7 +142,7 @@ Use it when you want Codex to:
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 
-It supports `--background`, `--wait`, `--resume`, `--fresh`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget` and `--speed`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget` and `--speed`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
 Examples:
 
@@ -150,6 +150,7 @@ Examples:
 /codex:rescue investigate why the tests started failing
 /codex:rescue fix the failing test with the smallest safe patch
 /codex:rescue --resume apply the top fix from the last run
+/codex:rescue --fork try the fix in the parser instead of the caller
 /codex:rescue --model gpt-6.2-astra --effort high trace the flaky integration test across services
 /codex:rescue --model gpt-6-luna fix the typo in the error message
 /codex:rescue --background investigate the regression
@@ -174,6 +175,7 @@ Ask Codex to redesign the database connection to be more resilient.
 - when Codex is retiring the model a run uses, or reports a deprecated or broken setting, the result ends with a `Codex warnings:` list.
 - the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo
+- `--fork` copies the latest rescue thread, with everything Codex has read and done there, into a new thread and runs your prompt in the copy, so you can try a different approach while the original thread stays as it was. It keeps the original run's model unless you pass `--model`. It also works while that job is still running: the copy gets the work so far, and the job keeps going. A later `--resume` continues the copy, the newest rescue thread.
 - rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off. Instead of dropping every protection with `danger-full-access`, you can open just what the task needs:
   - `--network` turns the network on and keeps the rest of the sandbox, for a task that has to install packages or fetch something.
   - `--allow-git` lets Codex write the repository's `.git` (in a worktree, its own git folder and the shared one), so it can commit, with the network still off. Git hooks live there too and run outside the sandbox later, so use it only for tasks you trust.

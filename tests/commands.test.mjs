@@ -134,7 +134,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(rescue, /Return the Codex companion stdout verbatim to the user/i);
   assert.match(rescue, /Do not paraphrase, summarize, rewrite, or add commentary before or after it/i);
   assert.match(rescue, /return that command's stdout as-is/i);
-  assert.match(rescue, /Leave `--resume` and `--fresh` in the forwarded request/i);
+  assert.match(rescue, /Leave `--resume`, `--fresh` and `--fork` in the forwarded request/i);
   assert.match(agent, /--resume/);
   assert.match(agent, /--fresh/);
   assert.match(agent, /thin forwarding wrapper/i);
@@ -148,6 +148,10 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /Never add `--sandbox danger-full-access` on your own/i);
   assert.match(runtimeSkill, /`--network`, `--allow-git` or `--auto-review`, pass them through to `task` unchanged\. Never add them on your own/i);
   assert.match(rescue, /\[--goal\] \[--goal-budget <tokens>\] \[--speed <fast\|standard>\]/);
+  assert.match(rescue, /\[--resume\|--fresh\|--fork\]/);
+  assert.match(rescue, /If the request includes `--fork`, do not ask whether to continue/);
+  assert.match(agent, /`--fork` means pass `--fork` with the task text and do not add `--resume-last`/);
+  assert.match(runtimeSkill, /If the forwarded request includes `--fork`, pass `--fork` to `task`/);
   assert.match(agent, /Pass `--speed <fast\|standard>` through when the request includes it, and never add it yourself/);
   assert.match(runtimeSkill, /`--speed <fast\|standard>`, pass it through to `task` unchanged/);
   assert.match(agent, /Pass `--goal` and `--goal-budget <tokens>` through when the request includes them, and never add them yourself/);

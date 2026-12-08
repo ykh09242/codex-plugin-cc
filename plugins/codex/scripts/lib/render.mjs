@@ -206,6 +206,9 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
   }
+  if (job.forkedFrom?.threadId) {
+    lines.push(`  Forked from: ${job.forkedFrom.jobId ?? job.forkedFrom.threadId}`);
+  }
   const goalLine = formatGoalLine(job.goal);
   if (goalLine) {
     lines.push(`  Goal: ${goalLine}`);
