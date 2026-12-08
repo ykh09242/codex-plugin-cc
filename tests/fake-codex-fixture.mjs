@@ -95,6 +95,19 @@ function buildConfigReadResult() {
       return { config: { model_provider: "openai", model: "gpt-6-luna" }, origins: {} };
     case "plan-tool-off":
       return { config: { model_provider: "openai", tools: { update_plan: { enabled: false } } }, origins: {} };
+    case "mcp-servers":
+      return {
+        config: {
+          model_provider: "openai",
+          mcp_servers: {
+            docs: { command: "docs-mcp", enabled: true },
+            broken: { command: "/nonexistent/mcp", enabled: true },
+            off: { command: "docs-mcp", enabled: false },
+            tracker: { url: "https://tracker.example/mcp", enabled: true }
+          }
+        },
+        origins: {}
+      };
     case "provider-no-auth":
       return {
         config: { model_provider: "ollama" },
@@ -638,6 +651,26 @@ rl.on("line", (line) => {
         saveState(state);
         send({ id: message.id, result: { queuedSubmission: { id: "queued_" + state.queueAdds.length, clientUserMessageId: message.params.clientUserMessageId, input: message.params.input, responsesapiClientMetadata: null } } });
         send({ method: "thread/queue/changed", params: { threadId: thread.id } });
+        break;
+      }
+
+      case "mcpServerStatus/list": {
+        if (BEHAVIOR === "mcp-status-unsupported") {
+          send({ id: message.id, error: { code: -32601, message: "Unsupported method: mcpServerStatus/list" } });
+          break;
+        }
+        const servers = BEHAVIOR === "mcp-servers"
+          ? [
+              { name: "docs", runtimeStatus: null, pluginId: null, tools: { search: {}, read: {} }, toolsError: null, authStatus: "unsupported" },
+              { name: "broken", runtimeStatus: null, pluginId: null, tools: {}, toolsError: "MCP startup failed: handshaking with MCP server failed: Send message error Transport [rmcp::transport::Worker<Adapter>] error: No such file or directory (os error 2)", authStatus: "unsupported" },
+              { name: "off", runtimeStatus: null, pluginId: null, tools: {}, toolsError: null, authStatus: "unsupported" },
+              { name: "tracker", runtimeStatus: null, pluginId: null, tools: {}, toolsError: null, authStatus: "notLoggedIn" },
+              { name: "figma", runtimeStatus: null, pluginId: "figma@openai-curated", tools: { inspect: {} }, toolsError: null, authStatus: "oAuth" }
+            ]
+          : [];
+        state.mcpStatusRequests = (state.mcpStatusRequests || []).concat([message.params]);
+        saveState(state);
+        send({ id: message.id, result: { data: servers, nextCursor: null } });
         break;
       }
 

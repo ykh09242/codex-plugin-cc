@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:setup` checks the MCP servers Codex is configured with (its own and its plugins') by starting them the way a run does, and lists each as ready with its tool count, failed to start with the reason, disabled, or needing a login, with a `!codex mcp login <name>` next step (`mcpServers` in `--json`). It also lists the permission profiles `--permissions` can name in the folder (`permissionProfiles`). Both show while Codex still asks you to log in
 - `/codex:rescue --permissions <profile>` runs the task under a Codex permission profile instead of a sandbox mode: a built-in (`:read-only`, `:workspace`, `:danger-full-access`, the colon optional) or a `[permissions.<name>]` table of your Codex config. The plugin checks the name against the profiles Codex offers for the folder, so an unknown or forbidden profile stops before the run with the list; it cannot be combined with `--sandbox`, `--network` or `--allow-git`, and status shows `Permissions: <profile>`
 - `/codex:steer --queue <message>` queues the message for after the job's current turn instead of sending it into that turn: Codex starts a new turn with it on the same thread, the job waits for that turn and reports its answer, and the log records the message. The shared broker keeps the job's stream open for the queued turn. Goal jobs, which start their own turns, refuse it
 - `/codex:rescue --image <file>` sends a screenshot, mockup or diagram (PNG, JPEG, GIF or WebP) to Codex with the prompt; it can be repeated, and a missing file or another file type stops before the run starts

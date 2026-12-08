@@ -1714,6 +1714,106 @@ async function readRateLimitsFromClient(client) {
   }
 }
 
+/** Every page of a paginated list request, up to ten. */
+async function listAllPages(client, method, params) {
+  const items = [];
+  let cursor = null;
+  for (let page = 0; page < 10; page += 1) {
+    const response = await client.request(method, { ...params, ...(cursor ? { cursor } : {}) });
+    items.push(...(response?.data ?? []));
+    cursor = response?.nextCursor ?? null;
+    if (!cursor) {
+      break;
+    }
+  }
+  return items;
+}
+
+function listPermissionProfiles(client, cwd) {
+  return listAllPages(client, "permissionProfile/list", { cwd });
+}
+
+/**
+ * The permission profiles `--permissions` can name in this folder, as
+ * `{ available: true, profiles: [{ id, description, allowed }] }`, or `{ available: false, detail }`.
+ */
+async function readPermissionProfilesFromClient(client, cwd) {
+  try {
+    const profiles = await listPermissionProfiles(client, cwd);
+    return {
+      available: true,
+      profiles: profiles.map((profile) => ({
+        id: profile.id,
+        description: profile.description ?? null,
+        allowed: profile.allowed !== false
+      }))
+    };
+  } catch (error) {
+    return { available: false, detail: readableCodexErrorMessage(error), profiles: [] };
+  }
+}
+
+const MCP_STATUS_TIMEOUT_MS = 20000;
+
+/** One line of an MCP startup error, without the transport's type names. */
+function shortenMcpError(text) {
+  const cleaned = String(text ?? "")
+    .replace(/\s*Transport \[[^\]]*\]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
+}
+
+function describeMcpServer(server, disabled) {
+  const base = { name: server.name, plugin: server.pluginId ?? null, tools: Object.keys(server.tools ?? {}).length };
+  if (disabled.has(server.name) || server.runtimeStatus === "disabled") {
+    return { ...base, state: "disabled", error: null };
+  }
+  if (server.authStatus === "notLoggedIn" || server.runtimeStatus === "authenticationRequired") {
+    return { ...base, state: "needsLogin", error: server.toolsError ? shortenMcpError(server.toolsError) : null };
+  }
+  if (server.toolsError || server.runtimeStatus === "failed") {
+    return { ...base, state: "failed", error: shortenMcpError(server.toolsError ?? "failed to start") };
+  }
+  return { ...base, state: "ready", error: null };
+}
+
+/**
+ * The MCP servers Codex is configured with (its own `[mcp_servers]` and its plugins'), started the
+ * way a run starts them, as `{ available: true, servers: [{ name, plugin, state, tools, error }] }`
+ * where state is ready, failed, needsLogin or disabled; `{ available: false, detail }` when Codex
+ * cannot list them or takes too long.
+ */
+async function readMcpServersFromClient(client, cwd) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Codex did not report its MCP servers within ${MCP_STATUS_TIMEOUT_MS / 1000} seconds.`)), MCP_STATUS_TIMEOUT_MS);
+    timer.unref?.();
+  });
+  try {
+    const servers = await Promise.race([listAllPages(client, "mcpServerStatus/list", { detail: "toolsAndAuthOnly" }), timeout]);
+    const disabled = new Set();
+    try {
+      const configResponse = await client.request("config/read", { includeLayers: false, cwd });
+      for (const [name, entry] of Object.entries(configResponse?.config?.mcp_servers ?? {})) {
+        if (entry && entry.enabled === false) {
+          disabled.add(name);
+        }
+      }
+    } catch {
+      // Without the config, a disabled server shows as ready with no tools.
+    }
+    return {
+      available: true,
+      servers: servers.map((server) => describeMcpServer(server, disabled)).sort((a, b) => a.name.localeCompare(b.name))
+    };
+  } catch (error) {
+    return { available: false, detail: readableCodexErrorMessage(error), servers: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function getCodexAuthStatusFromClient(client, cwd) {
   try {
     const accountResponse = await client.request("account/read", { refreshToken: false });
@@ -1793,11 +1893,17 @@ export async function getCodexAuthStatus(cwd, options = {}) {
       reuseExistingBroker: true
     });
     const status = await getCodexAuthStatusFromClient(client, cwd);
+    // These need no sign-in, so setup shows them while Codex still asks you to log in.
+    const diagnostics = {
+      ...(options.includeMcpServers ? { mcpServers: await readMcpServersFromClient(client, cwd) } : {}),
+      ...(options.includePermissionProfiles ? { permissionProfiles: await readPermissionProfilesFromClient(client, cwd) } : {})
+    };
     if (!status.loggedIn) {
-      return status;
+      return { ...status, ...diagnostics };
     }
     return {
       ...status,
+      ...diagnostics,
       ...(options.includeRateLimits ? { rateLimits: await readRateLimitsFromClient(client) } : {}),
       ...(options.includeModels
         ? { models: await readModelCatalogForConfig(client, cwd) }
@@ -2129,16 +2235,7 @@ async function resolvePermissionProfile(client, cwd, requested) {
   const name = String(requested).trim();
   let profiles;
   try {
-    profiles = [];
-    let cursor = null;
-    for (let page = 0; page < 10; page += 1) {
-      const response = await client.request("permissionProfile/list", { cwd, ...(cursor ? { cursor } : {}) });
-      profiles.push(...(response?.data ?? []));
-      cursor = response?.nextCursor ?? null;
-      if (!cursor) {
-        break;
-      }
-    }
+    profiles = await listPermissionProfiles(client, cwd);
   } catch {
     return name;
   }

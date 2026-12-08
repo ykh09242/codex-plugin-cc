@@ -35,4 +35,6 @@ Output rules:
 - Present the final setup output to the user.
 - If installation was skipped, present the original setup output.
 - If Codex is installed but not authenticated, preserve the guidance to run `!codex login`.
+- When the JSON has `mcpServers` with `available: true`, list each server that is not `ready`: `failed` with its `error`, `needsLogin` with the `!codex mcp login <name>` command, and `disabled`. Mention how many are ready. If `available` is false, say Codex could not list them and why.
+- When the JSON has `permissionProfiles` with `available: true` and a profile that does not start with `:`, list those profiles with their descriptions as the ones `/codex:rescue --permissions <profile>` can name.
 - When the JSON has `rateLimits` with `available: true`, include each limit's used percentage and when its window resets (`resetsAt` is a Unix time in seconds; give it relative to now). If `available` is false, say usage limits are not available and why.
