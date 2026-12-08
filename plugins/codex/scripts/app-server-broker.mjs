@@ -10,6 +10,15 @@ import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+// Warnings about the Codex setup as a whole (a deprecated setting, a config problem). Codex sends
+// them once, often when no client is listening, so the broker keeps them and hands them to every
+// client that connects.
+const SESSION_WARNING_METHODS = new Set(["deprecationNotice", "configWarning"]);
+const MAX_REMEMBERED_WARNINGS = 20;
+
+function isSessionWarning(message) {
+  return SESSION_WARNING_METHODS.has(message?.method) || (message?.method === "warning" && !message.params?.threadId);
+}
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -70,8 +79,32 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   const sockets = new Set();
+  const rememberedWarnings = [];
+  let lastRequestSocket = null;
+
+  function rememberWarning(message) {
+    if (!isSessionWarning(message)) {
+      return;
+    }
+    const key = JSON.stringify([message.method, message.params ?? {}]);
+    if (rememberedWarnings.some((entry) => entry.key === key)) {
+      return;
+    }
+    rememberedWarnings.push({ key, message });
+    if (rememberedWarnings.length > MAX_REMEMBERED_WARNINGS) {
+      rememberedWarnings.shift();
+    }
+  }
+
+  // Warnings the app server sent while the broker itself was connecting.
+  for (const text of appClient.warnings ?? []) {
+    rememberWarning({ method: "warning", params: { threadId: null, message: text } });
+  }
 
   function clearSocketOwnership(socket) {
+    if (lastRequestSocket === socket) {
+      lastRequestSocket = null;
+    }
     if (activeRequestSocket === socket) {
       activeRequestSocket = null;
     }
@@ -82,8 +115,13 @@ async function main() {
   }
 
   function routeNotification(message) {
+    rememberWarning(message);
     const target = activeRequestSocket ?? activeStreamSocket;
     if (!target) {
+      // A setup warning that trails a request's response still belongs to that client.
+      if (isSessionWarning(message) && lastRequestSocket && !lastRequestSocket.destroyed) {
+        send(lastRequestSocket, message);
+      }
       return;
     }
     send(target, message);
@@ -150,6 +188,9 @@ async function main() {
               userAgent: "codex-companion-broker"
             }
           });
+          for (const { message: warning } of rememberedWarnings) {
+            send(socket, warning);
+          }
           continue;
         }
 
@@ -196,6 +237,7 @@ async function main() {
 
         const isStreaming = STREAMING_METHODS.has(message.method);
         activeRequestSocket = socket;
+        lastRequestSocket = socket;
 
         try {
           const result = await appClient.request(message.method, message.params ?? {});

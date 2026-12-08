@@ -164,7 +164,9 @@ Ask Codex to redesign the database connection to be more resilient.
 
 **Notes:**
 
-- if you do not pass `--model` or `--effort`, Codex chooses its own defaults (currently `gpt-6.2-sol`). Pass any model your Codex offers, such as `gpt-6.2-astra` for demanding work or `gpt-6-luna` for a fast, inexpensive pass; `codex` and its `/model` picker list what your account can use.
+- if you do not pass `--model` or `--effort`, Codex chooses its own defaults (currently `gpt-6.2-sol`). Pass any model your Codex offers, such as `gpt-6.2-astra` for demanding work or `gpt-6-luna` for a fast, inexpensive pass; [`/codex:setup`](#codexsetup) lists what your account can use and the reasoning efforts each model takes.
+- `--model` and `--effort` are checked against Codex's model list before anything starts, so a misspelled model or an effort the model does not take (such as `ultra` on `gpt-6-luna`) stops at once with the valid choices. When Codex cannot list models (an older Codex or another model provider), the values are passed through unchecked.
+- when Codex is retiring the model a run uses, or reports a deprecated or broken setting, the result ends with a `Codex warnings:` list.
 - the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo
 - rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off, so a task that has to commit, fetch or install needs `danger-full-access`, which drops those protections. Use it only when you trust the task.
@@ -254,6 +256,8 @@ Examples:
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
 When you are logged in, it also shows how much of your Codex usage limits you have used and when each window resets. Accounts or Codex versions that do not report limits show them as not available.
+
+It also lists the models Codex offers your account with the reasoning efforts each one takes (`*` marks the model's default), and warns when the `model` or `review_model` in your Codex config, or the review gate's pinned model, is one Codex no longer offers or is retiring.
 
 You can also use `/codex:setup` to manage the optional review gate.
 

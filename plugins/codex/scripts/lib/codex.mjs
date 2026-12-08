@@ -946,6 +946,161 @@ async function readConfiguredReviewModel(client, cwd) {
   }
 }
 
+function normalizeModelEntry(entry) {
+  const name = typeof entry?.model === "string" && entry.model ? entry.model : entry?.id;
+  if (typeof name !== "string" || !name) {
+    return null;
+  }
+  const efforts = Array.isArray(entry.supportedReasoningEfforts)
+    ? entry.supportedReasoningEfforts
+        .map((option) => (typeof option === "string" ? option : option?.reasoningEffort))
+        .filter((effort) => typeof effort === "string" && effort)
+    : [];
+  const upgrade =
+    (typeof entry.upgradeInfo?.model === "string" && entry.upgradeInfo.model) ||
+    (typeof entry.upgrade === "string" && entry.upgrade) ||
+    null;
+  const retirementAt = Number.isFinite(entry.upgradeInfo?.retirementAt) ? entry.upgradeInfo.retirementAt : null;
+  return {
+    model: name,
+    id: typeof entry.id === "string" && entry.id ? entry.id : name,
+    displayName: typeof entry.displayName === "string" && entry.displayName ? entry.displayName : name,
+    hidden: Boolean(entry.hidden),
+    isDefault: Boolean(entry.isDefault),
+    efforts,
+    defaultEffort: typeof entry.defaultReasoningEffort === "string" ? entry.defaultReasoningEffort : null,
+    upgrade: upgrade && upgrade !== name ? upgrade : null,
+    retirementAt,
+    serviceTiers: Array.isArray(entry.serviceTiers)
+      ? entry.serviceTiers
+          .filter((tier) => typeof tier?.id === "string" && tier.id)
+          .map((tier) => ({ id: tier.id, name: typeof tier.name === "string" && tier.name ? tier.name : tier.id }))
+      : []
+  };
+}
+
+/**
+ * The models Codex offers this account, from `model/list`, hidden ones included so a model the
+ * picker hides still counts as valid. `{ available: false }` when the server cannot list them
+ * (older Codex, or a provider without a catalog): callers then skip their checks.
+ */
+async function readModelCatalogFromClient(client) {
+  try {
+    const models = [];
+    let cursor = null;
+    for (let page = 0; page < 20; page += 1) {
+      const response = await client.request("model/list", { includeHidden: true, limit: 100, cursor });
+      models.push(...(Array.isArray(response?.data) ? response.data : []));
+      cursor = typeof response?.nextCursor === "string" && response.nextCursor ? response.nextCursor : null;
+      if (!cursor) {
+        break;
+      }
+    }
+    const normalized = models.map(normalizeModelEntry).filter(Boolean);
+    if (normalized.length === 0) {
+      return { available: false, detail: "Codex did not list any models.", models: [] };
+    }
+    return { available: true, detail: null, models: normalized };
+  } catch (error) {
+    return { available: false, detail: readableCodexErrorMessage(error), models: [] };
+  }
+}
+
+/** The entry for a model name, or null. */
+export function findCatalogModel(catalog, name) {
+  if (!catalog?.available || !name) {
+    return null;
+  }
+  return catalog.models.find((entry) => entry.model === name || entry.id === name) ?? null;
+}
+
+function formatRetirement(entry) {
+  if (!entry.retirementAt) {
+    return "";
+  }
+  const date = new Date(entry.retirementAt * 1000);
+  return Number.isNaN(date.getTime()) ? "" : ` on ${date.toISOString().slice(0, 10)}`;
+}
+
+/** A warning when Codex is replacing a model, or null. */
+export function describeModelUpgrade(entry) {
+  if (!entry?.upgrade) {
+    return null;
+  }
+  return `Codex is retiring ${entry.model}${formatRetirement(entry)} and recommends ${entry.upgrade} instead.`;
+}
+
+function listVisibleModels(catalog) {
+  return catalog.models
+    .filter((entry) => !entry.hidden)
+    .map((entry) => (entry.isDefault ? `${entry.model} (default)` : entry.model));
+}
+
+/**
+ * Checks a requested model and reasoning effort against Codex's catalog before a run starts, so a
+ * typo or an effort the model does not take fails at once with the valid choices instead of after
+ * a thread has started. `fallbackModel` is the model the run will use when none was requested.
+ * Returns `{ warnings }`, or throws. Without a catalog it checks nothing.
+ */
+export function checkModelRequest(catalog, { model = null, effort = null, fallbackModel = null } = {}) {
+  if (!catalog?.available) {
+    return { warnings: [] };
+  }
+  const warnings = [];
+  if (model) {
+    const entry = findCatalogModel(catalog, model);
+    if (!entry) {
+      const nearMatch = catalog.models.find((candidate) => candidate.model.toLowerCase() === model.toLowerCase());
+      const hint = nearMatch ? ` Did you mean ${nearMatch.model}?` : "";
+      throw new Error(
+        `Codex does not offer the model "${model}" to this account.${hint} Models you can use: ${listVisibleModels(catalog).join(", ")}. Run /codex:setup to see the reasoning efforts each one takes.`
+      );
+    }
+  }
+  const target = findCatalogModel(catalog, model || fallbackModel) ?? (model ? null : catalog.models.find((entry) => entry.isDefault) ?? null);
+  if (effort && target && target.efforts.length > 0 && !target.efforts.includes(effort)) {
+    throw new Error(
+      `${target.model} does not take the "${effort}" reasoning effort. It takes: ${target.efforts.join(", ")}.`
+    );
+  }
+  const upgrade = describeModelUpgrade(target);
+  if (upgrade) {
+    warnings.push(upgrade);
+  }
+  return { warnings };
+}
+
+async function readConfiguredModels(client, cwd) {
+  try {
+    const response = await client.request("config/read", { includeLayers: false, cwd });
+    const pick = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+    return { model: pick(response?.config?.model), reviewModel: pick(response?.config?.review_model) };
+  } catch {
+    return { model: null, reviewModel: null };
+  }
+}
+
+/** Reads the catalog and the configured models, then checks the request (see checkModelRequest). */
+async function checkModelRequestWithClient(client, cwd, request) {
+  const catalog = await readModelCatalogFromClient(client);
+  if (!catalog.available) {
+    return { warnings: [] };
+  }
+  const configured = await readConfiguredModels(client, cwd);
+  const fallbackModel = request.review ? configured.reviewModel ?? configured.model : configured.model;
+  return checkModelRequest(catalog, { model: request.model ?? null, effort: request.effort ?? null, fallbackModel });
+}
+
+function collectRunWarnings(...lists) {
+  const warnings = [];
+  for (const warning of lists.flat()) {
+    if (typeof warning === "string" && warning && !warnings.includes(warning)) {
+      warnings.push(warning);
+    }
+  }
+  return warnings;
+}
+
 function buildResultStatus(turnState) {
   return turnState.finalTurn?.status === "completed" ? 0 : 1;
 }
@@ -1200,10 +1355,16 @@ export async function getCodexAuthStatus(cwd, options = {}) {
       reuseExistingBroker: true
     });
     const status = await getCodexAuthStatusFromClient(client, cwd);
-    if (options.includeRateLimits && status.loggedIn) {
-      return { ...status, rateLimits: await readRateLimitsFromClient(client) };
+    if (!status.loggedIn) {
+      return status;
     }
-    return status;
+    return {
+      ...status,
+      ...(options.includeRateLimits ? { rateLimits: await readRateLimitsFromClient(client) } : {}),
+      ...(options.includeModels
+        ? { models: { ...(await readModelCatalogFromClient(client)), configured: await readConfiguredModels(client, cwd) } }
+        : {})
+    };
   } catch (error) {
     return buildAuthStatus({
       loggedIn: false,
@@ -1214,6 +1375,26 @@ export async function getCodexAuthStatus(cwd, options = {}) {
     if (client) {
       await client.close().catch(() => {});
     }
+  }
+}
+
+/**
+ * Codex's model catalog and the models the user's config sets, for checks outside a run (such as
+ * pinning the review gate's model). `{ available: false }` when Codex cannot list models.
+ */
+export async function readCodexModelCatalog(cwd) {
+  const availability = getCodexAvailability(cwd);
+  if (!availability.available) {
+    return { available: false, detail: availability.detail, models: [], configured: { model: null, reviewModel: null } };
+  }
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    return { ...(await readModelCatalogFromClient(client)), configured: await readConfiguredModels(client, cwd) };
+  } catch (error) {
+    return { available: false, detail: readableCodexErrorMessage(error), models: [], configured: { model: null, reviewModel: null } };
+  } finally {
+    await client?.close().catch(() => {});
   }
 }
 
@@ -1266,6 +1447,10 @@ export async function runAppServerReview(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    const modelCheck = await checkModelRequestWithClient(client, cwd, { model: options.model, review: true });
+    for (const warning of modelCheck.warnings) {
+      emitProgress(options.onProgress, `Warning: ${warning}`);
+    }
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
     const thread = await startThread(client, cwd, {
       model: options.model,
@@ -1312,6 +1497,7 @@ export async function runAppServerReview(cwd, options = {}) {
       model: turnState.modelReroute?.toModel ?? reviewModel,
       effort: null,
       tokenUsage: summarizeTokenUsage(turnState),
+      warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
       reviewText: turnState.reviewText,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
@@ -1365,6 +1551,10 @@ export async function runAppServerTurn(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    const modelCheck = await checkModelRequestWithClient(client, cwd, { model: options.model, effort: options.effort });
+    for (const warning of modelCheck.warnings) {
+      emitProgress(options.onProgress, `Warning: ${warning}`);
+    }
     let threadResponse;
 
     if (options.resumeThreadId) {
@@ -1421,6 +1611,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       model: turnState.modelReroute?.toModel ?? model,
       effort,
       tokenUsage: summarizeTokenUsage(turnState),
+      warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,

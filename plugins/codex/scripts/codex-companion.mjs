@@ -10,7 +10,10 @@ import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
     archiveCodexThreads,
     buildPersistentTaskThreadName,
+    checkModelRequest,
     DEFAULT_CONTINUE_PROMPT,
+    describeModelUpgrade,
+    findCatalogModel,
     findLatestTaskThread,
     getCodexAuthStatus,
     getCodexAvailability,
@@ -19,6 +22,7 @@ import {
     interruptAppServerTurn,
     parseStructuredOutput,
     readableCodexErrorMessage,
+    readCodexModelCatalog,
     readOutputSchema,
     runAppServerReview,
     runAppServerTurn
@@ -63,6 +67,7 @@ import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderAllWorkspacesStatus,
   renderClearReport,
+  renderCodexWarnings,
   renderNativeReviewResult,
   renderReviewResult,
   renderStoredJobResult,
@@ -238,13 +243,49 @@ function describeRunFailure(result, fallback) {
   );
 }
 
+/**
+ * Warnings about the models the user has pinned (config.toml `model` and `review_model`, and the
+ * review gate's model) that Codex no longer offers or is retiring.
+ */
+function describeConfiguredModelProblems(models, config) {
+  if (!models?.available) {
+    return [];
+  }
+  const pinned = [
+    [models.configured?.model, "Your Codex config's `model`"],
+    [models.configured?.reviewModel, "Your Codex config's `review_model`"],
+    [config.stopReviewModel, "The review gate's model"]
+  ];
+  const warnings = [];
+  for (const [model, label] of pinned) {
+    if (!model) {
+      continue;
+    }
+    const entry = findCatalogModel(models, model);
+    if (!entry) {
+      warnings.push(`${label} is ${model}, which Codex does not offer to this account.`);
+      continue;
+    }
+    const upgrade = describeModelUpgrade(entry);
+    if (upgrade) {
+      warnings.push(`${label}: ${upgrade}`);
+    }
+  }
+  return warnings;
+}
+
 async function buildSetupReport(cwd, actionsTaken = []) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
   const codexStatus = getCodexAvailability(cwd);
-  const { rateLimits = null, ...authStatus } = await getCodexAuthStatus(cwd, { includeRateLimits: true });
+  const {
+    rateLimits = null,
+    models = null,
+    ...authStatus
+  } = await getCodexAuthStatus(cwd, { includeRateLimits: true, includeModels: true });
   const config = getConfig(workspaceRoot);
+  const modelWarnings = describeConfiguredModelProblems(models, config);
 
   const nextSteps = [];
   if (!codexStatus.available) {
@@ -265,6 +306,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     codex: codexStatus,
     auth: authStatus,
     rateLimits,
+    models,
+    modelWarnings,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     reviewGate: {
@@ -323,6 +366,16 @@ async function handleSetup(argv) {
         : normalizeReasoningEffort(options["review-gate-effort"]);
   const maxBlocks =
     options["review-gate-max-blocks"] === undefined ? undefined : parseMaxBlocks(options["review-gate-max-blocks"]);
+  if (gateModel || gateEffort) {
+    // Check the pinned model and effort against what Codex offers, so the gate does not fail later.
+    const catalog = await readCodexModelCatalog(cwd);
+    const pinnedModel = gateModel === undefined ? getConfig(resolveCommandWorkspace(options)).stopReviewModel ?? null : gateModel;
+    checkModelRequest(catalog, {
+      model: gateModel || null,
+      effort: gateEffort || null,
+      fallbackModel: pinnedModel ?? catalog.configured?.model ?? null
+    });
+  }
 
   if (options["enable-review-gate"]) {
     setConfig(configRoot, "stopReviewGate", true);
@@ -529,6 +582,7 @@ async function executeReviewRun(request) {
       threadId: result.threadId,
       sourceThreadId: result.sourceThreadId,
       ...runtimeFields(result),
+      warnings: result.warnings ?? [],
       codex: {
         status: result.status,
         stderr: result.stderr,
@@ -536,14 +590,14 @@ async function executeReviewRun(request) {
         reasoning: result.reasoningSummary
       }
     };
-    const rendered = renderNativeReviewResult(
+    const rendered = `${renderNativeReviewResult(
       {
         status: result.status,
         stdout: result.reviewText,
         stderr: result.stderr
       },
       { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary }
-    );
+    )}${renderCodexWarnings(result.warnings)}`;
 
     const errorMessage = describeRunFailure(result, `Codex ${reviewName}`);
     return {
@@ -581,6 +635,7 @@ async function executeReviewRun(request) {
     target,
     threadId: result.threadId,
     ...runtimeFields(result),
+    warnings: result.warnings ?? [],
     context: {
       repoRoot: context.repoRoot,
       branch: context.branch,
@@ -604,11 +659,11 @@ async function executeReviewRun(request) {
     turnId: result.turnId,
     ...runtimeFields(result),
     payload,
-    rendered: renderReviewResult(parsed, {
+    rendered: `${renderReviewResult(parsed, {
       reviewLabel: reviewName,
       targetLabel: context.target.label,
       reasoningSummary: result.reasoningSummary
-    }),
+    })}${renderCodexWarnings(result.warnings)}`,
     errorMessage,
     summary: errorMessage
       ? shorten(errorMessage)
@@ -664,7 +719,8 @@ async function executeTaskRun(request) {
       rawOutput,
       failureMessage,
       reasoningSummary: result.reasoningSummary,
-      fileChanges: result.fileChangeList
+      fileChanges: result.fileChangeList,
+      warnings: result.warnings
     },
     {
       title: taskMetadata.title,
@@ -679,6 +735,7 @@ async function executeTaskRun(request) {
     rawOutput,
     touchedFiles: result.touchedFiles,
     fileChanges: result.fileChangeList,
+    warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary
   };
 
