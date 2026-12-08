@@ -943,5 +943,25 @@ export function renderClearReport(report) {
     }
   }
 
+  if (report.deletion) {
+    lines.push("");
+    if (report.deletion.deleted.length > 0) {
+      lines.push(
+        `Deleted ${pluralize(report.deletion.deleted.length, "Codex thread")} (${report.deletion.deleted.join(", ")}); they are gone from \`codex resume\` and cannot be restored.`
+      );
+    }
+    for (const failure of report.deletion.failed) {
+      lines.push(`Could not delete ${failure.threadId}: ${failure.detail}`);
+    }
+    if (report.deletion.skipped.length > 0) {
+      lines.push(
+        `Kept ${pluralize(report.deletion.skipped.length, "Codex thread")} because a job that was kept still uses it (${report.deletion.skipped.join(", ")}).`
+      );
+    }
+    if (report.deletion.deleted.length === 0 && report.deletion.failed.length === 0 && report.deletion.skipped.length === 0) {
+      lines.push("No Codex task threads to delete.");
+    }
+  }
+
   return `${lines.join("\n").trimEnd()}\n`;
 }

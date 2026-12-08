@@ -2036,8 +2036,22 @@ export async function runAppServerTurn(cwd, options = {}) {
  * the rest.
  */
 export async function archiveCodexThreads(cwd, threadIds) {
+  const { done, failed } = await requestForEachThread(cwd, threadIds, "thread/archive");
+  return { archived: done, failed };
+}
+
+/**
+ * Deletes Codex threads for good: they leave `codex resume` and Codex removes their history, so
+ * `codex unarchive` cannot bring them back. Returns `{ deleted: [threadId], failed: [{ threadId, detail }] }`.
+ */
+export async function deleteCodexThreads(cwd, threadIds) {
+  const { done, failed } = await requestForEachThread(cwd, threadIds, "thread/delete");
+  return { deleted: done, failed };
+}
+
+async function requestForEachThread(cwd, threadIds, method) {
   const unique = [...new Set((threadIds ?? []).filter(Boolean))];
-  const outcome = { archived: [], failed: [] };
+  const outcome = { done: [], failed: [] };
   if (unique.length === 0) {
     return outcome;
   }
@@ -2046,14 +2060,49 @@ export async function archiveCodexThreads(cwd, threadIds) {
     outcome.failed.push(...unique.map((threadId) => ({ threadId, detail: availability.detail })));
     return outcome;
   }
-  // A one-off app-server of its own: a shared broker may be busy with a running job's turn.
+  // Only the Codex process that has a thread open may change it, and the threads of this
+  // repository's recent runs stay open in its shared runtime: try there first. A runtime busy with
+  // a running job's turn refuses, so the rest go to a one-off app-server of their own.
+  let pending = unique;
+  if (process.env[BROKER_ENDPOINT_ENV] || loadBrokerSession(cwd)?.endpoint) {
+    pending = [];
+    let client = null;
+    try {
+      client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+      for (const [index, threadId] of unique.entries()) {
+        try {
+          await client.request(method, { threadId });
+          outcome.done.push(threadId);
+        } catch (error) {
+          pending.push(threadId);
+          if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+            pending.push(...unique.slice(index + 1));
+            break;
+          }
+        }
+      }
+    } catch {
+      pending = unique.filter((threadId) => !outcome.done.includes(threadId));
+    } finally {
+      await client?.close().catch(() => {});
+    }
+  }
+  if (pending.length === 0) {
+    return outcome;
+  }
   await withDirectAppServer(cwd, async (client) => {
-    for (const threadId of unique) {
+    for (const threadId of pending) {
       try {
-        await client.request("thread/archive", { threadId });
-        outcome.archived.push(threadId);
+        await client.request(method, { threadId });
+        outcome.done.push(threadId);
       } catch (error) {
-        outcome.failed.push({ threadId, detail: readableCodexErrorMessage(error) });
+        const detail = readableCodexErrorMessage(error);
+        outcome.failed.push({
+          threadId,
+          detail: /active writer/i.test(detail)
+            ? `${detail} (another running Codex has it open, such as another Claude Code session's runtime or a \`codex\` window; close it and try again)`
+            : detail
+        });
       }
     }
   });

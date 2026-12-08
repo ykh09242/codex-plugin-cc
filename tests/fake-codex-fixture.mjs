@@ -515,6 +515,19 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/delete": {
+        const index = state.threads.findIndex((candidate) => candidate.id === message.params.threadId);
+        if (index === -1) {
+          send({ id: message.id, error: { code: -32600, message: "thread not found: " + message.params.threadId } });
+          break;
+        }
+        state.threads.splice(index, 1);
+        state.deletedThreads = (state.deletedThreads || []).concat(message.params.threadId);
+        saveState(state);
+        send({ id: message.id, result: {} });
+        break;
+      }
+
       case "thread/archive": {
         const thread = state.threads.find((candidate) => candidate.id === message.params.threadId);
         if (!thread) {
