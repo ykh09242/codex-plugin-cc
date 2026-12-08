@@ -73,6 +73,13 @@ export const CODEX_QUESTIONS_NOTIFICATION = "codexCompanion/questionsAsked";
  */
 export const FOLLOW_UP_QUEUED_NOTIFICATION = "codexCompanion/followUpQueued";
 
+/**
+ * The broker tells the client whose turn is running that another client changed the thread's
+ * model, effort or speed (`thread/settings/update` from `/codex:steer --model/--effort/--speed`),
+ * with the fields that changed, so the job reports the settings it ends with.
+ */
+export const SETTINGS_CHANGED_NOTIFICATION = "codexCompanion/settingsChanged";
+
 // Codex's own guidance for request_user_input puts the recommended option first; this answer lets
 // it go on with that choice and keep it visible, instead of leaving the question blank.
 export const UNANSWERED_QUESTION_REPLY =

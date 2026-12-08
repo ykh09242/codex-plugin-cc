@@ -34,6 +34,7 @@
  *   commandExecutions: ThreadItem[],
  *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
+ *   settingsChange: { model?: string, effort?: string, serviceTier?: string | null } | null,
  *   autoReviews: AutoReviewDecision[],
  *   guardianMessages: string[],
  *   plan: Array<{ step: string, status: string }> | null,
@@ -66,7 +67,8 @@ import {
   BROKER_ENDPOINT_ENV,
   CODEX_QUESTIONS_NOTIFICATION,
   CodexAppServerClient,
-  FOLLOW_UP_QUEUED_NOTIFICATION
+  FOLLOW_UP_QUEUED_NOTIFICATION,
+  SETTINGS_CHANGED_NOTIFICATION
 } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
@@ -507,6 +509,7 @@ function createTurnCaptureState(threadId, options = {}) {
     commandExecutions: [],
     tokenUsageByThread: new Map(),
     modelReroute: null,
+    settingsChange: null,
     autoReviews: [],
     guardianMessages: [],
     plan: null,
@@ -1080,6 +1083,14 @@ function applyTurnNotification(state, message) {
       }
       completeTurn(state, message.params.turn);
       break;
+    case SETTINGS_CHANGED_NOTIFICATION:
+      if ((message.params.threadId ?? null) === state.threadId) {
+        const changed = Object.fromEntries(Object.entries(message.params).filter(([key]) => key !== "threadId"));
+        state.settingsChange = { ...state.settingsChange, ...changed };
+        const fields = describeChangedSettings(changed);
+        emitProgress(state.onProgress, `Settings changed by user: ${fields.summary}.`, null, fields.job);
+      }
+      break;
     case FOLLOW_UP_QUEUED_NOTIFICATION:
       if (!state.goalMode && (message.params.threadId ?? null) === state.threadId) {
         state.pendingFollowUps += 1;
@@ -1459,6 +1470,44 @@ function resolveSpeed(target, speed) {
   return { id: tier.id, label: tier.name.toLowerCase() };
 }
 
+/**
+ * The speed a service tier id stands for when no catalog entry names it: Codex's default tier is
+ * "standard" and "priority" is the Fast tier.
+ */
+function speedForServiceTier(tierId) {
+  if (!tierId || tierId === "default") {
+    return "standard";
+  }
+  return tierId === "priority" ? "fast" : tierId;
+}
+
+/** The run's model, effort and speed with a settings change made while it ran laid over them. */
+function applySettingsChange(runtime, change) {
+  if (!change) {
+    return runtime;
+  }
+  return { ...runtime, ...describeChangedSettings(change).job };
+}
+
+/** "model gpt-6.2-astra, effort high, fast speed" and the job fields for a settings change. */
+function describeChangedSettings(changed) {
+  const job = {};
+  const parts = [];
+  if (typeof changed.model === "string" && changed.model) {
+    job.model = changed.model;
+    parts.push(`model ${changed.model}`);
+  }
+  if (typeof changed.effort === "string" && changed.effort) {
+    job.effort = changed.effort;
+    parts.push(`effort ${changed.effort}`);
+  }
+  if (changed.serviceTier !== undefined) {
+    job.speed = speedForServiceTier(changed.serviceTier);
+    parts.push(`${job.speed} speed`);
+  }
+  return { summary: parts.join(", ") || "none", job };
+}
+
 /** "fast" for a tier id the model lists, the id itself otherwise, null for Codex's default tier. */
 function labelServiceTier(target, tierId) {
   if (!tierId || tierId === "default") {
@@ -1538,7 +1587,7 @@ async function checkModelRequestWithClient(client, cwd, request) {
   if (!catalog.available) {
     return { warnings: [], serviceTier: resolveSpeed(null, request.speed ?? null), target: null, configured };
   }
-  const fallbackModel = request.review ? configured.reviewModel ?? configured.model : configured.model;
+  const fallbackModel = request.fallbackModel ?? (request.review ? configured.reviewModel ?? configured.model : configured.model);
   return {
     ...checkModelRequest(catalog, { model: request.model ?? null, effort: request.effort ?? null, fallbackModel, speed: request.speed ?? null }),
     configured
@@ -2165,6 +2214,89 @@ export async function steerAppServerTurn(cwd, { threadId, turnId, message }) {
   }
 }
 
+/** Why Codex would not change the running turn's settings, in words for the user. */
+function describeTurnSettingsRefusal(error) {
+  const message = readableCodexErrorMessage(error);
+  if (/step_model_switching/.test(message)) {
+    return "Codex changes a turn that is already running only when its step_model_switching feature (under development) is on";
+  }
+  if (/fallback metadata/.test(message)) {
+    return "Codex knows too little about the running model to switch it in the middle of a turn";
+  }
+  return message;
+}
+
+/**
+ * Changes the model, effort or speed of a running job's thread, through the shared broker the job
+ * runs on. `thread/settings/update` sets them for the turns Codex starts next (a goal's next turn,
+ * a queued follow-up); `turn/settings/update` also changes the turn that is running, from its next
+ * step, when Codex allows it. The change is checked against the model catalog first, which throws
+ * when it asks for a model, effort or speed Codex does not offer. Returns
+ * `{ changed, detail, speed, warnings, runningTurn: { applied, detail } }`.
+ */
+export async function changeAppServerSettings(cwd, { threadId, model = null, effort = null, speed = null, currentModel = null }) {
+  if (!threadId) {
+    return { changed: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
+  }
+  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+    return { changed: false, detail: "no shared Codex runtime is running for this repository, so the job's thread cannot be reached" };
+  }
+
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    let check;
+    try {
+      check = await checkModelRequestWithClient(client, cwd, { model, effort, speed, fallbackModel: model ?? currentModel });
+    } catch (error) {
+      // The change asks for something Codex does not offer: say so as it is.
+      error.requestError = true;
+      throw error;
+    }
+    const settings = {
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      // Codex's default tier is cleared rather than named.
+      ...(check.serviceTier ? { serviceTier: check.serviceTier.id === "default" ? null : check.serviceTier.id } : {})
+    };
+    const runningTurnId = await readRunningTurnId(client, threadId);
+    let runningTurn = { applied: false, detail: "no turn is running right now" };
+    if (runningTurnId) {
+      try {
+        const response = await client.request("turn/settings/update", { threadId, turnId: runningTurnId, ...settings });
+        runningTurn =
+          response?.status === "applied"
+            ? { applied: true, detail: null }
+            : { applied: false, detail: "the turn ended before the change reached it" };
+      } catch (error) {
+        runningTurn = { applied: false, detail: describeTurnSettingsRefusal(error) };
+      }
+    }
+    await client.request("thread/settings/update", { threadId, ...settings });
+    return {
+      changed: true,
+      detail: null,
+      speed: check.serviceTier?.label ?? null,
+      warnings: check.warnings ?? [],
+      runningTurn
+    };
+  } catch (error) {
+    if (error?.requestError) {
+      throw error;
+    }
+    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+      return {
+        changed: false,
+        detail:
+          "the shared Codex runtime is busy with another request; try again in a moment. A runtime started before the plugin was updated only takes the change after a new Claude Code session starts."
+      };
+    }
+    return { changed: false, detail: readableCodexErrorMessage(error) };
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 export async function runAppServerReview(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
@@ -2519,9 +2651,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       status: buildResultStatus(turnState),
       threadId,
       turnId: turnState.turnId,
-      model: turnState.modelReroute?.toModel ?? model,
-      effort,
-      speed,
+      // Settings changed by /codex:steer while the job ran are the ones it ends with.
+      ...applySettingsChange({ model: turnState.modelReroute?.toModel ?? model, effort, speed }, turnState.settingsChange),
       tokenUsage: summarizeTokenUsage(turnState),
       warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
       autoReviews: turnState.autoReviews,

@@ -11,6 +11,10 @@ import type {
   PermissionProfileListResponse,
   ThreadSampleParams,
   ThreadSampleResponse,
+  ThreadSettingsUpdateParams,
+  ThreadSettingsUpdateResponse,
+  TurnSettingsUpdateParams,
+  TurnSettingsUpdateResponse,
   ThreadTurnsListParams,
   ThreadTurnsListResponse,
   ExternalAgentConfigImportResponse,
@@ -90,6 +94,8 @@ export interface AppServerMethodMap {
   "permissionProfile/list": { params: PermissionProfileListParams; result: PermissionProfileListResponse };
   "thread/turns/list": { params: ThreadTurnsListParams; result: ThreadTurnsListResponse };
   "thread/sample": { params: ThreadSampleParams; result: ThreadSampleResponse };
+  "thread/settings/update": { params: ThreadSettingsUpdateParams; result: ThreadSettingsUpdateResponse };
+  "turn/settings/update": { params: TurnSettingsUpdateParams; result: TurnSettingsUpdateResponse };
   "thread/backgroundTerminals/list": { params: ThreadBackgroundTerminalsListParams; result: ThreadBackgroundTerminalsListResponse };
   "thread/backgroundTerminals/clean": { params: ThreadBackgroundTerminalsCleanParams; result: ThreadBackgroundTerminalsCleanResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };
