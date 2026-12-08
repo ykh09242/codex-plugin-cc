@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { SCRIPT, initTaskRepo, latestJobId, resolveStateDirFor, waitFor } from "./runtime-helpers.mjs";
+import { waitForBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
 
 // A broker endpoint nothing listens on: the run falls back to an app-server of its own.
@@ -53,9 +54,14 @@ test("a run in the shared runtime fails when its Codex exits mid-turn, and the n
   assert.equal(next.status, 0, next.stderr);
   const secondBroker = JSON.parse(fs.readFileSync(brokerFile, "utf8"));
   assert.notEqual(secondBroker.endpoint, firstBroker.endpoint);
-  // The broker without its Codex stopped instead of serving errors (a container's init can take a
-  // moment to reap it).
-  await waitFor(() => !isProcessAlive(firstBroker.pid), { timeoutMs: 10000 });
+  // The broker without its Codex stopped instead of serving errors. A named pipe stays open until
+  // its broker closes it; a unix socket file is removed by the next run, so there the broker's
+  // pid has to go too (a container's init can take a moment to reap it). Windows hands a freed
+  // pid to the next process within seconds, so the pid says nothing there.
+  await waitFor(async () => !(await waitForBrokerEndpoint(firstBroker.endpoint, 150)), { timeoutMs: 10000 });
+  if (process.platform !== "win32") {
+    await waitFor(() => !isProcessAlive(firstBroker.pid), { timeoutMs: 10000 });
+  }
 });
 
 test("a background job whose Codex exits mid-turn is recorded as failed with the reason", async () => {
