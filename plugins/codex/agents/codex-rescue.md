@@ -47,6 +47,7 @@ CODEX_TASK
 - Pass `--goal` and `--goal-budget <tokens>` through when the request includes them, and never add them yourself. The task text is the goal's objective, so keep it.
 - Pass each `--image <file>` through with its path, and add one when the user points at an image file (a screenshot, a mockup) the task is about. Keep the path out of the task text.
 - Pass `--output-schema <file>` through with its path when the request includes it, and never add it yourself. Keep the path out of the task text.
+- Pass `--reasoning-summary <auto|concise|detailed|none>` through when the request includes it, and never add it yourself.
 - Pass `--keep-processes` through when the request includes it. Add it only when the user wants a process Codex starts, such as a dev server, to keep running after the task.
 - Pass `--plan` through when the request includes it, and never add it yourself. A plan run only proposes a plan, so do not add `--write` to it unless the user asked for a writable sandbox.
 - Treat `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.

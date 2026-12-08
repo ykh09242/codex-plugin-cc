@@ -123,7 +123,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--output-schema <file>] [--resume-last [job-id]|--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--output-schema <file>] [--reasoning-summary <auto|concise|detailed|none>] [--resume-last [job-id]|--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -310,6 +310,23 @@ function resolveTaskImages(cwd, values) {
     }
     return imagePath;
   });
+}
+
+const REASONING_SUMMARIES = ["auto", "concise", "detailed", "none"];
+
+/**
+ * `--reasoning-summary` asks Codex for a summary of the model's reasoning at that level (or none),
+ * for this turn and the ones after it; the result then shows it under Reasoning.
+ */
+function normalizeReasoningSummary(value) {
+  if (value == null) {
+    return null;
+  }
+  const summary = String(value).trim().toLowerCase();
+  if (!REASONING_SUMMARIES.includes(summary)) {
+    throw new Error(`Unsupported --reasoning-summary "${value}". Use one of: ${REASONING_SUMMARIES.join(", ")}.`);
+  }
+  return summary;
 }
 
 /**
@@ -1070,6 +1087,7 @@ async function executeTaskRun(request) {
     images: request.images ?? [],
     permissions,
     outputSchema: request.outputSchema?.schema ?? null,
+    reasoningSummary: request.reasoningSummary ?? null,
     // A fork starts outside plan mode; a fork of a planning job says so, since the copied history
     // still carries plan mode's instructions.
     leavePlanMode: Boolean(forkSource?.planMode && !request.plan),
@@ -1107,6 +1125,7 @@ async function executeTaskRun(request) {
       backgroundProcesses: result.backgroundProcesses ?? null,
       hookRuns: result.hookRuns ?? [],
       compactions: result.compactions ?? 0,
+      reasoningSummaryMode: request.reasoningSummary ?? null,
       structuredOutputError: structured?.error ?? null,
       goal: result.goal ?? null,
       goalTurns: result.goalTurns ?? null,
@@ -1136,7 +1155,8 @@ async function executeTaskRun(request) {
     ...(structured ? { structuredOutput: structured.value, ...(structured.error ? { structuredOutputError: structured.error } : {}) } : {}),
     ...(result.goal ? { goal: result.goal, goalTurns: result.goalTurns } : {}),
     warnings: result.warnings ?? [],
-    reasoningSummary: result.reasoningSummary
+    reasoningSummary: result.reasoningSummary,
+    ...(request.reasoningSummary ? { reasoningSummaryMode: request.reasoningSummary } : {})
   };
 
   return {
@@ -1240,7 +1260,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
   return goal ? { ...withMode, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withMode;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, permissions, outputSchema, resumeLast, fork, sourceJob, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, permissions, outputSchema, reasoningSummary, resumeLast, fork, sourceJob, jobId }) {
   return {
     cwd,
     model,
@@ -1256,6 +1276,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     ...(images?.length ? { images } : {}),
     ...(permissions ? { permissions } : {}),
     ...(outputSchema ? { outputSchema } : {}),
+    ...(reasoningSummary ? { reasoningSummary } : {}),
     ...(sourceJob ? { sourceJob } : {}),
     resumeLast,
     ...(fork ? { fork: true } : {}),
@@ -1426,7 +1447,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image", "permissions", "output-schema"],
+    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image", "permissions", "output-schema", "reasoning-summary"],
     repeatableOptions: ["image"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
   });
@@ -1470,6 +1491,7 @@ async function handleTask(argv) {
   if (plan && goal) {
     throw new Error("--plan only plans, so it cannot work toward a --goal. Plan first, then resume with --goal.");
   }
+  const reasoningSummary = normalizeReasoningSummary(options["reasoning-summary"]);
   const outputSchema = resolveTaskOutputSchema(cwd, options["output-schema"]);
   if (outputSchema && (plan || goal)) {
     throw new Error(`--output-schema shapes the answer of one turn, so it cannot be combined with ${plan ? "--plan" : "--goal"}.`);
@@ -1499,6 +1521,7 @@ async function handleTask(argv) {
       images,
       permissions,
       outputSchema,
+      reasoningSummary,
       resumeLast,
       fork,
       sourceJob,
@@ -1528,6 +1551,7 @@ async function handleTask(argv) {
         images,
         permissions,
         outputSchema,
+        reasoningSummary,
         resumeLast,
         fork,
         sourceJob,

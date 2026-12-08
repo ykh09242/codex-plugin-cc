@@ -2780,6 +2780,8 @@ export async function runAppServerTurn(cwd, options = {}) {
           input: buildTurnInput(prompt, options.images ?? []),
           model: options.model ?? null,
           effort: options.effort ?? null,
+          // Like model and effort, a summary level asked for here stays for the turns after it.
+          ...(options.reasoningSummary ? { summary: options.reasoningSummary } : {}),
           ...(sandboxPolicy ? { sandboxPolicy } : {}),
           // A goal's later turns start on their own, so its tier has to stay on the thread.
           ...(serviceTier ? (goal ? { serviceTier: serviceTier.id } : { serviceTierForTurn: serviceTier.id }) : {}),
