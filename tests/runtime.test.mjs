@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run, withPath } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run, withPath, workspaceRootOf } from "./helpers.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -3350,21 +3350,22 @@ test("status --all-workspaces lists jobs from every repository, including delete
   for (const repo of [repoA, repoB, repoGone]) {
     assert.equal(run("node", [SCRIPT, "task", `look around ${path.basename(repo)}`], { cwd: repo, env }).status, 0);
   }
+  const [rootA, rootB, rootGone] = [repoA, repoB, repoGone].map(workspaceRootOf);
   removeRepository(repoGone, env);
 
   const result = run("node", [SCRIPT, "status", "--all-workspaces"], { cwd: repoA, env });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^# Codex Jobs In All Workspaces\n/);
-  assert.ok(result.stdout.includes(`- ${repoA}: 1 job\n`), result.stdout);
-  assert.ok(result.stdout.includes(`- ${repoB}: 1 job\n`), result.stdout);
-  assert.ok(result.stdout.includes(`- ${repoGone} (folder no longer exists): 1 job\n`), result.stdout);
+  assert.ok(result.stdout.includes(`- ${rootA}: 1 job\n`), result.stdout);
+  assert.ok(result.stdout.includes(`- ${rootB}: 1 job\n`), result.stdout);
+  assert.ok(result.stdout.includes(`- ${rootGone} (folder no longer exists): 1 job\n`), result.stdout);
   assert.ok(result.stdout.includes(`| ${path.basename(repoGone)} | task-`), result.stdout);
   assert.match(result.stdout, /\| completed \| gpt-6\.2-sol \| just now \|/);
 
   const json = JSON.parse(run("node", [SCRIPT, "status", "--all-workspaces", "--json"], { cwd: repoB, env }).stdout);
   assert.equal(json.workspaces.length, 3);
   assert.equal(json.totalJobs, 3);
-  assert.deepEqual(new Set(json.jobs.map((job) => job.workspaceRoot)), new Set([repoA, repoB, repoGone]));
+  assert.deepEqual(new Set(json.jobs.map((job) => job.workspaceRoot)), new Set([rootA, rootB, rootGone]));
 });
 
 test("result, status and cancel accept a job id recorded in another repository", async () => {
@@ -3478,10 +3479,11 @@ test("clear --all-workspaces drops the state of deleted folders and clear takes 
   }
   const jobA = latestJobId(repoA, env);
   const goneStateDir = resolveStateDirFor(repoGone, env);
+  const rootGone = workspaceRootOf(repoGone);
   removeRepository(repoGone, env);
 
   const one = JSON.parse(run("node", [SCRIPT, "clear", jobA, "--json"], { cwd: repoB, env }).stdout);
-  assert.equal(one.workspaces[0].workspaceRoot, repoA);
+  assert.equal(one.workspaces[0].workspaceRoot, workspaceRootOf(repoA));
   assert.deepEqual(one.workspaces[0].removed, [jobA]);
   assert.equal(one.workspaces[0].stateRemoved, false);
 
@@ -3491,7 +3493,7 @@ test("clear --all-workspaces drops the state of deleted folders and clear takes 
 
   const all = run("node", [SCRIPT, "clear", "--all-workspaces"], { cwd: repoB, env });
   assert.equal(all.status, 0, all.stderr);
-  assert.ok(all.stdout.includes(`- ${repoGone} (folder no longer exists): removed 1 finished job`), all.stdout);
+  assert.ok(all.stdout.includes(`- ${rootGone} (folder no longer exists): removed 1 finished job`), all.stdout);
   assert.match(all.stdout, /removed the plugin state of this missing folder/);
   assert.ok(!fs.existsSync(goneStateDir));
 

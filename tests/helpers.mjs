@@ -44,6 +44,14 @@ export function withPath(env, value) {
   return next;
 }
 
+/**
+ * The repository root as git reports it, which the plugin keys its workspaces by. On Windows it
+ * has forward slashes and long folder names, unlike the 8.3 temp paths tests create folders in.
+ */
+export function workspaceRootOf(repo) {
+  return run("git", ["rev-parse", "--show-toplevel"], { cwd: repo }).stdout.trim();
+}
+
 export function initGitRepo(cwd) {
   run("git", ["init", "-b", "main"], { cwd });
   run("git", ["config", "user.name", "Codex Plugin Tests"], { cwd });

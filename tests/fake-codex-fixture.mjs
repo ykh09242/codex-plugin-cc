@@ -316,11 +316,14 @@ function saveImportLedger(ledger) {
 }
 
 // Two model requests per turn, each 1000 input (400 cached) and 200 output (50 reasoning) tokens,
-// added to a per-thread running total the way Codex reports thread/tokenUsage/updated.
-function emitTokenUsage(threadId, turnId) {
+// added to a per-thread running total the way Codex reports thread/tokenUsage/updated. The file
+// work happens before the turn's items go out: the client infers a turn's end 250 ms after its
+// final answer, and a slow file read (Windows scans a file written moments ago) could pass that.
+function prepareTokenUsage(threadId, turnId) {
   const totalsPath = STATE_PATH + ".tokens.json";
   const totals = fs.existsSync(totalsPath) ? JSON.parse(fs.readFileSync(totalsPath, "utf8")) : {};
   const last = { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 400, cacheWriteInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 50 };
+  const updates = [];
   for (let request = 0; request < 2; request += 1) {
     const previous = totals[threadId] || { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
     const total = {};
@@ -328,13 +331,15 @@ function emitTokenUsage(threadId, turnId) {
       total[key] = previous[key] + last[key];
     }
     totals[threadId] = total;
-    send({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { total, last, modelContextWindow: 272000 } } });
+    updates.push({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { total, last, modelContextWindow: 272000 } } });
   }
   fs.writeFileSync(totalsPath, JSON.stringify(totals));
+  return updates;
 }
 
 function emitTurnCompleted(threadId, turnId, item) {
   const items = Array.isArray(item) ? item : [item];
+  const tokenUpdates = BEHAVIOR === "with-token-usage" || BEHAVIOR === "review-model-configured" ? prepareTokenUsage(threadId, turnId) : [];
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
   if (BEHAVIOR === "model-rerouted") {
     send({ method: "model/rerouted", params: { threadId, turnId, fromModel: "gpt-6.2-sol", toModel: "gpt-6-luna", reason: "highRiskCyberActivity" } });
@@ -347,8 +352,8 @@ function emitTurnCompleted(threadId, turnId, item) {
       send({ method: "item/completed", params: { threadId, turnId, item: entry.completed } });
     }
   }
-  if (BEHAVIOR === "with-token-usage" || BEHAVIOR === "review-model-configured") {
-    emitTokenUsage(threadId, turnId);
+  for (const update of tokenUpdates) {
+    send(update);
   }
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
