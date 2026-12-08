@@ -112,7 +112,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -573,6 +573,24 @@ function filterJobsForCurrentClaudeSession(jobs) {
   return jobs.filter((job) => job.sessionId === sessionId);
 }
 
+/**
+ * The rescue thread `--fork` copies: this session's latest rescue job, even one still running, or
+ * without a session the latest rescue thread Codex lists for the repository.
+ */
+async function resolveForkSource(cwd, options = {}) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
+  const source = filterJobsForCurrentClaudeSession(jobs).find((job) => job.jobClass === "task" && job.threadId);
+  if (source) {
+    return { threadId: source.threadId, jobId: source.id, model: source.model ?? null };
+  }
+  if (getCurrentClaudeSessionId()) {
+    return null;
+  }
+  const thread = await findLatestTaskThread(workspaceRoot);
+  return thread ? { threadId: thread.id, jobId: null, model: null } : null;
+}
+
 function findLatestResumableTaskJob(jobs) {
   return (
     jobs.find(
@@ -819,6 +837,17 @@ async function executeTaskRun(request) {
     resumeThreadId = latestThread.id;
   }
 
+  let forkSource = null;
+  if (request.fork) {
+    forkSource = await resolveForkSource(workspaceRoot, { excludeJobId: request.jobId });
+    if (!forkSource) {
+      throw new Error("No previous Codex task thread was found for this repository to fork.");
+    }
+    if (request.jobId) {
+      upsertJob(workspaceRoot, { id: request.jobId, forkedFrom: { jobId: forkSource.jobId, threadId: forkSource.threadId } });
+    }
+  }
+
   if (!request.prompt && !resumeThreadId) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
@@ -830,9 +859,11 @@ async function executeTaskRun(request) {
   const before = sandbox === "read-only" ? null : snapshotWorkingTree(workspaceRoot);
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
+    forkThreadId: forkSource?.threadId ?? null,
     prompt: request.prompt,
     defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
-    model: request.model,
+    // A fork keeps the model of the run it copies unless the request names another.
+    model: request.model ?? forkSource?.model ?? null,
     effort: request.effort,
     network: Boolean(access.network),
     writableRoots: access.allowGit ? getGitDirectories(workspaceRoot) : [],
@@ -985,7 +1016,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
   return goal ? { ...job, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : job;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, resumeLast, fork, jobId }) {
   return {
     cwd,
     model,
@@ -997,6 +1028,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     ...(access ? { access } : {}),
     ...(goal ? { goal } : {}),
     resumeLast,
+    ...(fork ? { fork: true } : {}),
     jobId
   };
 }
@@ -1165,7 +1197,7 @@ async function handleReview(argv) {
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "network", "allow-git", "auto-review", "goal"]
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal"]
   });
   warnAboutUnknownOptions(unknownOptions, "prompt text");
 
@@ -1178,8 +1210,15 @@ async function handleTask(argv) {
 
   const resumeLast = Boolean(options["resume-last"] || options.resume);
   const fresh = Boolean(options.fresh);
+  const fork = Boolean(options.fork);
   if (resumeLast && fresh) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
+  }
+  if (fork && (resumeLast || fresh)) {
+    throw new Error("Choose one of --fork, --resume/--resume-last and --fresh.");
+  }
+  if (fork && !prompt) {
+    throw new Error("--fork needs a prompt: say what the copy of the thread should do.");
   }
   const sandbox = resolveTaskSandbox({ write: Boolean(options.write), sandbox: options.sandbox ?? null });
   const write = sandbox !== "read-only";
@@ -1206,6 +1245,7 @@ async function handleTask(argv) {
       goal,
       speed,
       resumeLast,
+      fork,
       jobId: job.id
     });
     const { payload } = enqueueBackgroundTask(cwd, job, request);
@@ -1228,6 +1268,7 @@ async function handleTask(argv) {
         goal,
         speed,
         resumeLast,
+        fork,
         jobId: job.id,
         onProgress: progress
       }),

@@ -565,6 +565,18 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/fork": {
+        const source = state.threads.find((candidate) => candidate.id === message.params.threadId);
+        if (!source) {
+          throw new Error("thread not found: " + message.params.threadId);
+        }
+        const thread = nextThread(state, message.params.cwd || source.cwd, false);
+        state.lastThreadFork = { sourceThreadId: source.id, threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, excludeTurns: message.params.excludeTurns ?? null, ephemeral: message.params.ephemeral ?? null };
+        saveState(state);
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: null } });
+        break;
+      }
+
       case "externalAgentConfig/import": {
         if (BEHAVIOR === "external-import-unsupported") {
           send({ id: message.id, error: { code: -32601, message: "Unsupported method: externalAgentConfig/import" } });
