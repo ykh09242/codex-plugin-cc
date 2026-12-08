@@ -343,6 +343,7 @@ function saveStateLocked(cwd, state) {
     removeJobFile(resolveJobFile(cwd, job.id));
     removeFileIfExists(job.logFile);
     removeFileIfExists(resolveJobDiffFile(cwd, job.id));
+    fs.rmSync(resolveJobUndoDir(cwd, job.id), { recursive: true, force: true });
   }
 
   writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
@@ -474,6 +475,12 @@ export function resolveJobLogFile(cwd, jobId) {
 export function resolveJobDiffFile(cwd, jobId) {
   ensureStateDir(cwd);
   return path.join(resolveJobsDir(cwd), `${jobId}.diff`);
+}
+
+/** Where a task job keeps the earlier version of the files it changed, for `/codex:undo`. */
+export function resolveJobUndoDir(cwd, jobId) {
+  ensureStateDir(cwd);
+  return path.join(resolveJobsDir(cwd), `${jobId}.undo`);
 }
 
 export function resolveJobFile(cwd, jobId) {

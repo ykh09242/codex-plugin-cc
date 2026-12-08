@@ -34,6 +34,8 @@ import type {
   ThreadQueueAddResponse,
   ThreadQueueDeleteParams,
   ThreadQueueDeleteResponse,
+  ThreadInjectItemsParams,
+  ThreadInjectItemsResponse,
   ThreadQueueListParams,
   ThreadQueueListResponse,
   ThreadForkParams,
@@ -100,6 +102,7 @@ export interface AppServerMethodMap {
   "thread/queue/add": { params: ThreadQueueAddParams; result: ThreadQueueAddResponse };
   "thread/queue/list": { params: ThreadQueueListParams; result: ThreadQueueListResponse };
   "thread/queue/delete": { params: ThreadQueueDeleteParams; result: ThreadQueueDeleteResponse };
+  "thread/inject_items": { params: ThreadInjectItemsParams; result: ThreadInjectItemsResponse };
   "permissionProfile/list": { params: PermissionProfileListParams; result: PermissionProfileListResponse };
   "thread/turns/list": { params: ThreadTurnsListParams; result: ThreadTurnsListResponse };
   "thread/sample": { params: ThreadSampleParams; result: ThreadSampleResponse };

@@ -11,7 +11,7 @@ they already have.
 
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
-- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, `/codex:ask`, `/codex:steer`, `/codex:cancel`, and `/codex:clear` to delegate work, hand off sessions, and manage background jobs
+- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, `/codex:undo`, `/codex:ask`, `/codex:steer`, `/codex:cancel`, and `/codex:clear` to delegate work, hand off sessions, and manage background jobs
 
 ## Requirements
 
@@ -252,7 +252,21 @@ Examples:
 
 For a rescue run that could write files in a Git repository, the plugin compares the working tree before and after the run, so `Files changed by Codex:` also lists the files Codex changed with shell commands (a formatter, `sed`, a code generator), not only the ones it edited with its patch tool. Ignored files only show up when Codex edited them with its patch tool. The comparison covers the whole working tree, so edits someone else makes in the repository during the run show up too. `--diff` prints the patch of those changes. The plugin builds the snapshots in a temporary index, so your index, stash and branches stay as they are. In a folder that is not a Git repository there is nothing to compare with, so the plugin keeps the diff Codex itself reports for the edits it made with its patch tool, and `--diff` says that changes made by shell commands are not in it.
 
-A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status`, `/codex:ask`, `/codex:steer` and `/codex:cancel` look it up in the repository that recorded it.
+A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status`, `/codex:undo`, `/codex:ask`, `/codex:steer` and `/codex:cancel` look it up in the repository that recorded it.
+
+### `/codex:undo`
+
+Puts back the files a finished rescue job changed, as they were before the job: it restores the files Codex edited or deleted and removes the ones it added (with the folders that leaves empty). It works for rescue runs that could write in a Git repository, where the plugin keeps the earlier version of each file the run changed. A file that changed again after the job, by you or a later job, is left as it is and listed, so undo never throws away later work; undo it by hand, using `/codex:result <job> --diff` to see what the job did. Running `/codex:undo` again picks up files you have since put back yourself. Files come back the way `git checkout` writes them, and ignored files, which the snapshots leave out, are not touched.
+
+Undo also adds a note to the job's Codex thread that the changes were undone, without starting a turn, so a later `/codex:rescue --resume` does not build on edits that are gone. Without a job id it undoes this session's latest finished rescue job that has changes left to undo. `--dry-run` shows what it would put back and leave alone, and changes nothing.
+
+Examples:
+
+```bash
+/codex:undo
+/codex:undo --dry-run
+/codex:undo task-abc123
+```
 
 ### `/codex:cancel`
 

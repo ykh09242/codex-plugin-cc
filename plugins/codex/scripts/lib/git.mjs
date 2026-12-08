@@ -222,6 +222,99 @@ export function snapshotPatch(before, after) {
   return result.status === 0 && !result.error ? result.stdout : null;
 }
 
+const EMPTY_MODE = "000000";
+
+/**
+ * Each file that differs between two snapshots, renames split into a deletion and an addition, as
+ * `{ path, before, after }`: `before` and `after` are `{ mode, blob }`, or null where the file is
+ * absent. Null when git cannot compare them.
+ */
+export function snapshotFileStates(before, after) {
+  if (!before || !after || before.root !== after.root) {
+    return null;
+  }
+  const result = git(before.root, ["diff-tree", "-r", "--no-renames", "--raw", "-z", before.tree, after.tree], {
+    maxBuffer: SNAPSHOT_MAX_BUFFER
+  });
+  if (result.status !== 0 || result.error) {
+    return null;
+  }
+  const fields = result.stdout.split("\0");
+  const entries = [];
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    // ":100644 100755 <old blob> <new blob> M", then the path.
+    const [oldMode, newMode, oldBlob, newBlob] = fields[index].replace(/^:/, "").split(" ");
+    if (!newBlob) {
+      continue;
+    }
+    entries.push({
+      path: fields[index + 1],
+      before: oldMode === EMPTY_MODE ? null : { mode: oldMode, blob: oldBlob },
+      after: newMode === EMPTY_MODE ? null : { mode: newMode, blob: newBlob }
+    });
+  }
+  return entries;
+}
+
+/**
+ * The mode and blob of each of the given paths in a snapshot, as a Map from path to `{ mode, blob }`;
+ * a path the snapshot does not hold is left out. Null when git cannot read the snapshot.
+ */
+export function readSnapshotFiles(snapshot, paths) {
+  const wanted = new Set(paths);
+  const result = git(snapshot.root, ["ls-tree", "-r", "-z", "--full-tree", snapshot.tree], {
+    maxBuffer: SNAPSHOT_MAX_BUFFER
+  });
+  if (result.status !== 0 || result.error) {
+    return null;
+  }
+  const files = new Map();
+  for (const line of result.stdout.split("\0")) {
+    // "<mode> <type> <blob>\t<path>"
+    const tab = line.indexOf("\t");
+    if (tab < 0) {
+      continue;
+    }
+    const filePath = line.slice(tab + 1);
+    if (wanted.has(filePath)) {
+      const [mode, , blob] = line.slice(0, tab).split(" ");
+      files.set(filePath, { mode, blob });
+    }
+  }
+  return files;
+}
+
+/**
+ * Writes the given files of a snapshot under `destDir`, at their paths in the repository, the way
+ * a checkout writes them (line endings and filters applied, the executable bit and symlinks kept).
+ * It checks them out from a temporary index, so the user's index and working tree stay as they are.
+ * Returns false when git fails; a file git could not write is simply missing from `destDir`.
+ */
+export function exportSnapshotFiles(snapshot, paths, destDir) {
+  if (paths.length === 0) {
+    return true;
+  }
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-export-"));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(tempDir, "index") };
+    const read = git(snapshot.root, ["read-tree", snapshot.tree], { env });
+    if (read.status !== 0 || read.error) {
+      return false;
+    }
+    fs.mkdirSync(destDir, { recursive: true });
+    // Git takes the prefix as text to put before each path; forward slashes work on every platform.
+    const prefix = `${destDir.split(path.sep).join("/")}/`;
+    const written = git(snapshot.root, ["checkout-index", "--force", "-z", "--stdin", `--prefix=${prefix}`], {
+      env,
+      input: `${paths.join("\0")}\0`,
+      maxBuffer: SNAPSHOT_MAX_BUFFER
+    });
+    return !written.error;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 export function getRepoRoot(cwd) {
   const { root } = lookUpTopLevel(cwd);
   // Outside a repository, git's own failure says why.

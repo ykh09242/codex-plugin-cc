@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `/codex:undo [job-id]` puts back the files a finished rescue job changed: the files Codex edited or deleted come back as they were before the job and the ones it added are removed. A file changed again after the job is left as it is and listed, `--dry-run` shows what would happen, and the job's Codex thread gets a note that the changes were undone (`thread/inject_items`), so a later `--resume` does not build on them. It works for rescue runs that could write in a Git repository, where the plugin now keeps the earlier version of each file the run changed; results end with `Undo: /codex:undo <job>`
+
 ## 1.4.0
 
 - `/codex:rescue --reasoning-summary <auto|concise|detailed|none>` asks Codex for a summary of the model's reasoning at that level (`turn/start` `summary`), and the result and `/codex:result` show it under `Reasoning:` after the answer; `none` turns it off. The level stays on the thread for later turns, like the model and effort, and an unknown level stops before the run starts.

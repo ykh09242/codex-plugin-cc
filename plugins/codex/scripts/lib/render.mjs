@@ -592,7 +592,8 @@ const FILE_CHANGE_MARKERS = { added: "A", deleted: "D", modified: "M", moved: "R
 
 /**
  * The "Files changed by Codex" footer for a task result, or "" when Codex changed nothing. With a
- * job whose patch was saved, it ends with the command that shows the patch.
+ * job whose patch was saved, it ends with the command that shows the patch, and with one whose
+ * earlier file versions were saved, the command that puts them back.
  */
 export function renderFileChanges(fileChanges, options = {}) {
   if (!Array.isArray(fileChanges) || fileChanges.length === 0) {
@@ -606,6 +607,9 @@ export function renderFileChanges(fileChanges, options = {}) {
   }
   if (options.diffFile && options.jobId) {
     lines.push(`Full diff: /codex:result ${options.jobId} --diff`);
+  }
+  if (options.undoFile && options.jobId) {
+    lines.push(`Undo: /codex:undo ${options.jobId}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -797,7 +801,11 @@ function renderRequestedReasoning(mode, reasoningSummary) {
 
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
-  const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
+  const fileChangeOptions = {
+    diffFile: parsedResult?.diffFile ?? null,
+    undoFile: parsedResult?.undoFile ?? null,
+    jobId: meta?.jobId ?? null
+  };
   const footer = `${renderRequestedReasoning(parsedResult?.reasoningSummaryMode, parsedResult?.reasoningSummary)}${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
@@ -941,7 +949,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 
@@ -1017,6 +1025,68 @@ export function renderAskReport(job, question, answer, options = {}) {
       : "The question and answer stay out of the job's thread; continue it with /codex:rescue --resume.",
     ""
   );
+  return lines.join("\n");
+}
+
+function describeUndoEntry(entry) {
+  if (!entry.before) {
+    return `removed  ${entry.path} (Codex added it)`;
+  }
+  return `restored ${entry.path}${entry.after ? "" : " (Codex deleted it)"}`;
+}
+
+/**
+ * The report of `/codex:undo`: the files put back (or, with `--dry-run`, the ones it would put
+ * back), the ones left alone because they changed after the job, and whether the job's Codex
+ * thread was told.
+ */
+export function renderUndoReport(job, report) {
+  const title = job.title ? ` (${job.title})` : "";
+  const lines = ["# Codex Undo", ""];
+  const dryRun = Boolean(report.dryRun);
+  const putBack = dryRun ? report.restore : report.restored;
+  if (report.nothingLeft) {
+    lines.push(`The file changes of ${job.id}${title} are already undone.`, "");
+    return lines.join("\n");
+  }
+  if (putBack.length > 0) {
+    lines.push(dryRun ? `/codex:undo would put back the files ${job.id}${title} changed:` : `Undid the file changes of ${job.id}${title}:`);
+    for (const entry of putBack) {
+      lines.push(`  ${describeUndoEntry(entry)}`);
+    }
+    lines.push("");
+  } else {
+    lines.push(`${dryRun ? "/codex:undo would put back" : "Put back"} none of the files ${job.id}${title} changed.`, "");
+  }
+  if (report.unchanged.length > 0) {
+    lines.push("Already back to how they were before the job:");
+    for (const entry of report.unchanged) {
+      lines.push(`  ${entry.path}`);
+    }
+    lines.push("");
+  }
+  if (report.changedSince.length > 0) {
+    lines.push(`${dryRun ? "Would leave" : "Left"} as they are, since they changed after the job:`);
+    for (const entry of report.changedSince) {
+      lines.push(`  ${entry.path}`);
+    }
+    lines.push(`Undo those by hand if you want; /codex:result ${job.id} --diff shows what the job changed.`, "");
+  }
+  const failed = [...report.notRestorable, ...(report.failed ?? [])];
+  if (failed.length > 0) {
+    lines.push("Could not put back:");
+    for (const entry of failed) {
+      lines.push(`  ${entry.path}: ${entry.reason}`);
+    }
+    lines.push("");
+  }
+  if (dryRun) {
+    lines.push("Nothing was changed: this was a dry run.", "");
+  } else if (report.thread?.noted) {
+    lines.push("Codex's thread now says these changes were undone, so a later /codex:rescue --resume does not count on them.", "");
+  } else if (report.thread?.detail) {
+    lines.push(`Could not tell the job's Codex thread that the changes were undone: ${report.thread.detail}. Mention it if you continue the thread with /codex:rescue --resume.`, "");
+  }
   return lines.join("\n");
 }
 

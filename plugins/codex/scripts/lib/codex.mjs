@@ -2297,6 +2297,56 @@ function pickQueuedFollowUps(queued, drop) {
   return entry ? { entries: [entry] } : { error: `no queued message has the id "${value}"` };
 }
 
+const UNDO_NOTE_MAX_PATHS = 40;
+
+function listUndoPaths(entries) {
+  const shown = entries.slice(0, UNDO_NOTE_MAX_PATHS).map((entry) => entry.path);
+  const more = entries.length - shown.length;
+  return `${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
+/** What Codex's thread is told when `/codex:undo` puts back the files its run changed. */
+export function buildUndoNote(restored, leftAlone = []) {
+  const removed = restored.filter((entry) => !entry.before);
+  const putBack = restored.filter((entry) => entry.before);
+  const lines = ["The user undid file changes you made earlier in this thread (with /codex:undo)."];
+  if (putBack.length > 0) {
+    lines.push(`These files are back to how they were before you changed them: ${listUndoPaths(putBack)}.`);
+  }
+  if (removed.length > 0) {
+    lines.push(`These files you added were removed: ${listUndoPaths(removed)}.`);
+  }
+  if (leftAlone.length > 0) {
+    lines.push(`These were left as they are, since they changed after your turn: ${listUndoPaths(leftAlone)}.`);
+  }
+  lines.push("Your earlier edits to the undone files are no longer in place: read the files again before you build on them.");
+  return lines.join("\n");
+}
+
+/**
+ * Tells a finished job's Codex thread that `/codex:undo` put its files back, by adding a note to
+ * the thread's history (`thread/inject_items`) without starting a turn, so a later
+ * `/codex:rescue --resume` does not count on the undone edits. Returns `{ noted, detail }`.
+ */
+export async function noteUndoInThread(cwd, { threadId, restored, leftAlone = [] }) {
+  if (!threadId) {
+    return { noted: false, detail: "the job has no Codex thread" };
+  }
+  const text = buildUndoNote(restored, leftAlone);
+  try {
+    await withAppServer(cwd, async (client) => {
+      await client.request("thread/resume", { threadId, cwd, excludeTurns: true });
+      await client.request("thread/inject_items", {
+        threadId,
+        items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }]
+      });
+    });
+    return { noted: true, detail: null };
+  } catch (error) {
+    return { noted: false, detail: readableCodexErrorMessage(error) };
+  }
+}
+
 /**
  * Asks a job's Codex thread a side question (`thread/sample`): the model answers from everything
  * the thread holds, including a turn still running, and neither the question nor the answer is

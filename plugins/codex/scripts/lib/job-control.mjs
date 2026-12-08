@@ -16,6 +16,7 @@ import {
   writeJobFile
 } from "./state.mjs";
 import { appendLogLine, nowIso, SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { pendingUndoFiles, readUndoManifest } from "./undo.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
@@ -457,6 +458,40 @@ export function resolveAskableJob(cwd, reference, options = {}) {
   const job = active[0] ?? sessionJobs[0] ?? null;
   if (!job) {
     throw new Error("No Codex rescue job to ask yet. Start one with /codex:rescue.");
+  }
+  return { workspaceRoot, job };
+}
+
+/**
+ * The rescue job `/codex:undo` acts on: the one named (by id or unique prefix, from any session),
+ * or else this session's latest finished rescue job with file changes left to undo.
+ */
+export function resolveUndoableJob(cwd, reference, options = {}) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
+  const jobs = allJobs.filter((job) => job.jobClass === "task");
+  let job;
+  if (reference) {
+    const review = allJobs.find((candidate) => candidate.jobClass !== "task" && candidate.id === reference);
+    if (review) {
+      throw new Error(`Job ${review.id} is a review, which changes no files; /codex:undo undoes rescue jobs.`);
+    }
+    job = matchJobReference(jobs, reference);
+  } else {
+    const finished = filterJobsForCurrentSession(jobs, options).filter((candidate) => !isActiveStatus(candidate.status));
+    job =
+      finished.find((candidate) => pendingUndoFiles(readUndoManifest(readStoredJob(workspaceRoot, candidate.id)?.result?.undoFile)).length > 0) ??
+      null;
+    if (!job) {
+      throw new Error(
+        finished.length > 0
+          ? "No rescue job of this session has file changes left to undo. Pass a job id to undo another session's job."
+          : "No finished Codex rescue job to undo yet."
+      );
+    }
+  }
+  if (isActiveStatus(job.status)) {
+    throw new Error(`Job ${job.id} is still ${job.status}. Undo it once it finishes, or stop it first with /codex:cancel ${job.id}.`);
   }
   return { workspaceRoot, job };
 }
