@@ -1,15 +1,49 @@
 import { spawnSync } from "node:child_process";
 import process from "node:process";
 
+/**
+ * The shell a command runs through when the caller does not choose: none on POSIX. On Windows,
+ * npm installs `codex` and `npm` itself as .cmd shims, and Node starts those only through a shell.
+ * Git Bash's SHELL is preferred over cmd.exe there.
+ */
+export function defaultShell() {
+  return process.platform === "win32" ? (process.env.SHELL || true) : false;
+}
+
+// Words that mean the same to cmd.exe and to a POSIX shell when left unquoted.
+const PLAIN_SHELL_WORD = /^[\w.:=@+\/-]+$/;
+
+/**
+ * The file and arguments to give spawn or spawnSync for `command args...` under `shell`.
+ *
+ * With a shell, Node only joins the arguments with spaces, and Node 24+ warns about that on every
+ * run (DEP0190). So the command line is joined here and handed over without arguments. Only plain
+ * words are accepted: anything a shell would read as syntax (spaces, quotes, &, |, $, %, ...) is
+ * refused, so a command whose arguments carry such values must run with `shell: false`.
+ */
+export function spawnInvocation(command, args, shell) {
+  if (!shell) {
+    return { file: command, args };
+  }
+  for (const word of [command, ...args]) {
+    if (!PLAIN_SHELL_WORD.test(word)) {
+      throw new Error(`Refusing to pass ${JSON.stringify(word)} through a shell: it is not a plain word.`);
+    }
+  }
+  return { file: [command, ...args].join(" "), args: [] };
+}
+
 export function runCommand(command, args = [], options = {}) {
-  const result = spawnSync(command, args, {
+  const shell = options.shell ?? defaultShell();
+  const invocation = spawnInvocation(command, args, shell);
+  const result = spawnSync(invocation.file, invocation.args, {
     cwd: options.cwd,
     env: options.env,
     encoding: "utf8",
     input: options.input,
     maxBuffer: options.maxBuffer,
     stdio: options.stdio ?? "pipe",
-    shell: options.shell ?? (process.platform === "win32" ? (process.env.SHELL || true) : false),
+    shell,
     windowsHide: true
   });
 
