@@ -847,12 +847,16 @@ export function renderJobStatusReport(job, options = {}) {
 }
 
 /** `/codex:result --diff`: the patch of what changed in the working tree during a task run. */
-export function renderJobDiff(job, diff) {
+export function renderJobDiff(job, diff, source = "workingTree") {
   if (!diff) {
-    return `No diff was saved for ${job.id}. A diff is saved for rescue runs that could write in a Git repository and changed files there.\n`;
+    return `No diff was saved for ${job.id}. A diff is saved for rescue runs that could write and changed files: in a Git repository every change in the working tree, elsewhere the edits Codex made with its patch tool.\n`;
   }
   const fence = diff.includes("```") ? "~~~~" : "```";
-  return `# Diff of ${job.id}\n\n${fence}diff\n${withNewline(diff)}${fence}\n`;
+  const note =
+    source === "codex"
+      ? "This folder is not a Git repository, so this is Codex's own diff of the edits it made with its patch tool. Changes its shell commands made are not in it.\n\n"
+      : "";
+  return `# Diff of ${job.id}\n\n${note}${fence}diff\n${withNewline(diff)}${fence}\n`;
 }
 
 export function renderStoredJobResult(job, storedJob) {

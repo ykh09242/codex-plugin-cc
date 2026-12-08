@@ -14,4 +14,4 @@ Present the full command output to the user. Do not summarize or condense it. Pr
 - Any error messages or parse errors
 - Follow-up commands such as `/codex:status <id>` and `/codex:review`
 
-With `--diff`, the output is the patch of what changed in the working tree during a rescue run. Show it whole, in its diff block.
+With `--diff`, the output is the patch of what changed in the working tree during a rescue run (outside a Git repository, of the edits Codex made with its patch tool, which the output notes). Show it whole, in its diff block, with that note.

@@ -73,7 +73,7 @@ test("result --diff explains when a run saved no diff", () => {
 
   const diff = run("node", [SCRIPT, "result", "--diff"], { cwd: repo, env });
   assert.equal(diff.status, 0, diff.stderr);
-  assert.match(diff.stdout, /^No diff was saved for task-[\w-]+\. A diff is saved for rescue runs that could write in a Git repository and changed files there\.\n$/);
+  assert.match(diff.stdout, /^No diff was saved for task-[\w-]+\. A diff is saved for rescue runs that could write and changed files: in a Git repository every change in the working tree, elsewhere the edits Codex made with its patch tool\.\n$/);
 });
 
 test("Codex's own file list still counts for files the snapshot cannot see", () => {
