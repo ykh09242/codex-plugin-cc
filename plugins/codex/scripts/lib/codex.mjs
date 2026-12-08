@@ -1927,6 +1927,82 @@ async function readMcpServersFromClient(client, cwd) {
   }
 }
 
+const METHOD_NOT_FOUND_RPC_CODE = -32601;
+
+function describeHook(hook) {
+  const handler =
+    hook.handlerType === "command"
+      ? { type: "command", command: hook.command ?? "" }
+      : hook.handlerType === "mcpTool"
+        ? { type: "mcpTool", server: hook.server ?? null, tool: hook.tool ?? null }
+        : { type: hook.handlerType ?? "unknown" };
+  return {
+    event: hook.eventName,
+    matcher: hook.matcher ?? null,
+    handler,
+    source: hook.source ?? null,
+    sourcePath: hook.sourcePath ?? null,
+    plugin: hook.pluginId ?? null,
+    enabled: hook.enabled !== false,
+    trust: hook.trustStatus ?? null
+  };
+}
+
+/**
+ * The hooks Codex loads for this folder (`hooks/list`), as
+ * `{ available: true, hooks: [{ event, matcher, handler, source, sourcePath, plugin, enabled, trust }], warnings }`.
+ * Codex skips a hook it has not been told to trust (trust "untrusted", or "modified" after a
+ * change), and rescue runs have nobody to ask. Null when this Codex cannot list hooks.
+ */
+async function readHooksFromClient(client, cwd) {
+  try {
+    const response = await client.request("hooks/list", { cwds: [cwd] });
+    const hooks = [];
+    const warnings = [];
+    for (const entry of response?.data ?? []) {
+      hooks.push(...(entry.hooks ?? []).map(describeHook));
+      warnings.push(...(entry.warnings ?? []), ...(entry.errors ?? []).map((error) => `${error.path}: ${error.message}`));
+    }
+    return { available: true, hooks, warnings };
+  } catch (error) {
+    if (error?.rpcCode === METHOD_NOT_FOUND_RPC_CODE) {
+      return null;
+    }
+    return { available: false, detail: readableCodexErrorMessage(error), hooks: [], warnings: [] };
+  }
+}
+
+// Codex features that change what the plugin's commands do.
+const PLUGIN_FEATURES = ["goals", "hooks", "step_model_switching"];
+
+function describeFeature(feature) {
+  return { name: feature.name, stage: feature.stage, enabled: Boolean(feature.enabled), defaultEnabled: Boolean(feature.defaultEnabled) };
+}
+
+/**
+ * Codex's feature flags (`experimentalFeature/list`): the ones the plugin's commands depend on, and
+ * the others the user's config turns on or off against Codex's default. Null when this Codex
+ * cannot list them.
+ */
+async function readFeaturesFromClient(client) {
+  try {
+    const features = await listAllPages(client, "experimentalFeature/list", {});
+    const byName = new Map(features.map((feature) => [feature.name, feature]));
+    return {
+      available: true,
+      plugin: PLUGIN_FEATURES.filter((name) => byName.has(name)).map((name) => describeFeature(byName.get(name))),
+      changed: features
+        .filter((feature) => !PLUGIN_FEATURES.includes(feature.name) && feature.stage !== "removed" && Boolean(feature.enabled) !== Boolean(feature.defaultEnabled))
+        .map(describeFeature)
+    };
+  } catch (error) {
+    if (error?.rpcCode === METHOD_NOT_FOUND_RPC_CODE) {
+      return null;
+    }
+    return { available: false, detail: readableCodexErrorMessage(error), plugin: [], changed: [] };
+  }
+}
+
 async function getCodexAuthStatusFromClient(client, cwd) {
   try {
     const accountResponse = await client.request("account/read", { refreshToken: false });
@@ -2061,7 +2137,9 @@ export async function getCodexAuthStatus(cwd, options = {}) {
     const diagnostics = {
       ...(options.includeMcpServers ? { mcpServers: await readMcpServersFromClient(client, cwd) } : {}),
       ...(options.includePermissionProfiles ? { permissionProfiles: await readPermissionProfilesFromClient(client, cwd) } : {}),
-      ...(options.includeWindowsSandbox ? { windowsSandbox: await readWindowsSandboxFromClient(client) } : {})
+      ...(options.includeWindowsSandbox ? { windowsSandbox: await readWindowsSandboxFromClient(client) } : {}),
+      ...(options.includeHooks ? { hooks: await readHooksFromClient(client, cwd) } : {}),
+      ...(options.includeFeatures ? { features: await readFeaturesFromClient(client) } : {})
     };
     if (!status.loggedIn) {
       return { ...status, ...diagnostics };

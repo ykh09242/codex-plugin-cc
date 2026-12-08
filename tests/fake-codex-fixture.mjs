@@ -792,6 +792,46 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "hooks/list": {
+        if (BEHAVIOR === "hooks-unsupported") {
+          send({ id: message.id, error: { code: -32601, message: "Unsupported method: hooks/list" } });
+          break;
+        }
+        const cwd = (message.params.cwds || [])[0] || process.cwd();
+        const hook = (fields) => Object.assign({ key: "k", matcher: null, timeoutSec: 600, statusMessage: null, additionalContextLimit: null, sourcePath: "/home/me/.codex/hooks.json", source: "user", pluginId: null, environmentId: null, displayOrder: 0, enabled: true, isManaged: false, currentHash: "sha256:0", trustStatus: "trusted", handlerType: "command", command: "true", async: false }, fields);
+        const hooks = BEHAVIOR === "codex-hooks"
+          ? [
+              hook({ eventName: "preToolUse", matcher: "Bash", command: "~/.codex/hooks/guard.sh" }),
+              hook({ eventName: "stop", command: "npm test", sourcePath: "/work/repo/.codex/hooks.json", source: "project", trustStatus: "untrusted" }),
+              hook({ eventName: "postToolUse", handlerType: "mcpTool", server: "audit", tool: "record", source: "plugin", pluginId: "audit@market", trustStatus: "modified" }),
+              hook({ eventName: "sessionStart", command: "echo hi", enabled: false, trustStatus: "untrusted" }),
+              hook({ eventName: "userPromptSubmit", command: "/etc/codex/check", source: "mdm", sourcePath: "/etc/codex/hooks.json", isManaged: true, trustStatus: "managed" })
+            ]
+          : [];
+        const warnings = BEHAVIOR === "codex-hooks" ? ["failed to parse hooks config /work/repo/.codex/old-hooks.json: EOF while parsing"] : [];
+        send({ id: message.id, result: { data: [{ cwd, hooks, warnings, errors: [] }] } });
+        break;
+      }
+
+      case "experimentalFeature/list": {
+        if (BEHAVIOR === "hooks-unsupported") {
+          send({ id: message.id, error: { code: -32601, message: "Unsupported method: experimentalFeature/list" } });
+          break;
+        }
+        const custom = BEHAVIOR === "codex-hooks";
+        const feature = (name, stage, enabled, defaultEnabled) => ({ name, stage, displayName: null, description: null, announcement: null, enabled, defaultEnabled });
+        const data = [
+          feature("goals", "stable", !custom, true),
+          feature("hooks", "stable", true, true),
+          feature("step_model_switching", "underDevelopment", custom, false),
+          feature("memories", "stable", custom, false),
+          feature("undo", "removed", custom, false),
+          feature("shell_tool", "stable", true, true)
+        ];
+        send({ id: message.id, result: { data, nextCursor: null } });
+        break;
+      }
+
       case "windowsSandbox/readiness": {
         // Set up unless a windows-sandbox behavior says otherwise, so setup reports on Windows
         // only add a next step in the tests about the sandbox.

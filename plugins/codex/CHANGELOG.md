@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:setup` lists the hooks Codex loads for the folder (`hooks/list`): what each one runs, where it comes from, and whether Codex runs it, is disabled, or skips it because it has not been reviewed or changed since it was trusted, which rescue runs cannot ask about; a next step says to review them with `/hooks` in `codex`, and problems in a hooks file are listed. Setup also shows the Codex features the plugin depends on (`experimentalFeature/list`): `goals`, `hooks` and `step_model_switching`, which decides whether `/codex:steer --model/--effort/--speed` changes the running turn, plus the features your config changes from Codex's defaults (`hooks` and `features` in `--json`)
 - `/codex:undo [job-id]` puts back the files a finished rescue job changed: the files Codex edited or deleted come back as they were before the job and the ones it added are removed. A file changed again after the job is left as it is and listed, `--dry-run` shows what would happen, and the job's Codex thread gets a note that the changes were undone (`thread/inject_items`), so a later `--resume` does not build on them. It works for rescue runs that could write in a Git repository, where the plugin now keeps the earlier version of each file the run changed; results end with `Undo: /codex:undo <job>`
 
 ## 1.4.0
