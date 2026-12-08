@@ -4,6 +4,9 @@ import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
 
+// Keeps a test file that is run on its own isolated too; `npm test` loads it first already.
+import "./test-env.mjs";
+
 export function makeTempDir(prefix = "codex-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }

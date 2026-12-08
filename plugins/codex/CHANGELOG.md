@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Tests run in a temp folder of their own and ignore the plugin state a Claude Code session exports to its shell, so running `npm test` inside Claude Code no longer adds test jobs to your real `/codex:status --all-workspaces`; they also stop the app-server brokers they started and delete their temp folders when they finish
+
 ## 1.1.1
 
 - Rename the prompting skill from `gpt-5-4-prompting` to `codex-prompting` and drop the model version from its guidance, adding current Codex advice: say how the result will be judged, let Codex use subagents for independent parts, and clean up the processes and temporary files it started
