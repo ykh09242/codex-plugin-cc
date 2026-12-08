@@ -98,7 +98,8 @@ test("a shared runtime that takes a few seconds to start is still the one the ru
   );
   const result = run("node", [SCRIPT, "task", "--write", "--json", "start the dev server and check the page"], {
     cwd: repo,
-    env: { ...env, NODE_OPTIONS: `--require "${slowStart}"` }
+    // NODE_OPTIONS reads backslashes as escapes, so the Windows path goes in with forward slashes.
+    env: { ...env, NODE_OPTIONS: `--require "${slowStart.split(path.sep).join("/")}"` }
   });
   assert.equal(result.status, 0, result.stderr);
   // Only the shared runtime keeps background processes for the run to stop.
