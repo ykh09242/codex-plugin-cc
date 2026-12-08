@@ -303,6 +303,33 @@ function emitTurnCompleted(threadId, turnId, item) {
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
 
+// Like Codex: when a turn ends, each message queued on the thread starts a turn of its own.
+function finishTurnThenQueued(threadId, turnId, items) {
+  for (const entry of items) {
+    if (entry && entry.completed) {
+      send({ method: "item/completed", params: { threadId, turnId, item: entry.completed } });
+    }
+  }
+  send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
+  const state = loadState();
+  const thread = state.threads.find((candidate) => candidate.id === threadId);
+  const next = thread && thread.queued && thread.queued.shift();
+  if (!next) {
+    return;
+  }
+  const nextTurn = "turn_" + state.nextTurnId++;
+  saveState(state);
+  send({ method: "thread/queue/changed", params: { threadId } });
+  setTimeout(() => {
+    send({ method: "turn/started", params: { threadId, turn: buildTurn(nextTurn) } });
+    setTimeout(() => {
+      finishTurnThenQueued(threadId, nextTurn, [
+        { completed: { type: "agentMessage", id: "msg_" + nextTurn, text: "Follow-up handled: " + next, phase: "final_answer" } }
+      ]);
+    }, 300);
+  }, 50);
+}
+
 function emitTurnCompletedLater(threadId, turnId, item, delayMs) {
   setTimeout(() => {
     emitTurnCompleted(threadId, turnId, item);
@@ -575,6 +602,20 @@ rl.on("line", (line) => {
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
+        break;
+      }
+
+      case "thread/queue/add": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("thread/queue/add requires experimentalApi capability");
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        const text = (message.params.input || []).filter((item) => item.type === "text").map((item) => item.text).join("\\n");
+        thread.queued = (thread.queued || []).concat([text]);
+        state.queueAdds = (state.queueAdds || []).concat([{ threadId: thread.id, text, clientUserMessageId: message.params.clientUserMessageId }]);
+        saveState(state);
+        send({ id: message.id, result: { queuedSubmission: { id: "queued_" + state.queueAdds.length, clientUserMessageId: message.params.clientUserMessageId, input: message.params.input, responsesapiClientMetadata: null } } });
+        send({ method: "thread/queue/changed", params: { threadId: thread.id } });
         break;
       }
 
@@ -945,6 +986,9 @@ rl.on("line", (line) => {
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
 	          }, BEHAVIOR === "interruptible-long-task" ? 30000 : 5000);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
+	        } else if (BEHAVIOR === "queue-task") {
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), 2500);
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
 	        } else if (BEHAVIOR === "shell-edits") {

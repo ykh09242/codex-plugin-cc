@@ -67,6 +67,12 @@ export function describeCodexWarning(message) {
  */
 export const CODEX_QUESTIONS_NOTIFICATION = "codexCompanion/questionsAsked";
 
+/**
+ * The broker tells the client whose turn a queued follow-up message (`thread/queue/add` from
+ * `/codex:steer --queue`) belongs to, so it waits for the turn Codex starts with it.
+ */
+export const FOLLOW_UP_QUEUED_NOTIFICATION = "codexCompanion/followUpQueued";
+
 // Codex's own guidance for request_user_input puts the recommended option first; this answer lets
 // it go on with that choice and keep it visible, instead of leaving the question blank.
 export const UNANSWERED_QUESTION_REPLY =

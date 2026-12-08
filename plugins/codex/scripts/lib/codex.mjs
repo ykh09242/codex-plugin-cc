@@ -38,6 +38,11 @@
  *   plan: Array<{ step: string, status: string }> | null,
  *   questions: Array<{ header: string | null, question: string, options: string[], assumed: boolean }>,
  *   proposedPlan: string | null,
+ *   pendingFollowUps: number,
+ *   awaitingFollowUp: boolean,
+ *   followUpTimer: ReturnType<typeof setTimeout> | null,
+ *   followUpTurns: number,
+ *   lastTurn: any,
  *   goalMode: boolean,
  *   goal: CodexGoal | null,
  *   goalTurnActive: boolean,
@@ -55,7 +60,13 @@ import os from "node:os";
 import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
-import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CODEX_QUESTIONS_NOTIFICATION, CodexAppServerClient } from "./app-server.mjs";
+import {
+  BROKER_BUSY_RPC_CODE,
+  BROKER_ENDPOINT_ENV,
+  CODEX_QUESTIONS_NOTIFICATION,
+  CodexAppServerClient,
+  FOLLOW_UP_QUEUED_NOTIFICATION
+} from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
@@ -498,6 +509,11 @@ function createTurnCaptureState(threadId, options = {}) {
     plan: null,
     questions: [],
     proposedPlan: null,
+    pendingFollowUps: 0,
+    awaitingFollowUp: false,
+    followUpTimer: null,
+    followUpTurns: 0,
+    lastTurn: null,
     goalMode: Boolean(options.goalMode),
     goal: null,
     goalTurnActive: Boolean(options.goalMode),
@@ -571,6 +587,37 @@ function finishGoalTurn(state, turn) {
     }
   }, GOAL_CONTINUE_TIMEOUT_MS);
   state.goalIdleTimer.unref?.();
+}
+
+// After a turn ends with a follow-up message queued, Codex starts the next turn at once; this long
+// without one (the message was removed, or Codex did not take it), the run stops waiting.
+const FOLLOW_UP_START_TIMEOUT_MS = 30_000;
+
+function awaitFollowUpTurn(state, turn) {
+  state.pendingFollowUps -= 1;
+  state.awaitingFollowUp = true;
+  state.lastTurn = turn ?? null;
+  state.followUpTimer = setTimeout(() => {
+    state.followUpTimer = null;
+    if (state.awaitingFollowUp) {
+      state.awaitingFollowUp = false;
+      completeTurn(state, state.lastTurn);
+    }
+  }, FOLLOW_UP_START_TIMEOUT_MS);
+  state.followUpTimer.unref?.();
+}
+
+function startFollowUpTurn(state, turnId) {
+  if (state.followUpTimer) {
+    clearTimeout(state.followUpTimer);
+    state.followUpTimer = null;
+  }
+  state.awaitingFollowUp = false;
+  state.followUpTurns += 1;
+  state.turnId = turnId ?? state.turnId;
+  // The follow-up's answer replaces the earlier one, and an earlier turn's error no longer counts.
+  state.finalAnswerSeen = false;
+  state.error = null;
 }
 
 function recordPlan(state, params) {
@@ -720,6 +767,9 @@ function scheduleInferredCompletion(state) {
   if (state.goalMode || state.completed || state.finalTurn || !state.finalAnswerSeen) {
     return;
   }
+  if (state.pendingFollowUps > 0 || state.awaitingFollowUp) {
+    return;
+  }
 
   if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
     return;
@@ -744,8 +794,9 @@ function belongsToTurn(state, message) {
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
   }
-  // A goal run is every turn Codex starts on the thread until the goal stops.
-  if (state.goalMode && messageThreadId === state.threadId) {
+  // A goal run is every turn Codex starts on the thread until the goal stops; a run with a queued
+  // follow-up also takes the turn Codex starts for it.
+  if ((state.goalMode || state.awaitingFollowUp) && messageThreadId === state.threadId) {
     return true;
   }
   const trackedTurnId = state.threadTurnIds.get(messageThreadId) ?? null;
@@ -907,6 +958,8 @@ function applyTurnNotification(state, message) {
       state.threadTurnIds.set(message.params.threadId, message.params.turn.id);
       if (state.goalMode && (message.params.threadId ?? null) === state.threadId) {
         startGoalTurn(state);
+      } else if (state.awaitingFollowUp && (message.params.threadId ?? null) === state.threadId) {
+        startFollowUpTurn(state, message.params.turn?.id ?? null);
       }
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.add(message.params.threadId);
@@ -998,13 +1051,23 @@ function applyTurnNotification(state, message) {
       emitProgress(
         state.onProgress,
         `Turn ${message.params.turn.status === "completed" ? "completed" : message.params.turn.status}.`,
-        state.goalMode ? null : "finalizing"
+        state.goalMode || state.pendingFollowUps > 0 ? null : "finalizing"
       );
       if (state.goalMode) {
         finishGoalTurn(state, message.params.turn);
         break;
       }
+      if (state.pendingFollowUps > 0 && message.params.turn?.status !== "interrupted") {
+        awaitFollowUpTurn(state, message.params.turn);
+        break;
+      }
       completeTurn(state, message.params.turn);
+      break;
+    case FOLLOW_UP_QUEUED_NOTIFICATION:
+      if (!state.goalMode && (message.params.threadId ?? null) === state.threadId) {
+        state.pendingFollowUps += 1;
+        emitProgress(state.onProgress, "A follow-up message is queued; Codex starts it when this turn ends.");
+      }
       break;
     case "thread/goal/updated":
       if ((message.params.threadId ?? null) === state.threadId) {
@@ -1077,6 +1140,9 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     clearCompletionTimer(state);
     if (state.goalIdleTimer) {
       clearTimeout(state.goalIdleTimer);
+    }
+    if (state.followUpTimer) {
+      clearTimeout(state.followUpTimer);
     }
     client.setNotificationHandler(previousHandler ?? null);
   }
@@ -1830,6 +1896,41 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
  * reads it at its next step, without starting over. `expectedTurnId` makes Codex refuse the message
  * when that turn has already ended.
  */
+/**
+ * Queues a message on a running job's thread (`thread/queue/add`): Codex starts a new turn with it
+ * once the current turn ends, and the job, told by the shared broker, waits for that turn too.
+ */
+export async function queueAppServerFollowUp(cwd, { threadId, message }) {
+  if (!threadId) {
+    return { sent: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
+  }
+  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+    return { sent: false, detail: "no shared Codex runtime is running for this repository, so the job's thread cannot be reached" };
+  }
+
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    const response = await client.request("thread/queue/add", {
+      threadId,
+      clientUserMessageId: crypto.randomUUID(),
+      input: buildTurnInput(message)
+    });
+    return { sent: true, detail: null, queuedId: response?.queuedSubmission?.id ?? null };
+  } catch (error) {
+    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+      return {
+        sent: false,
+        detail:
+          "the shared Codex runtime is busy with another request; try again in a moment. A runtime started before the plugin was updated only takes queued messages after a new Claude Code session starts."
+      };
+    }
+    return { sent: false, detail: readableCodexErrorMessage(error) };
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 export async function steerAppServerTurn(cwd, { threadId, turnId, message }) {
   if (!threadId || !turnId) {
     return { sent: false, detail: "the job has not started its Codex turn yet; try again in a moment" };
@@ -2193,6 +2294,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       backgroundProcesses,
       goal: turnState.goal,
       goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
+      followUpTurns: turnState.followUpTurns,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,

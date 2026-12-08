@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:steer --queue <message>` queues the message for after the job's current turn instead of sending it into that turn: Codex starts a new turn with it on the same thread, the job waits for that turn and reports its answer, and the log records the message. The shared broker keeps the job's stream open for the queued turn. Goal jobs, which start their own turns, refuse it
 - `/codex:rescue --image <file>` sends a screenshot, mockup or diagram (PNG, JPEG, GIF or WebP) to Codex with the prompt; it can be repeated, and a missing file or another file type stops before the run starts
 - Commands Codex starts in the background during a rescue run (a dev server, a watcher) no longer keep running in the session's shared Codex runtime after the run: the run stops the ones its threads left and lists them under `Stopped the background processes Codex left running:` (`backgroundProcesses` in `--json`), `--keep-processes` leaves them running and lists them instead, and `/codex:cancel` stops the ones of the job it cancels
 - `/codex:rescue --plan` runs the task in Codex's plan mode: Codex explores without editing (read-only unless you pass `--write`), may ask questions, and answers with a proposed plan, which the result shows with a pointer to `/codex:rescue --resume --write` to carry it out; resuming or forking a planning thread takes Codex out of plan mode. The run keeps its model and reasoning effort, status shows `Mode: plan`, and the plan is stored with the job (`proposedPlan` in `--json`)
