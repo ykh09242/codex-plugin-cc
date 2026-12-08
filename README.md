@@ -142,7 +142,7 @@ Use it when you want Codex to:
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 
-It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget`, `--speed`, `--plan` and `--keep-processes`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget`, `--speed`, `--plan`, `--keep-processes` and `--image`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
 Examples:
 
@@ -161,6 +161,7 @@ Examples:
 /codex:rescue --background --goal --goal-budget 500k make every test in packages/api pass
 /codex:rescue --speed fast fix the failing lint step
 /codex:rescue --plan move the session store from files to Redis
+/codex:rescue --image screenshots/settings.png the save button overlaps the footer on narrow screens
 ```
 
 You can also just ask for a task to be delegated to Codex:
@@ -186,6 +187,7 @@ Ask Codex to redesign the database connection to be more resilient.
 - when Codex asks you a question in the middle of a run (it does in plan mode), nobody can answer it then, so the plugin tells Codex to go with the option it recommends and say what it assumed. The result ends with a `Questions from Codex:` list of those questions and their options, and of any Codex ends its answer with; answer them with `/codex:rescue --resume <your answers>`.
 - when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). In a Git repository a run that can write also lists the files its shell commands changed, and `/codex:result <job> --diff` shows the patch (see [`/codex:result`](#codexresult)).
 - `--speed fast` runs the task on the model's Fast tier (quicker, and it uses more of your Codex usage), and `--speed standard` on the regular one, which matters for models that run fast by default. `/codex:setup` lists the speeds each model offers, an unknown speed stops before the run starts, and status and results show the speed next to the model. It applies to this run only; with `--goal` it stays on the goal's thread so every turn Codex starts uses it.
+- `--image <file>` sends a screenshot, mockup or diagram (PNG, JPEG, GIF or WebP) to Codex with the prompt; repeat it for several images. Paths are relative to the current directory.
 - commands Codex starts in the background (a dev server, a file watcher) keep running after its turn ends, in the Codex runtime this Claude Code session shares. When a run ends, the plugin stops the ones it left and the result lists them under `Stopped the background processes Codex left running:`. Pass `--keep-processes` to leave them running instead (for "start the dev server" tasks); the result lists them, and they stop when the session ends.
 - `--plan` runs the task in Codex's plan mode: Codex explores the code without editing it (the run is read-only unless you pass `--write` or `--sandbox`), may ask you questions, and answers with a proposed plan instead of a change. The result is the plan, followed by `To carry out this plan: /codex:rescue --resume --write ...`; resuming the thread takes Codex out of plan mode, so it carries the plan out with everything it learned. `/codex:status` shows `Mode: plan` for these jobs. It cannot be combined with `--goal`.
 - `--goal` makes the task a Codex goal: instead of stopping after one answer, Codex keeps starting new turns until it marks the goal complete, or blocked when it cannot make progress on its own. `--goal-budget <tokens>` (such as `500k` or `2m`) caps what it may spend and implies `--goal`; without it the goal runs until it is done, blocked or your Codex usage limit stops it. The result ends with a `Goal:` line that says how it ended, after how many turns and with how many tokens, `/codex:status` shows the goal's status and tokens while it runs, `/codex:steer` can redirect it, and `/codex:cancel` pauses the goal before it stops the turn, so Codex starts no more turns. Use it in the background for long work.

@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Codex rescue subagent
-argument-hint: "[--background|--wait] [--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [what Codex should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>] [what Codex should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -23,6 +23,7 @@ Execution mode:
 - `--speed <fast|standard>` is a runtime-selection flag. Preserve it for the forwarded `task` call and never add it unless the user asked for a speed: `fast` uses more of the user's Codex usage.
 - `--goal` and `--goal-budget <tokens>` make the forwarded `task` call a Codex goal that keeps running turns until Codex marks it complete. Preserve them when present and never add them unless the user asked for a goal, an objective to pursue until done, or a token budget. Goal runs can take long, so prefer `--background` for them when the user did not choose.
 - `--plan` runs the forwarded `task` call in Codex's plan mode: Codex explores read-only and answers with a proposed plan instead of making changes. Preserve it when present and never add it unless the user asked for a plan before any changes. It cannot be combined with `--goal`.
+- `--image <file>` (repeatable) sends an image file, such as a screenshot or mockup, to Codex with the task. Preserve it with its path, and add it when the user points at an image file the task is about.
 - `--keep-processes` leaves the commands Codex started in the background (a dev server, a watcher) running after the forwarded `task` call ends, instead of stopping them. Preserve it when present, and add it only when the user wants something Codex starts to keep running afterwards.
 - If the request includes `--resume`, do not ask whether to continue. The user already chose.
 - If the request includes `--fresh`, do not ask whether to continue. The user already chose.

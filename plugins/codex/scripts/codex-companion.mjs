@@ -113,7 +113,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -206,6 +206,29 @@ function resolveTaskAccess(sandbox, options) {
     throw new Error("--allow-git lets Codex write the repository's .git, which a read-only run cannot. Add --write or drop --allow-git.");
   }
   return access;
+}
+
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+
+/** `--image <file>` (repeatable): screenshots or mockups Codex gets with the prompt, as absolute paths. */
+function resolveTaskImages(cwd, values) {
+  const list = values == null ? [] : Array.isArray(values) ? values : [values];
+  return list.map((value) => {
+    const imagePath = path.resolve(cwd, String(value));
+    if (!IMAGE_EXTENSIONS.has(path.extname(imagePath).toLowerCase())) {
+      throw new Error(`--image takes a PNG, JPEG, GIF or WebP file; got "${value}".`);
+    }
+    let stat = null;
+    try {
+      stat = fs.statSync(imagePath);
+    } catch {
+      stat = null;
+    }
+    if (!stat?.isFile()) {
+      throw new Error(`--image: no such file "${value}".`);
+    }
+    return imagePath;
+  });
 }
 
 /**
@@ -886,6 +909,7 @@ async function executeTaskRun(request) {
     speed: request.speed ?? null,
     planMode: Boolean(request.plan),
     keepProcesses: Boolean(request.keepProcesses),
+    images: request.images ?? [],
     // A fork starts outside plan mode; a fork of a planning job says so, since the copied history
     // still carries plan mode's instructions.
     leavePlanMode: Boolean(forkSource?.planMode && !request.plan),
@@ -1042,7 +1066,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
   return goal ? { ...withMode, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withMode;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, resumeLast, fork, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, resumeLast, fork, jobId }) {
   return {
     cwd,
     model,
@@ -1055,6 +1079,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     ...(goal ? { goal } : {}),
     ...(plan ? { plan: true } : {}),
     ...(keepProcesses ? { keepProcesses: true } : {}),
+    ...(images?.length ? { images } : {}),
     resumeLast,
     ...(fork ? { fork: true } : {}),
     jobId
@@ -1224,7 +1249,8 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed"],
+    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image"],
+    repeatableOptions: ["image"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
   });
   warnAboutUnknownOptions(unknownOptions, "prompt text");
@@ -1254,6 +1280,7 @@ async function handleTask(argv) {
   const goal = resolveTaskGoal(options, prompt);
   const plan = Boolean(options.plan);
   const keepProcesses = Boolean(options["keep-processes"]);
+  const images = resolveTaskImages(cwd, options.image);
   if (plan && goal) {
     throw new Error("--plan only plans, so it cannot work toward a --goal. Plan first, then resume with --goal.");
   }
@@ -1279,6 +1306,7 @@ async function handleTask(argv) {
       speed,
       plan,
       keepProcesses,
+      images,
       resumeLast,
       fork,
       jobId: job.id
@@ -1304,6 +1332,7 @@ async function handleTask(argv) {
         speed,
         plan,
         keepProcesses,
+        images,
         resumeLast,
         fork,
         jobId: job.id,

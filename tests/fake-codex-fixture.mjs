@@ -725,6 +725,7 @@ rl.on("line", (line) => {
 	          model: message.params.model ?? null,
 	          effort: message.params.effort ?? null,
 	          collaborationMode: message.params.collaborationMode ?? null,
+	          images: (message.params.input || []).filter((item) => item.type === "localImage").map((item) => item.path),
 	          sandboxPolicy: message.params.sandboxPolicy ?? null,
 	          serviceTier: message.params.serviceTier ?? null,
 	          serviceTierForTurn: message.params.serviceTierForTurn ?? null,

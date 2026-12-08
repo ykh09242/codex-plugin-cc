@@ -138,8 +138,17 @@ export function buildSandboxOverride(threadSandbox, { network = false, writableR
 }
 
 /** @returns {UserInput[]} */
-function buildTurnInput(prompt) {
-  return [{ type: "text", text: prompt, text_elements: [] }];
+/**
+ * @param {string} prompt
+ * @param {string[]} [images]
+ * @returns {import("./app-server-protocol").UserInput[]}
+ */
+function buildTurnInput(prompt, images = []) {
+  return [
+    { type: "text", text: prompt, text_elements: [] },
+    // Codex reads each file itself and sends it to the model with the prompt.
+    ...images.map((imagePath) => /** @type {const} */ ({ type: "localImage", path: imagePath }))
+  ];
 }
 
 function shorten(text, limit = 72) {
@@ -2121,7 +2130,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         // until it marks the goal complete or blocked, or the token budget runs out.
         const response = await client.request("turn/start", {
           threadId,
-          input: buildTurnInput(prompt),
+          input: buildTurnInput(prompt, options.images ?? []),
           model: options.model ?? null,
           effort: options.effort ?? null,
           ...(sandboxPolicy ? { sandboxPolicy } : {}),
