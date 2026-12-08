@@ -24,8 +24,23 @@ const readline = require("node:readline");
 	  return JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
 	}
 
+// Tests read this file while a fake Codex runs, so it is replaced in one rename: written in place,
+// a reader could catch it empty. Windows refuses the rename while a reader has the file open.
 function saveState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+  const tempPath = STATE_PATH + "." + process.pid + ".tmp";
+  fs.writeFileSync(tempPath, JSON.stringify(state, null, 2));
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(tempPath, STATE_PATH);
+      return;
+    } catch (error) {
+      const busy = error && (error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY");
+      if (!busy || attempt >= 50) {
+        throw error;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
 }
 
 function requiresExperimental(field, message, state) {
