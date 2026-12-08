@@ -114,7 +114,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -207,6 +207,33 @@ function resolveTaskAccess(sandbox, options) {
     throw new Error("--allow-git lets Codex write the repository's .git, which a read-only run cannot. Add --write or drop --allow-git.");
   }
   return access;
+}
+
+/**
+ * `--permissions <profile>` runs the task under a Codex permission profile (a built-in such as
+ * `:workspace`, or a `[permissions.<name>]` table of the user's config) instead of a sandbox mode.
+ * The profile decides file and network access, so the flags that change the sandbox do not apply.
+ */
+function resolveTaskPermissions(options) {
+  if (options.permissions == null) {
+    return null;
+  }
+  const profile = String(options.permissions).trim();
+  if (!profile) {
+    throw new Error("--permissions takes a permission profile name, such as :workspace or one from your Codex config.");
+  }
+  if (options.sandbox != null) {
+    throw new Error("--permissions picks a permission profile, which replaces the sandbox mode. Pass --permissions or --sandbox, not both.");
+  }
+  const sandboxFlags = ["network", "allow-git"].filter((flag) => options[flag]).map((flag) => `--${flag}`);
+  if (sandboxFlags.length > 0) {
+    throw new Error(`The permission profile decides network and .git access, so ${sandboxFlags.join(" and ")} would change nothing. Drop them or set them in the profile.`);
+  }
+  return profile;
+}
+
+function isReadOnlyProfile(profile) {
+  return profile === ":read-only" || profile === "read-only";
 }
 
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
@@ -891,10 +918,12 @@ async function executeTaskRun(request) {
   }
 
   const access = request.access ?? {};
-  const sandbox = request.sandbox ?? resolveTaskSandbox({ write: request.write });
+  const permissions = request.permissions ?? null;
+  const sandbox = permissions ? null : request.sandbox ?? resolveTaskSandbox({ write: request.write });
   // Codex reports the edits it makes with its patch tool, not the ones its shell commands make, so
   // a run that can write compares the working tree before and after instead.
-  const before = sandbox === "read-only" ? null : snapshotWorkingTree(workspaceRoot);
+  const readOnly = permissions ? isReadOnlyProfile(permissions) : sandbox === "read-only";
+  const before = readOnly ? null : snapshotWorkingTree(workspaceRoot);
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     forkThreadId: forkSource?.threadId ?? null,
@@ -911,6 +940,7 @@ async function executeTaskRun(request) {
     planMode: Boolean(request.plan),
     keepProcesses: Boolean(request.keepProcesses),
     images: request.images ?? [],
+    permissions,
     // A fork starts outside plan mode; a fork of a planning job says so, since the copied history
     // still carries plan mode's instructions.
     leavePlanMode: Boolean(forkSource?.planMode && !request.plan),
@@ -1050,7 +1080,7 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, goal = null, plan = false) {
+function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, goal = null, plan = false, permissions = null) {
   const job = createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -1062,12 +1092,13 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
     sandbox,
     access
   });
-  const withMode = plan ? { ...job, planMode: true } : job;
+  const withProfile = permissions ? { ...job, permissions } : job;
+  const withMode = plan ? { ...withProfile, planMode: true } : withProfile;
   // The objective is the prompt; Codex's own goal updates fill in the status and token counts.
   return goal ? { ...withMode, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withMode;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, resumeLast, fork, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, permissions, resumeLast, fork, jobId }) {
   return {
     cwd,
     model,
@@ -1081,6 +1112,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     ...(plan ? { plan: true } : {}),
     ...(keepProcesses ? { keepProcesses: true } : {}),
     ...(images?.length ? { images } : {}),
+    ...(permissions ? { permissions } : {}),
     resumeLast,
     ...(fork ? { fork: true } : {}),
     jobId
@@ -1250,7 +1282,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image"],
+    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image", "permissions"],
     repeatableOptions: ["image"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
   });
@@ -1275,8 +1307,10 @@ async function handleTask(argv) {
   if (fork && !prompt) {
     throw new Error("--fork needs a prompt: say what the copy of the thread should do.");
   }
-  const sandbox = resolveTaskSandbox({ write: Boolean(options.write), sandbox: options.sandbox ?? null });
-  const write = sandbox !== "read-only";
+  const permissions = resolveTaskPermissions(options);
+  // With a permission profile the profile decides what Codex may write; --write changes nothing.
+  const sandbox = permissions ? null : resolveTaskSandbox({ write: Boolean(options.write), sandbox: options.sandbox ?? null });
+  const write = permissions ? !isReadOnlyProfile(permissions) : sandbox !== "read-only";
   const access = resolveTaskAccess(sandbox, options);
   const goal = resolveTaskGoal(options, prompt);
   const plan = Boolean(options.plan);
@@ -1294,7 +1328,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan, permissions);
     const request = buildTaskRequest({
       cwd,
       model,
@@ -1308,6 +1342,7 @@ async function handleTask(argv) {
       plan,
       keepProcesses,
       images,
+      permissions,
       resumeLast,
       fork,
       jobId: job.id
@@ -1317,7 +1352,7 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan, permissions);
   await runForegroundCommand(
     job,
     (progress) =>
@@ -1334,6 +1369,7 @@ async function handleTask(argv) {
         plan,
         keepProcesses,
         images,
+        permissions,
         resumeLast,
         fork,
         jobId: job.id,

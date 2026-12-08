@@ -158,6 +158,26 @@ function modelCatalog() {
   ];
 }
 
+const PERMISSION_PROFILES = [
+  { id: ":read-only", description: "Read files only", allowed: true },
+  { id: ":workspace", description: "Write in the workspace", allowed: true },
+  { id: ":danger-full-access", description: "No sandbox", allowed: true },
+  { id: "docs-only", description: "Write only under docs", allowed: true },
+  { id: "locked", description: "Blocked by requirements", allowed: false }
+];
+
+function checkPermissions(message, state) {
+  if (message.params.permissions == null) {
+    return;
+  }
+  if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+    throw new Error(message.method + ".permissions requires experimentalApi capability");
+  }
+  if (message.params.sandbox != null) {
+    throw new Error("permissions cannot be combined with sandbox");
+  }
+}
+
 function sandboxPolicyFor(mode) {
   if (mode === "workspace-write") {
     return { type: "workspaceWrite", writableRoots: ["/configured/extra"], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
@@ -530,8 +550,9 @@ rl.on("line", (line) => {
         if (requiresExperimental("persistExtendedHistory", message, state) || requiresExperimental("persistFullHistory", message, state)) {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
+        checkPermissions(message, state);
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
-        state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
+        state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
@@ -599,7 +620,8 @@ rl.on("line", (line) => {
         }
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
-        state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
+        checkPermissions(message, state);
+        state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
         break;
@@ -616,6 +638,18 @@ rl.on("line", (line) => {
         saveState(state);
         send({ id: message.id, result: { queuedSubmission: { id: "queued_" + state.queueAdds.length, clientUserMessageId: message.params.clientUserMessageId, input: message.params.input, responsesapiClientMetadata: null } } });
         send({ method: "thread/queue/changed", params: { threadId: thread.id } });
+        break;
+      }
+
+      case "permissionProfile/list": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("permissionProfile/list requires experimentalApi capability");
+        }
+        if (BEHAVIOR === "permission-list-unsupported") {
+          send({ id: message.id, error: { code: -32601, message: "Unsupported method: permissionProfile/list" } });
+          break;
+        }
+        send({ id: message.id, result: { data: PERMISSION_PROFILES, nextCursor: null } });
         break;
       }
 
@@ -645,8 +679,9 @@ rl.on("line", (line) => {
         if (!source) {
           throw new Error("thread not found: " + message.params.threadId);
         }
+        checkPermissions(message, state);
         const thread = nextThread(state, message.params.cwd || source.cwd, false);
-        state.lastThreadFork = { sourceThreadId: source.id, threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, excludeTurns: message.params.excludeTurns ?? null, ephemeral: message.params.ephemeral ?? null };
+        state.lastThreadFork = { sourceThreadId: source.id, threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, excludeTurns: message.params.excludeTurns ?? null, ephemeral: message.params.ephemeral ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: null } });
         break;

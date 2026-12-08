@@ -93,7 +93,8 @@ function buildThreadParams(cwd, options = {}) {
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
     ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
-    sandbox: options.sandbox ?? "read-only",
+    // A permission profile replaces the sandbox mode; Codex refuses both together.
+    ...(options.permissions ? { permissions: options.permissions } : { sandbox: options.sandbox ?? "read-only" }),
     serviceName: SERVICE_NAME,
     ephemeral: options.ephemeral ?? true,
     ...(options.config ? { config: options.config } : {})
@@ -108,7 +109,7 @@ function buildResumeParams(threadId, cwd, options = {}) {
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
     ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
-    sandbox: options.sandbox ?? "read-only",
+    ...(options.permissions ? { permissions: options.permissions } : { sandbox: options.sandbox ?? "read-only" }),
     ...(options.config ? { config: options.config } : {})
   };
 }
@@ -2119,6 +2120,40 @@ async function settleBackgroundTerminals(client, threadIds, { keep = false } = {
 }
 
 /**
+ * Checks a `--permissions` profile against the ones Codex offers for this folder (the built-in
+ * `:read-only`, `:workspace`, `:danger-full-access` and the `[permissions.<name>]` tables of the
+ * user's config) and returns its id. A built-in may be named without its colon. When Codex cannot
+ * list profiles, the name goes through unchecked.
+ */
+async function resolvePermissionProfile(client, cwd, requested) {
+  const name = String(requested).trim();
+  let profiles;
+  try {
+    profiles = [];
+    let cursor = null;
+    for (let page = 0; page < 10; page += 1) {
+      const response = await client.request("permissionProfile/list", { cwd, ...(cursor ? { cursor } : {}) });
+      profiles.push(...(response?.data ?? []));
+      cursor = response?.nextCursor ?? null;
+      if (!cursor) {
+        break;
+      }
+    }
+  } catch {
+    return name;
+  }
+  const match = profiles.find((profile) => profile.id === name) ?? profiles.find((profile) => profile.id === `:${name}`);
+  if (!match) {
+    const offered = profiles.map((profile) => profile.id).join(", ") || "none";
+    throw new Error(`Unknown permission profile "${name}". Codex offers: ${offered}.`);
+  }
+  if (match.allowed === false) {
+    throw new Error(`Permission profile "${match.id}" is not allowed by your Codex requirements.`);
+  }
+  return match.id;
+}
+
+/**
  * The collaboration mode a task turn sets, or null to keep the thread's. `--plan` runs the turn in
  * Codex's plan mode, which explores without editing and answers with a proposed plan; the mode
  * stays on the thread, so a later run on it (a resume, or a fork of a planning job) sets the
@@ -2154,6 +2189,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       emitProgress(options.onProgress, `Warning: ${warning}`);
     }
     let threadResponse;
+    const permissions = options.permissions ? await resolvePermissionProfile(client, cwd, options.permissions) : null;
     // Auto-review lets Codex ask to go past its sandbox (network, .git, outside the workspace); a
     // reviewer agent approves or denies each request, since nobody can answer one mid-run here.
     const approvalOptions = options.autoReview ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" } : {};
@@ -2166,6 +2202,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadResponse = await forkThread(client, options.forkThreadId, cwd, {
         model: options.model,
         sandbox: options.sandbox,
+        permissions,
         ...approvalOptions,
         config,
         threadName: options.threadName ?? null
@@ -2175,6 +2212,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadResponse = await resumeThread(client, options.resumeThreadId, cwd, {
         model: options.model,
         sandbox: options.sandbox,
+        permissions,
         ...approvalOptions,
         config,
         ephemeral: false
@@ -2184,6 +2222,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadResponse = await startThread(client, cwd, {
         model: options.model,
         sandbox: options.sandbox,
+        permissions,
         ...approvalOptions,
         config,
         ephemeral: options.persistThread ? false : true,
@@ -2295,6 +2334,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       goal: turnState.goal,
       goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
       followUpTurns: turnState.followUpTurns,
+      permissions,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,

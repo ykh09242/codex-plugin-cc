@@ -7,6 +7,8 @@ import type {
 } from "../../.generated/app-server-types/index.js";
 import type {
   ExternalAgentConfigImportParams,
+  PermissionProfileListParams,
+  PermissionProfileListResponse,
   ExternalAgentConfigImportResponse,
   ReviewStartParams,
   ReviewStartResponse,
@@ -81,6 +83,7 @@ export interface AppServerMethodMap {
   "thread/goal/set": { params: ThreadGoalSetParams; result: ThreadGoalSetResponse };
   "thread/goal/get": { params: ThreadGoalGetParams; result: ThreadGoalGetResponse };
   "thread/queue/add": { params: ThreadQueueAddParams; result: ThreadQueueAddResponse };
+  "permissionProfile/list": { params: PermissionProfileListParams; result: PermissionProfileListResponse };
   "thread/backgroundTerminals/list": { params: ThreadBackgroundTerminalsListParams; result: ThreadBackgroundTerminalsListResponse };
   "thread/backgroundTerminals/clean": { params: ThreadBackgroundTerminalsCleanParams; result: ThreadBackgroundTerminalsCleanResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };

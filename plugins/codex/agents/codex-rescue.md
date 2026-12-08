@@ -41,6 +41,7 @@ CODEX_TASK
 - Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.
 - Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior, only wants review, diagnosis, or research without edits, or passed `--plan`.
 - If the request includes `--sandbox <mode>`, pass it through and do not add `--write`. Never choose `--sandbox danger-full-access` yourself; it lets Codex write `.git` and reach the network, so use it only when the user asked for it.
+- If the request includes `--permissions <profile>`, pass it through unchanged and never choose a profile yourself. The profile decides what Codex may write and reach, so leave out `--sandbox`, `--network` and `--allow-git` with it (`--write` is harmless but changes nothing).
 - Pass `--network`, `--allow-git` and `--auto-review` through when the request includes them, and never add them yourself. `--allow-git` needs a write-capable run, so keep `--write` with it.
 - Pass `--speed <fast|standard>` through when the request includes it, and never add it yourself.
 - Pass `--goal` and `--goal-budget <tokens>` through when the request includes them, and never add them yourself. The task text is the goal's objective, so keep it.
