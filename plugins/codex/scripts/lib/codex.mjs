@@ -1582,6 +1582,38 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
   }
 }
 
+/**
+ * Adds a message to a turn that is running, through the shared broker the turn runs on: Codex
+ * reads it at its next step, without starting over. `expectedTurnId` makes Codex refuse the message
+ * when that turn has already ended.
+ */
+export async function steerAppServerTurn(cwd, { threadId, turnId, message }) {
+  if (!threadId || !turnId) {
+    return { sent: false, detail: "the job has not started its Codex turn yet; try again in a moment" };
+  }
+  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+    return { sent: false, detail: "no shared Codex runtime is running for this repository, so the job's turn cannot be reached" };
+  }
+
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    await client.request("turn/steer", { threadId, expectedTurnId: turnId, input: buildTurnInput(message) });
+    return { sent: true, detail: null };
+  } catch (error) {
+    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+      return {
+        sent: false,
+        detail:
+          "the shared Codex runtime is busy with another request; try again in a moment. A runtime started before the plugin was updated only takes the message after a new Claude Code session starts."
+      };
+    }
+    return { sent: false, detail: readableCodexErrorMessage(error) };
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 export async function runAppServerReview(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {

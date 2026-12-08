@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:steer [job-id] <message>` sends new instructions to a background rescue job while it runs: Codex reads the message at its next step instead of starting over, and the job log records it
 - A rescue run that can write files in a Git repository compares the working tree before and after the run, so `Files changed by Codex:` now also lists the files Codex changed with shell commands (formatters, `sed`, code generators), and `/codex:result <job> --diff` prints the patch of those changes (`diffFile` in `--json`). The snapshots are built in a temporary index and leave your index, stash and branches alone
 - `/codex:status` shows how far a rescue job got through Codex's plan: `plan 2/5` in the active jobs table, `Plan: 2 of 5 steps done, now: <step>` in the job details, and the whole checklist for one job (`plan` in `--json`). Rescue runs turn on Codex's `update_plan` tool for this, which Codex leaves off by default, unless your config sets `tools.update_plan.enabled = false`
 - `/codex:status` also lists the jobs running in other repositories and those another Claude session started in this one (`Also running:`), and counts the other repositories' jobs with a pointer to `--all-workspaces`

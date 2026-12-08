@@ -11,7 +11,7 @@ they already have.
 
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
-- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, `/codex:cancel`, and `/codex:clear` to delegate work, hand off sessions, and manage background jobs
+- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, `/codex:steer`, `/codex:cancel`, and `/codex:clear` to delegate work, hand off sessions, and manage background jobs
 
 ## Requirements
 
@@ -233,7 +233,7 @@ Examples:
 
 For a rescue run that could write files in a Git repository, the plugin compares the working tree before and after the run, so `Files changed by Codex:` also lists the files Codex changed with shell commands (a formatter, `sed`, a code generator), not only the ones it edited with its patch tool. Ignored files only show up when Codex edited them with its patch tool. The comparison covers the whole working tree, so edits someone else makes in the repository during the run show up too. `--diff` prints the patch of those changes. The plugin builds the snapshots in a temporary index, so your index, stash and branches stay as they are.
 
-A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status` and `/codex:cancel` look it up in the repository that recorded it.
+A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status`, `/codex:steer` and `/codex:cancel` look it up in the repository that recorded it.
 
 ### `/codex:cancel`
 
@@ -244,6 +244,17 @@ Examples:
 ```bash
 /codex:cancel
 /codex:cancel task-abc123
+```
+
+### `/codex:steer`
+
+Sends new instructions to a background rescue job while it runs, without starting over. Codex reads the message at its next step, keeps what it has done so far, and the job's log records the message. Without a job id it steers this session's only active job; a message to a job that already finished is refused.
+
+Examples:
+
+```bash
+/codex:steer also update the README
+/codex:steer task-abc123 leave the public API as it is
 ```
 
 ### `/codex:clear`
