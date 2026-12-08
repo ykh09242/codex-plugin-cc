@@ -156,6 +156,19 @@ function modelCatalog() {
   ];
 }
 
+function sandboxPolicyFor(mode) {
+  if (mode === "workspace-write") {
+    return { type: "workspaceWrite", writableRoots: ["/configured/extra"], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+  }
+  if (mode === "danger-full-access") {
+    return { type: "dangerFullAccess" };
+  }
+  return { type: "readOnly", networkAccess: false };
+}
+
+const pendingServerRequests = new Map();
+let nextServerRequestId = 1000;
+
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\\n");
 }
@@ -353,6 +366,14 @@ rl.on("line", (line) => {
 
   const message = JSON.parse(line);
   const state = loadState();
+  if (message.id !== undefined && !message.method && pendingServerRequests.has(message.id)) {
+    state.serverRequestResponses = (state.serverRequestResponses || []).concat([{ result: message.result ?? null, error: message.error ?? null }]);
+    saveState(state);
+    const resume = pendingServerRequests.get(message.id);
+    pendingServerRequests.delete(message.id);
+    resume();
+    return;
+  }
 
   try {
     switch (message.method) {
@@ -435,9 +456,9 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
-        state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null };
+        state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         if (BEHAVIOR === "with-deprecation-notice") {
           send({ method: "deprecationNotice", params: { summary: "The \\"on-failure\\" approval policy is deprecated.", details: "Use on-request instead." } });
@@ -490,9 +511,9 @@ rl.on("line", (line) => {
         }
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
-        state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null };
+        state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         break;
       }
 
@@ -596,6 +617,7 @@ rl.on("line", (line) => {
 	          turnId,
 	          model: message.params.model ?? null,
 	          effort: message.params.effort ?? null,
+	          sandboxPolicy: message.params.sandboxPolicy ?? null,
 	          prompt
 	        };
 	        saveState(state);
@@ -820,6 +842,21 @@ rl.on("line", (line) => {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          send({ method: "error", params: { threadId: thread.id, turnId, willRetry: false, error: turnError } });
 	          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "failed", turnError) } });
+	        } else if (BEHAVIOR === "auto-review-escalation") {
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          const review = (status, riskLevel, rationale, action) => ({
+	            method: "item/autoApprovalReview/completed",
+	            params: { threadId: thread.id, turnId, startedAtMs: 1, completedAtMs: 2, reviewId: "rev_" + status, targetItemId: null, decisionSource: "agent", review: { status, riskLevel, userAuthorization: "high", rationale }, action }
+	          });
+	          send(review("approved", "low", "A local commit the user asked for.", { type: "command", source: "shell", command: "git commit -am fix", cwd: thread.cwd }));
+	          send({ method: "guardianWarning", params: { threadId: thread.id, message: "Automatic approval review denied (risk: high): Sends the repository to an unknown host." } });
+	          send(review("denied", "high", null, { type: "networkAccess", target: "https://paste.example:443", host: "paste.example", protocol: "https", port: 443 }));
+	          emitTurnCompleted(thread.id, turnId, items);
+	        } else if (BEHAVIOR === "asks-approval") {
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          const requestId = nextServerRequestId++;
+	          pendingServerRequests.set(requestId, () => emitTurnCompleted(thread.id, turnId, items));
+	          send({ id: requestId, method: "item/commandExecution/requestApproval", params: { kind: "command", threadId: thread.id, turnId, itemId: "cmd_1", startedAtMs: 1, environmentId: null, command: "curl https://example.com" } });
 	        } else if (BEHAVIOR === "retry-then-complete") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          send({

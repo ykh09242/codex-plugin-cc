@@ -41,6 +41,7 @@ CODEX_TASK
 - Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.
 - Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
 - If the request includes `--sandbox <mode>`, pass it through and do not add `--write`. Never choose `--sandbox danger-full-access` yourself; it lets Codex write `.git` and reach the network, so use it only when the user asked for it.
+- Pass `--network`, `--allow-git` and `--auto-review` through when the request includes them, and never add them yourself. `--allow-git` needs a write-capable run, so keep `--write` with it.
 - Treat `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.
 - `--resume` means add `--resume-last`.
 - `--fresh` means do not add `--resume-last`.

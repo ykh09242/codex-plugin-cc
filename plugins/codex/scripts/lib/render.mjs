@@ -474,6 +474,22 @@ export function renderFileChanges(fileChanges) {
   return `${lines.join("\n")}\n`;
 }
 
+/** The "Auto-review decisions" footer: what Codex asked to do past its sandbox and the verdicts. */
+export function renderAutoReviews(autoReviews) {
+  if (!Array.isArray(autoReviews) || autoReviews.length === 0) {
+    return "";
+  }
+  const lines = ["", "Auto-review decisions:"];
+  for (const review of autoReviews) {
+    const risk = review?.riskLevel ? `, ${review.riskLevel} risk` : "";
+    lines.push(`- ${review?.status ?? "unknown"}${risk}: ${review?.action ?? "an action"}`);
+    if (review?.rationale) {
+      lines.push(`  ${review.rationale}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 /** The "Codex warnings" footer (retiring models, config problems), or "" when there are none. */
 export function renderCodexWarnings(warnings) {
   if (!Array.isArray(warnings) || warnings.length === 0) {
@@ -512,7 +528,7 @@ function withNewline(text) {
 
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
-  const footer = `${renderFileChanges(parsedResult?.fileChanges)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderFileChanges(parsedResult?.fileChanges)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -611,7 +627,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 

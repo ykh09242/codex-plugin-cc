@@ -121,6 +121,8 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(rescue, /`--model` and `--effort` are runtime-selection flags/i);
   assert.match(rescue, /--sandbox <read-only\|workspace-write\|danger-full-access>/);
   assert.match(rescue, /Never add `--sandbox danger-full-access` unless the user asked for it/i);
+  assert.match(rescue, /\[--network\] \[--allow-git\] \[--auto-review\]/);
+  assert.match(rescue, /never add them unless the user asked for that access/i);
   assert.match(rescue, /Leave `--effort` unset unless the user explicitly asks for a specific reasoning effort/i);
   assert.match(rescue, /pass the name the user gave unchanged/i);
   assert.match(rescue, /If the request includes `--resume`, do not ask whether to continue/i);
@@ -140,8 +142,10 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /Use exactly one `Bash` call/i);
   assert.match(agent, /task --write <<'CODEX_TASK'\n<task text>\nCODEX_TASK/);
   assert.match(agent, /Never choose `--sandbox danger-full-access` yourself/i);
+  assert.match(agent, /Pass `--network`, `--allow-git` and `--auto-review` through when the request includes them, and never add them yourself/i);
   assert.match(runtimeSkill, /quoted heredoc/i);
   assert.match(runtimeSkill, /Never add `--sandbox danger-full-access` on your own/i);
+  assert.match(runtimeSkill, /`--network`, `--allow-git` or `--auto-review`, pass them through to `task` unchanged\. Never add them on your own/i);
   assert.match(agent, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
   assert.match(agent, /Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
   assert.match(agent, /Leave `--effort` unset unless the user explicitly requests a specific reasoning effort/i);
