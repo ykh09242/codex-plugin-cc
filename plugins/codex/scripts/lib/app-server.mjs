@@ -46,11 +46,14 @@ const DEFAULT_CAPABILITIES = {
 
 // Notifications that carry a warning for the user, such as a model or setting Codex is retiring.
 // They can arrive outside any turn (on initialize or thread/start), so every client keeps them.
-const WARNING_NOTIFICATIONS = new Set(["deprecationNotice", "configWarning", "warning"]);
+const WARNING_NOTIFICATIONS = new Set(["deprecationNotice", "configWarning", "warning", "windows/worldWritableWarning"]);
 
 /** One line for a Codex warning notification, or null when it has no text. */
 export function describeCodexWarning(message) {
   const params = message?.params ?? {};
+  if (message?.method === "windows/worldWritableWarning") {
+    return describeWorldWritableWarning(params);
+  }
   const summary = String(params.summary ?? params.message ?? "").trim();
   if (!summary) {
     return null;
@@ -58,6 +61,22 @@ export function describeCodexWarning(message) {
   const details = String(params.details ?? "").trim();
   const where = typeof params.path === "string" && params.path ? ` (${params.path})` : "";
   return `${summary}${where}${details ? ` ${details}` : ""}`.replace(/\s+/g, " ");
+}
+
+/**
+ * Codex's Windows sandbox runs commands as a restricted user, which can still write wherever every
+ * user may: Codex names such folders it found (a sample, and how many more).
+ */
+function describeWorldWritableWarning(params) {
+  if (params.failedScan) {
+    return "Codex could not check for folders every Windows user can write, which sandboxed commands could still change.";
+  }
+  const paths = (Array.isArray(params.samplePaths) ? params.samplePaths : []).filter(Boolean);
+  if (paths.length === 0) {
+    return null;
+  }
+  const more = Number(params.extraCount) > 0 ? ` and ${params.extraCount} more` : "";
+  return `Every Windows user can write ${paths.join(", ")}${more}, so commands Codex sandboxes can still change them.`;
 }
 
 /**

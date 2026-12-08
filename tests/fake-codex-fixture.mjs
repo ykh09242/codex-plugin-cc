@@ -601,6 +601,9 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         checkPermissions(message, state);
+        if (BEHAVIOR === "world-writable") {
+          send({ method: "windows/worldWritableWarning", params: { samplePaths: ["C:\\\\Users\\\\Public", "C:\\\\tools"], extraCount: 3, failedScan: false } });
+        }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
         state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
@@ -720,6 +723,26 @@ rl.on("line", (line) => {
         saveState(state);
         const text = BEHAVIOR === "sample-tool-call" ? null : "Side answer: " + message.params.prompt;
         send({ id: message.id, result: { sourceTurnId: thread.lastTurnId, responseId: "resp_sample", text, inputTokens: 10, cachedInputTokens: 8, outputTokens: 4 } });
+        break;
+      }
+
+      case "windowsSandbox/readiness": {
+        const status = state.windowsSandbox || (BEHAVIOR === "windows-sandbox-update" ? "updateRequired" : "notConfigured");
+        send({ id: message.id, result: { status } });
+        break;
+      }
+
+      case "windowsSandbox/setupStart": {
+        state.windowsSandboxSetups = (state.windowsSandboxSetups || []).concat([{ mode: message.params.mode, cwd: message.params.cwd ?? null }]);
+        const success = BEHAVIOR !== "windows-sandbox-setup-fails";
+        if (success) {
+          state.windowsSandbox = "ready";
+        }
+        saveState(state);
+        send({ id: message.id, result: { started: true } });
+        setTimeout(() => {
+          send({ method: "windowsSandbox/setupCompleted", params: { mode: message.params.mode, success, error: success ? null : "the administrator prompt was declined" } });
+        }, 50);
         break;
       }
 

@@ -15,6 +15,9 @@ import type {
   ThreadSettingsUpdateResponse,
   TurnSettingsUpdateParams,
   TurnSettingsUpdateResponse,
+  WindowsSandboxReadinessResponse,
+  WindowsSandboxSetupStartParams,
+  WindowsSandboxSetupStartResponse,
   ThreadTurnsListParams,
   ThreadTurnsListResponse,
   ExternalAgentConfigImportResponse,
@@ -96,6 +99,8 @@ export interface AppServerMethodMap {
   "thread/sample": { params: ThreadSampleParams; result: ThreadSampleResponse };
   "thread/settings/update": { params: ThreadSettingsUpdateParams; result: ThreadSettingsUpdateResponse };
   "turn/settings/update": { params: TurnSettingsUpdateParams; result: TurnSettingsUpdateResponse };
+  "windowsSandbox/readiness": { params: undefined; result: WindowsSandboxReadinessResponse };
+  "windowsSandbox/setupStart": { params: WindowsSandboxSetupStartParams; result: WindowsSandboxSetupStartResponse };
   "thread/backgroundTerminals/list": { params: ThreadBackgroundTerminalsListParams; result: ThreadBackgroundTerminalsListResponse };
   "thread/backgroundTerminals/clean": { params: ThreadBackgroundTerminalsCleanParams; result: ThreadBackgroundTerminalsCleanResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };

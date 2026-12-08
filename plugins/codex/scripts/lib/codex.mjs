@@ -1940,6 +1940,57 @@ export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) 
   };
 }
 
+/**
+ * Whether Codex's Windows sandbox is set up (`windowsSandbox/readiness`): `{ status, detail }`,
+ * status "ready", "notConfigured" or "updateRequired", or null with the reason Codex gave none.
+ */
+async function readWindowsSandboxFromClient(client) {
+  try {
+    const response = await client.request("windowsSandbox/readiness", undefined);
+    return { status: typeof response?.status === "string" ? response.status : null, detail: null };
+  } catch (error) {
+    return { status: null, detail: readableCodexErrorMessage(error) };
+  }
+}
+
+// Within the 10 minutes Claude Code lets the setup command run (setup.md asks for them).
+const WINDOWS_SANDBOX_SETUP_TIMEOUT_MS = 9 * 60 * 1000;
+
+/**
+ * Has Codex set up its Windows sandbox (`windowsSandbox/setupStart`): "elevated" creates the
+ * sandbox's own users and rules and makes Windows ask for administrator approval, "unelevated"
+ * uses a restricted token of the current user. It runs in an app server of its own, which reports
+ * the outcome with `windowsSandbox/setupCompleted`. Returns `{ success, error, status }`, status
+ * being the readiness Codex reports afterwards.
+ */
+export async function setUpWindowsSandbox(cwd, { mode, timeoutMs = WINDOWS_SANDBOX_SETUP_TIMEOUT_MS }) {
+  const client = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+  let timer = null;
+  try {
+    const completed = new Promise((resolve) => {
+      client.setNotificationHandler((message) => {
+        if (message.method === "windowsSandbox/setupCompleted" && (message.params?.mode ?? mode) === mode) {
+          resolve(message.params);
+        }
+      });
+      timer = setTimeout(
+        () => resolve({ success: false, error: `Codex did not finish the setup within ${Math.round(timeoutMs / 60000)} minutes.` }),
+        timeoutMs
+      );
+    });
+    const started = await client.request("windowsSandbox/setupStart", { mode, cwd });
+    if (!started?.started) {
+      return { success: false, error: "Codex did not start the setup.", status: (await readWindowsSandboxFromClient(client)).status };
+    }
+    const outcome = await completed;
+    const readiness = await readWindowsSandboxFromClient(client);
+    return { success: Boolean(outcome?.success), error: outcome?.error ?? null, status: readiness.status };
+  } finally {
+    clearTimeout(timer);
+    await client.close().catch(() => {});
+  }
+}
+
 export async function getCodexAuthStatus(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
@@ -1965,7 +2016,8 @@ export async function getCodexAuthStatus(cwd, options = {}) {
     // These need no sign-in, so setup shows them while Codex still asks you to log in.
     const diagnostics = {
       ...(options.includeMcpServers ? { mcpServers: await readMcpServersFromClient(client, cwd) } : {}),
-      ...(options.includePermissionProfiles ? { permissionProfiles: await readPermissionProfilesFromClient(client, cwd) } : {})
+      ...(options.includePermissionProfiles ? { permissionProfiles: await readPermissionProfilesFromClient(client, cwd) } : {}),
+      ...(options.includeWindowsSandbox ? { windowsSandbox: await readWindowsSandboxFromClient(client) } : {})
     };
     if (!status.loggedIn) {
       return { ...status, ...diagnostics };
