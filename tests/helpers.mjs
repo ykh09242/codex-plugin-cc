@@ -15,15 +15,33 @@ export function writeExecutable(filePath, source) {
   fs.writeFileSync(filePath, source, { encoding: "utf8", mode: 0o755 });
 }
 
+// Never through a shell unless a test asks: the tests run node and git, which Windows finds as .exe
+// files on PATH, and cmd.exe would split arguments with spaces ("git commit -m 'two words'") and
+// read ^, <, > and & in them.
 export function run(command, args, options = {}) {
   return spawnSync(command, args, {
     cwd: options.cwd,
     env: options.env,
     encoding: "utf8",
     input: options.input,
-    shell: options.shell ?? (process.platform === "win32" && !path.isAbsolute(command)),
+    shell: options.shell ?? false,
     windowsHide: true
   });
+}
+
+/**
+ * The environment with PATH set to `value`. Windows spells the variable Path and treats names
+ * case-insensitively, so a copied environment that adds PATH would carry two of them.
+ */
+export function withPath(env, value) {
+  const next = {};
+  for (const [key, entry] of Object.entries(env)) {
+    if (key.toUpperCase() !== "PATH") {
+      next[key] = entry;
+    }
+  }
+  next.PATH = value;
+  return next;
 }
 
 export function initGitRepo(cwd) {

@@ -258,12 +258,16 @@ function collectTouchedFiles(fileChanges) {
   return [...paths];
 }
 
+/**
+ * A changed file's path relative to cwd when inside it, with forward slashes as git writes them,
+ * so Codex's list and the working tree's agree on Windows too.
+ */
 function displayPath(filePath, cwd) {
   if (!cwd || !path.isAbsolute(filePath)) {
     return filePath;
   }
   const relative = path.relative(cwd, filePath);
-  return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : filePath;
+  return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative.split(path.sep).join("/") : filePath;
 }
 
 /**

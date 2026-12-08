@@ -40,8 +40,10 @@ test("a rescue run stops the background processes Codex left running", () => {
   const result = run("node", [SCRIPT, "task", "--write", "--json", "start the dev server and check the page"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
+  // Codex runs in the repository's root as git reports it (forward slashes on Windows too).
+  const root = run("git", ["rev-parse", "--show-toplevel"], { cwd: repo }).stdout.trim();
   assert.deepEqual(payload.backgroundProcesses, {
-    stopped: [{ command: "npm run dev", processId: "4242", cwd: fs.realpathSync(repo) }],
+    stopped: [{ command: "npm run dev", processId: "4242", cwd: root }],
     running: []
   });
   assert.deepEqual(readFakeState().backgroundCleaned, [payload.threadId]);

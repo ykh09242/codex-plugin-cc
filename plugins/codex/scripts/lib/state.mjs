@@ -19,6 +19,7 @@ const LOCK_WAIT_MS = 5000;
 const LOCK_RETRY_MS = 15;
 const LOCK_STALE_MS = 30000;
 const RENAME_RETRIES = 5;
+const LOCK_BUSY_CODES = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
 const MAX_STOP_GATE_SESSIONS = 20;
 export const DEFAULT_STOP_REVIEW_MAX_BLOCKS = 3;
 
@@ -86,7 +87,9 @@ function acquireLock(lockPath) {
       }
       return true;
     } catch (error) {
-      if (error?.code !== "EEXIST") {
+      // Windows refuses to create the lock file while the last holder's delete is still pending
+      // (EPERM), which means the lock is about to be free, not that locking cannot work.
+      if (!LOCK_BUSY_CODES.has(error?.code)) {
         return false;
       }
     }
