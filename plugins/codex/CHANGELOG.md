@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
 - `/codex:steer --edit <number> <message>` rewrites a message queued on a running rescue job before Codex starts it (`thread/queue/update`), and `/codex:steer --send-now <number|all>` sends queued messages into the turn that is running, the way `/codex:steer` sends a message, and takes them off the queue, since Codex starts a queued message as a turn of its own only on an idle thread. The job's log records both, the shared broker lets the edit through while the job streams, and the job no longer waits for a turn a sent message will not start
 - `/codex:setup` lists the hooks Codex loads for the folder (`hooks/list`): what each one runs, where it comes from, and whether Codex runs it, is disabled, or skips it because it has not been reviewed or changed since it was trusted, which rescue runs cannot ask about; a next step says to review them with `/hooks` in `codex`, and problems in a hooks file are listed. Setup also shows the Codex features the plugin depends on (`experimentalFeature/list`): `goals`, `hooks` and `step_model_switching`, which decides whether `/codex:steer --model/--effort/--speed` changes the running turn, plus the features your config changes from Codex's defaults (`hooks` and `features` in `--json`)
