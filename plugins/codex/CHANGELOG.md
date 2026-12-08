@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `/codex:rescue --network` turns on network access and keeps the rest of the sandbox, `--allow-git` lets Codex write the repository's `.git` (worktrees included) so it can commit with the network still off, and `--auto-review` lets Codex's reviewer agent approve or deny Codex's requests to go past its sandbox; results list the reviewer's decisions under `Auto-review decisions:` (`autoReviews` in `--json`)
+- Approval requests, MCP forms and questions Codex sends during a run are declined the way a person would decline them, instead of being answered with an "unsupported request" error
 - `/codex:review --model <model>` now reviews with that model even when your Codex config sets `review_model`; the built-in reviewer used to read only `review_model` and quietly ignore `--model`
 - Check `--model` and `--effort` against the models Codex offers before a run starts, so a misspelled model or an effort the model does not take stops at once with the valid choices; `/codex:setup --review-gate-model/--review-gate-effort` are checked the same way. The check only applies to OpenAI's provider: with another `model_provider` (a local server, a gateway, Bedrock) model names pass through unchecked
 - `/codex:setup` lists the models Codex offers with the reasoning efforts each takes, and warns when your config's `model` or `review_model`, or the review gate's model, is unavailable or being retired

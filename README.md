@@ -142,7 +142,7 @@ Use it when you want Codex to:
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 
-It supports `--background`, `--wait`, `--resume`, and `--fresh`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, `--sandbox`, `--network`, `--allow-git` and `--auto-review`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
 Examples:
 
@@ -153,6 +153,9 @@ Examples:
 /codex:rescue --model gpt-6.2-astra --effort high trace the flaky integration test across services
 /codex:rescue --model gpt-6-luna fix the typo in the error message
 /codex:rescue --background investigate the regression
+/codex:rescue --network update the lockfile and run the tests
+/codex:rescue --allow-git commit the fix on a new branch
+/codex:rescue --auto-review fix the build and commit it
 /codex:rescue --sandbox danger-full-access commit the fix and push the branch
 ```
 
@@ -169,7 +172,12 @@ Ask Codex to redesign the database connection to be more resilient.
 - when Codex is retiring the model a run uses, or reports a deprecated or broken setting, the result ends with a `Codex warnings:` list.
 - the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo
-- rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off, so a task that has to commit, fetch or install needs `danger-full-access`, which drops those protections. Use it only when you trust the task.
+- rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off. Instead of dropping every protection with `danger-full-access`, you can open just what the task needs:
+  - `--network` turns the network on and keeps the rest of the sandbox, for a task that has to install packages or fetch something.
+  - `--allow-git` lets Codex write the repository's `.git` (in a worktree, its own git folder and the shared one), so it can commit, with the network still off. Git hooks live there too and run outside the sandbox later, so use it only for tasks you trust.
+  - `--auto-review` lets Codex ask to go past its sandbox (a command that needs the network or `.git`, a file outside the workspace), and Codex's reviewer agent approves or denies each request instead of you. The result ends with an `Auto-review decisions:` list of what was asked, the verdict, its risk level and the reason. Reviews use your Codex usage too.
+  - `danger-full-access` still lifts every restriction; it cannot be combined with these flags.
+- when Codex asks for an approval or a form in the middle of a run (without `--auto-review`), the plugin declines it, the way you would by pressing "no", and Codex carries on.
 - when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). It covers edits Codex makes through its edit tool. Files changed by shell commands it runs are not listed, so check `git status` for the full picture.
 
 ### `/codex:transfer`

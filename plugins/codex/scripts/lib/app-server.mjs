@@ -43,7 +43,7 @@ const DEFAULT_CAPABILITIES = {
 
 // Notifications that carry a warning for the user, such as a model or setting Codex is retiring.
 // They can arrive outside any turn (on initialize or thread/start), so every client keeps them.
-const WARNING_NOTIFICATIONS = new Set(["deprecationNotice", "configWarning", "warning", "guardianWarning"]);
+const WARNING_NOTIFICATIONS = new Set(["deprecationNotice", "configWarning", "warning"]);
 
 /** One line for a Codex warning notification, or null when it has no text. */
 export function describeCodexWarning(message) {
@@ -55,6 +55,31 @@ export function describeCodexWarning(message) {
   const details = String(params.details ?? "").trim();
   const where = typeof params.path === "string" && params.path ? ` (${params.path})` : "";
   return `${summary}${where}${details ? ` ${details}` : ""}`.replace(/\s+/g, " ");
+}
+
+/**
+ * The answer that turns down a request Codex sends for a person to answer (an approval, an MCP
+ * form, a question). Nobody can answer one in the middle of a plugin run, so the plugin declines
+ * it the way a person would, and Codex carries on, instead of failing the request outright.
+ * Returns null for requests that are not questions for a person.
+ */
+export function declineServerRequest(method) {
+  switch (method) {
+    case "item/commandExecution/requestApproval":
+    case "item/fileChange/requestApproval":
+      return { decision: "decline" };
+    case "item/permissions/requestApproval":
+      return { permissions: {}, scope: "turn" };
+    case "mcpServer/elicitation/request":
+      return { action: "decline", content: null, _meta: null };
+    case "item/tool/requestUserInput":
+      return { answers: {} };
+    case "applyPatchApproval":
+    case "execCommandApproval":
+      return { decision: { denied: { rejection: "Nobody can approve this during a Codex plugin run." } } };
+    default:
+      return null;
+  }
 }
 
 function buildJsonRpcError(code, message, data) {
@@ -85,6 +110,8 @@ class AppServerClientBase {
     this.transport = "unknown";
     /** @type {string[]} */
     this.warnings = [];
+    /** @type {string[]} */
+    this.declinedRequests = [];
 
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
@@ -179,6 +206,12 @@ class AppServerClientBase {
   }
 
   handleServerRequest(message) {
+    const result = declineServerRequest(message.method);
+    if (result) {
+      this.declinedRequests.push(message.method);
+      this.sendMessage({ id: message.id, result });
+      return;
+    }
     this.sendMessage({
       id: message.id,
       error: buildJsonRpcError(-32601, `Unsupported server request: ${message.method}`)

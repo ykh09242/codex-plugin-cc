@@ -33,8 +33,11 @@
  *   commandExecutions: ThreadItem[],
  *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
+ *   autoReviews: AutoReviewDecision[],
+ *   guardianMessages: string[],
  *   onProgress: ProgressReporter | null
  * }} TurnCaptureState
+ * @typedef {{ status: string, riskLevel: string | null, action: string, rationale: string | null }} AutoReviewDecision
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -67,6 +70,7 @@ function buildThreadParams(cwd, options = {}) {
     cwd,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
+    ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
     sandbox: options.sandbox ?? "read-only",
     serviceName: SERVICE_NAME,
     ephemeral: options.ephemeral ?? true,
@@ -81,8 +85,44 @@ function buildResumeParams(threadId, cwd, options = {}) {
     cwd,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
+    ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
     sandbox: options.sandbox ?? "read-only"
   };
+}
+
+/**
+ * The sandbox policy for a turn that needs more than its sandbox mode gives: network access, or
+ * extra writable folders (such as the repository's git directory, which workspace-write keeps
+ * read-only). Starts from the policy the thread resolved, so the user's own
+ * `[sandbox_workspace_write]` settings stay. Returns null when nothing has to change.
+ */
+export function buildSandboxOverride(threadSandbox, { network = false, writableRoots = [] } = {}) {
+  if (!network && writableRoots.length === 0) {
+    return null;
+  }
+  const type = threadSandbox?.type;
+  if (type === "workspaceWrite") {
+    const roots = [...(Array.isArray(threadSandbox.writableRoots) ? threadSandbox.writableRoots : [])];
+    for (const root of writableRoots) {
+      if (!roots.includes(root)) {
+        roots.push(root);
+      }
+    }
+    return {
+      type: "workspaceWrite",
+      writableRoots: roots,
+      networkAccess: Boolean(threadSandbox.networkAccess) || network,
+      excludeTmpdirEnvVar: Boolean(threadSandbox.excludeTmpdirEnvVar),
+      excludeSlashTmp: Boolean(threadSandbox.excludeSlashTmp)
+    };
+  }
+  if (type === "readOnly" && writableRoots.length === 0) {
+    return { type: "readOnly", networkAccess: true };
+  }
+  if (type === "dangerFullAccess") {
+    return null;
+  }
+  throw new Error(`Codex resolved a ${type ?? "unknown"} sandbox, which cannot take the requested access.`);
 }
 
 /** @returns {UserInput[]} */
@@ -432,8 +472,48 @@ function createTurnCaptureState(threadId, options = {}) {
     commandExecutions: [],
     tokenUsageByThread: new Map(),
     modelReroute: null,
+    autoReviews: [],
+    guardianMessages: [],
     onProgress: options.onProgress ?? null
   };
+}
+
+function describeAutoReviewAction(action) {
+  switch (action?.type) {
+    case "command":
+      return action.command ?? "a command";
+    case "execve":
+      return [action.program, ...(action.argv ?? []).slice(1)].filter(Boolean).join(" ") || "a command";
+    case "writeStdin":
+      return "input to a running command";
+    case "applyPatch":
+      return `edit ${(action.files ?? []).join(", ") || "files"}`;
+    case "networkAccess":
+      return `network access to ${action.host ?? action.target ?? "a host"}${action.port ? `:${action.port}` : ""}`;
+    case "mcpToolCall":
+      return `${action.server ?? "MCP"} tool ${action.toolTitle ?? action.toolName ?? ""}`.trim();
+    case "requestPermissions":
+      return `extra permissions${action.reason ? ` (${action.reason})` : ""}`;
+    default:
+      return "an action";
+  }
+}
+
+function recordAutoReview(state, params) {
+  const review = params?.review ?? {};
+  const decision = {
+    status: review.status ?? "unknown",
+    riskLevel: review.riskLevel ?? null,
+    action: describeAutoReviewAction(params?.action),
+    rationale: review.rationale ?? state.guardianMessages.at(-1) ?? null
+  };
+  state.autoReviews.push(decision);
+  emitLogEvent(state.onProgress, {
+    message: `Auto-review ${decision.status}${decision.riskLevel ? ` (${decision.riskLevel} risk)` : ""}: ${shorten(decision.action, 96)}`,
+    stderrMessage: null,
+    logTitle: "Auto-review decision",
+    logBody: [decision.action, decision.rationale].filter(Boolean).join("\n")
+  });
 }
 
 const TOKEN_USAGE_FIELDS = [
@@ -704,6 +784,14 @@ function applyTurnNotification(state, message) {
           { model: message.params.toModel ?? null }
         );
       }
+      break;
+    case "guardianWarning":
+      if (message.params?.message) {
+        state.guardianMessages.push(message.params.message);
+      }
+      break;
+    case "item/autoApprovalReview/completed":
+      recordAutoReview(state, message.params);
       break;
     case "error": {
       const detail = shorten(readableCodexErrorMessage(message.params.error), 160);
@@ -1583,12 +1671,16 @@ export async function runAppServerTurn(cwd, options = {}) {
       emitProgress(options.onProgress, `Warning: ${warning}`);
     }
     let threadResponse;
+    // Auto-review lets Codex ask to go past its sandbox (network, .git, outside the workspace); a
+    // reviewer agent approves or denies each request, since nobody can answer one mid-run here.
+    const approvalOptions = options.autoReview ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" } : {};
 
     if (options.resumeThreadId) {
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
       threadResponse = await resumeThread(client, options.resumeThreadId, cwd, {
         model: options.model,
         sandbox: options.sandbox,
+        ...approvalOptions,
         ephemeral: false
       });
     } else {
@@ -1596,6 +1688,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadResponse = await startThread(client, cwd, {
         model: options.model,
         sandbox: options.sandbox,
+        ...approvalOptions,
         ephemeral: options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null
       });
@@ -1616,6 +1709,10 @@ export async function runAppServerTurn(cwd, options = {}) {
     if (!prompt) {
       throw new Error("A prompt is required for this Codex run.");
     }
+    const sandboxPolicy = buildSandboxOverride(threadResponse.sandbox, {
+      network: Boolean(options.network),
+      writableRoots: options.writableRoots ?? []
+    });
 
     const turnState = await captureTurn(
       client,
@@ -1626,6 +1723,7 @@ export async function runAppServerTurn(cwd, options = {}) {
           input: buildTurnInput(prompt),
           model: options.model ?? null,
           effort: options.effort ?? null,
+          ...(sandboxPolicy ? { sandboxPolicy } : {}),
           outputSchema: options.outputSchema ?? null
         }),
       { onProgress: options.onProgress }
@@ -1639,6 +1737,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       effort,
       tokenUsage: summarizeTokenUsage(turnState),
       warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
+      autoReviews: turnState.autoReviews,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,

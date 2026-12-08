@@ -29,7 +29,7 @@ import {
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
-import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
+import { collectReviewContext, ensureGitRepository, getGitDirectories, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
@@ -100,7 +100,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>] [--network] [--allow-git] [--auto-review] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -169,6 +169,29 @@ function resolveTaskSandbox({ write = false, sandbox = null } = {}) {
     throw new Error("--write lets Codex edit files, which --sandbox read-only does not allow. Drop one of them.");
   }
   return normalized;
+}
+
+/**
+ * Checks the access flags that widen a task's sandbox: --network (network access), --allow-git
+ * (write the repository's .git, to commit) and --auto-review (let a reviewer agent approve
+ * Codex's requests to go further). Returns them as booleans.
+ */
+function resolveTaskAccess(sandbox, options) {
+  const access = {
+    network: Boolean(options.network),
+    allowGit: Boolean(options["allow-git"]),
+    autoReview: Boolean(options["auto-review"])
+  };
+  const requested = Object.entries({ "--network": access.network, "--allow-git": access.allowGit, "--auto-review": access.autoReview })
+    .filter(([, on]) => on)
+    .map(([flag]) => flag);
+  if (sandbox === "danger-full-access" && requested.length > 0) {
+    throw new Error(`--sandbox danger-full-access already lifts every restriction, so ${requested.join(" and ")} would change nothing. Drop one of them.`);
+  }
+  if (sandbox === "read-only" && access.allowGit) {
+    throw new Error("--allow-git lets Codex write the repository's .git, which a read-only run cannot. Add --write or drop --allow-git.");
+  }
+  return access;
 }
 
 function normalizeArgv(argv) {
@@ -699,12 +722,16 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  const access = request.access ?? {};
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
     defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
     model: request.model,
     effort: request.effort,
+    network: Boolean(access.network),
+    writableRoots: access.allowGit ? getGitDirectories(workspaceRoot) : [],
+    autoReview: Boolean(access.autoReview),
     sandbox: request.sandbox ?? resolveTaskSandbox({ write: request.write }),
     onProgress: request.onProgress,
     persistThread: true,
@@ -720,6 +747,7 @@ async function executeTaskRun(request) {
       failureMessage,
       reasoningSummary: result.reasoningSummary,
       fileChanges: result.fileChangeList,
+      autoReviews: result.autoReviews,
       warnings: result.warnings
     },
     {
@@ -735,6 +763,7 @@ async function executeTaskRun(request) {
     rawOutput,
     touchedFiles: result.touchedFiles,
     fileChanges: result.fileChangeList,
+    autoReviews: result.autoReviews ?? [],
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary
   };
@@ -791,7 +820,10 @@ function getJobKindLabel(kind, jobClass) {
   return jobClass === "review" ? "review" : "rescue";
 }
 
-function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false, sandbox = null }) {
+function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summary, write = false, sandbox = null, access = {} }) {
+  const grants = Object.entries(access ?? {})
+    .filter(([, on]) => on)
+    .map(([name]) => name);
   return createJobRecord({
     id: generateJobId(prefix),
     kind,
@@ -801,7 +833,8 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
     jobClass,
     summary,
     write,
-    ...(sandbox ? { sandbox } : {})
+    ...(sandbox ? { sandbox } : {}),
+    ...(grants.length > 0 ? { access: grants } : {})
   });
 }
 
@@ -817,7 +850,7 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox) {
+function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}) {
   return createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -826,11 +859,12 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox) {
     jobClass: "task",
     summary: taskMetadata.summary,
     write,
-    sandbox
+    sandbox,
+    access
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, resumeLast, jobId }) {
   return {
     cwd,
     model,
@@ -838,6 +872,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, resumeLa
     prompt,
     write,
     sandbox,
+    ...(access ? { access } : {}),
     resumeLast,
     jobId
   };
@@ -1007,7 +1042,7 @@ async function handleReview(argv) {
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"]
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "network", "allow-git", "auto-review"]
   });
   warnAboutUnknownOptions(unknownOptions, "prompt text");
 
@@ -1024,6 +1059,7 @@ async function handleTask(argv) {
   }
   const sandbox = resolveTaskSandbox({ write: Boolean(options.write), sandbox: options.sandbox ?? null });
   const write = sandbox !== "read-only";
+  const access = resolveTaskAccess(sandbox, options);
   const taskMetadata = buildTaskRunMetadata({
     prompt,
     resumeLast
@@ -1033,7 +1069,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access);
     const request = buildTaskRequest({
       cwd,
       model,
@@ -1041,6 +1077,7 @@ async function handleTask(argv) {
       prompt,
       write,
       sandbox,
+      access,
       resumeLast,
       jobId: job.id
     });
@@ -1049,7 +1086,7 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access);
   await runForegroundCommand(
     job,
     (progress) =>
@@ -1060,6 +1097,7 @@ async function handleTask(argv) {
         prompt,
         write,
         sandbox,
+        access,
         resumeLast,
         jobId: job.id,
         onProgress: progress

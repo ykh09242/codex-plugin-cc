@@ -100,6 +100,26 @@ export function ensureGitRepository(cwd) {
   return result.stdout.trim();
 }
 
+/**
+ * The repository's git directories (for a worktree, its own and the shared one), as absolute
+ * paths. Codex's workspace-write sandbox keeps them read-only, so a run that has to commit needs
+ * them as extra writable roots.
+ */
+export function getGitDirectories(cwd) {
+  const result = git(cwd, ["rev-parse", "--absolute-git-dir", "--git-common-dir"]);
+  if (result.status !== 0) {
+    throw new Error("--allow-git needs a Git repository.");
+  }
+  const [gitDir, commonDir] = result.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return [...new Set([gitDir, commonDir && path.resolve(cwd, commonDir)].filter(Boolean))].map((dir) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  });
+}
+
 export function getRepoRoot(cwd) {
   return gitChecked(cwd, ["rev-parse", "--show-toplevel"]).stdout.trim();
 }
