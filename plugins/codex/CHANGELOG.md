@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1
 
 - On Windows with Node 24 or later, `/codex:setup` and Codex runs no longer print `[DEP0190] DeprecationWarning: Passing args to a child process with shell option true`. The commands that run through a shell there (`codex`, `npm`, `node`; npm installs `codex` as a `.cmd` shim, which Node starts only through a shell) now get one command line the plugin joins itself, from plain words only, so nothing in it can be read as shell syntax
 
