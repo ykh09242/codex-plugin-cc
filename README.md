@@ -198,7 +198,7 @@ The plugin's existing `SessionStart` hook supplies the current transcript path a
 ### `/codex:status`
 
 Shows running and recent Codex jobs for the current repository.
-Job records are kept per repository (per worktree). `--all-workspaces` lists the jobs of every repository the plugin has run in, including folders that no longer exist.
+Job records are kept per repository (per worktree). Below this repository's jobs, an `Also running:` table lists the jobs running in other repositories and the ones another Claude session started in this repository, and a line counts the other repositories' jobs. `--all-workspaces` lists the jobs of every repository the plugin has run in, including folders that no longer exist.
 
 Examples:
 

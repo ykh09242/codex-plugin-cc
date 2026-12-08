@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:status` also lists the jobs running in other repositories and those another Claude session started in this one (`Also running:`), and counts the other repositories' jobs with a pointer to `--all-workspaces`
 - `/codex:rescue --network` turns on network access and keeps the rest of the sandbox, `--allow-git` lets Codex write the repository's `.git` (worktrees included) so it can commit with the network still off, and `--auto-review` lets Codex's reviewer agent approve or deny Codex's requests to go past its sandbox; results list the reviewer's decisions under `Auto-review decisions:` (`autoReviews` in `--json`)
 - Approval requests, MCP forms and questions Codex sends during a run are declined the way a person would decline them, instead of being answered with an "unsupported request" error
 - `/codex:review --model <model>` now reviews with that model even when your Codex config sets `review_model`; the built-in reviewer used to read only `review_model` and quietly ignore `--model`

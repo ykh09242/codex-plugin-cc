@@ -537,6 +537,34 @@ export function renderTaskResult(parsedResult, meta) {
   return `${message}\n${footer}`;
 }
 
+function workspaceName(workspaceRoot) {
+  return String(workspaceRoot ?? "").split(/[\\/]/).filter(Boolean).pop() ?? workspaceRoot;
+}
+
+/** Jobs running outside this view (other repositories, other sessions), and where to see the rest. */
+function appendElsewhereSection(lines, elsewhere) {
+  if (!elsewhere) {
+    return;
+  }
+  if (elsewhere.active.length > 0) {
+    lines.push("Also running:");
+    lines.push("| Where | Job | Kind | Status | Elapsed | Summary |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const job of elsewhere.active) {
+      const where = job.otherSession ? "this repository (another session)" : workspaceName(job.workspaceRoot);
+      lines.push(
+        `| ${escapeMarkdownCell(where)} | ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} |`
+      );
+    }
+    lines.push("Each job id works here too: `/codex:status <job-id>`, `/codex:result <job-id>`, `/codex:cancel <job-id>`.", "");
+  }
+  if (elsewhere.otherWorkspaceCount > 0) {
+    const repositories =
+      elsewhere.otherWorkspaceCount === 1 ? "1 other repository has" : `${elsewhere.otherWorkspaceCount} other repositories have`;
+    lines.push(`${repositories} ${pluralize(elsewhere.otherJobCount, "Codex job")}: \`/codex:status --all-workspaces\` lists them.`, "");
+  }
+}
+
 export function renderStatusReport(report) {
   const lines = [
     "# Codex Status",
@@ -580,6 +608,8 @@ export function renderStatusReport(report) {
   } else if (report.running.length === 0 && !report.latestFinished) {
     lines.push("No jobs recorded yet.", "");
   }
+
+  appendElsewhereSection(lines, report.elsewhere);
 
   if (report.needsReview) {
     lines.push("The stop-time review gate is enabled.");

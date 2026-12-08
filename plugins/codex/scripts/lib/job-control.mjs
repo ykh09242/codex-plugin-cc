@@ -325,8 +325,43 @@ export function buildStatusSnapshot(cwd, options = {}) {
     running,
     latestFinished,
     recent,
+    ...(options.includeElsewhere ? { elsewhere: buildElsewhereSnapshot(cwd, options) } : {}),
     needsReview: Boolean(config.stopReviewGate)
   };
+}
+
+/**
+ * The queued and running jobs the status view of this repository leaves out: those of other
+ * repositories, and those another Claude session started in this one. Also counts the other
+ * repositories' jobs, so the view can point at `--all-workspaces`.
+ */
+export function buildElsewhereSnapshot(cwd, options = {}) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const currentStateDir = resolveStateDir(workspaceRoot);
+  const sessionId = getCurrentSessionId(options);
+  const active = [];
+  let otherWorkspaceCount = 0;
+  let otherJobCount = 0;
+  for (const workspace of listKnownWorkspaces()) {
+    const isCurrent = workspace.stateDir === currentStateDir;
+    // This repository's jobs were just reconciled for the main view.
+    const jobs = isCurrent ? listJobs(workspaceRoot) : reconcileStaleJobs(workspace.workspaceRoot);
+    if (!isCurrent && jobs.length > 0) {
+      otherWorkspaceCount += 1;
+      otherJobCount += jobs.length;
+    }
+    for (const job of jobs) {
+      if (!isActiveStatus(job.status) || (isCurrent && (!sessionId || job.sessionId === sessionId))) {
+        continue;
+      }
+      active.push({
+        ...enrichJob(job, { maxProgressLines: 0 }),
+        workspaceRoot: workspace.workspaceRoot,
+        otherSession: isCurrent
+      });
+    }
+  }
+  return { active: sortJobsNewestFirst(active), otherWorkspaceCount, otherJobCount };
 }
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
