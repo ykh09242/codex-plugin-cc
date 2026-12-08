@@ -49,7 +49,7 @@ function send(socket, message) {
 }
 
 // Requests that act on another client's running turn: stopping it, adding to it, queueing a
-// message for after it (and listing or removing those messages), pausing the goal that keeps starting new turns, stopping the background
+// message for after it (and listing, editing or removing those messages), pausing the goal that keeps starting new turns, stopping the background
 // processes it started, asking it a side question that stays out of its thread, or changing its
 // model, effort or speed (with the model catalog and config reads that check such a change).
 const TURN_CONTROL_METHODS = new Set([
@@ -57,6 +57,7 @@ const TURN_CONTROL_METHODS = new Set([
   "turn/steer",
   "thread/queue/add",
   "thread/queue/list",
+  "thread/queue/update",
   "thread/queue/delete",
   "thread/goal/clear",
   "thread/backgroundTerminals/clean",

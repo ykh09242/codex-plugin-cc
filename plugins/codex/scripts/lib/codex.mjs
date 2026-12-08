@@ -2307,10 +2307,16 @@ function queuedSubmissionText(submission) {
 
 /**
  * The follow-up messages queued on a running job's thread (`thread/queue/list`), in the order Codex
- * starts them, and with `drop` ("all", a 1-based position in that list, or a queued id) removes
- * those first (`thread/queue/delete`). Returns `{ ok, detail, queued: [{ id, text }], dropped }`.
+ * starts them. Before listing, it can act on some of them, named as "all", a 1-based position in
+ * that list, or a queued id:
+ * - `drop` removes them (`thread/queue/delete`)
+ * - `edit: { target, message }` replaces one's text (`thread/queue/update`)
+ * - `sendNow` sends them into the turn that is running, in order, the way `/codex:steer` sends a
+ *   message (`turn/steer`), and then takes them off the queue. Codex only starts a queued message
+ *   as a turn of its own when the thread is idle (`thread/queue/start` refuses while a turn runs).
+ * Returns `{ ok, detail, queued: [{ id, text }], dropped, edited, sent }`.
  */
-export async function manageQueuedFollowUps(cwd, { threadId, drop = null }) {
+export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit = null, sendNow = null }) {
   if (!threadId) {
     return { ok: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
@@ -2321,33 +2327,71 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null }) {
   let client = null;
   try {
     client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    const inputs = new Map();
     const list = async () =>
-      (await listAllPages(client, "thread/queue/list", { threadId })).map((submission) => ({
-        id: submission.id,
-        text: queuedSubmissionText(submission)
-      }));
+      (await listAllPages(client, "thread/queue/list", { threadId })).map((submission) => {
+        inputs.set(submission.id, submission.input ?? []);
+        return { id: submission.id, text: queuedSubmissionText(submission) };
+      });
     let queued = await list();
     const dropped = [];
-    if (drop !== null) {
-      const targets = pickQueuedFollowUps(queued, drop);
+    const sent = [];
+    let edited = null;
+    const target = drop ?? edit?.target ?? sendNow;
+    if (target !== null && target !== undefined) {
+      const targets = pickQueuedFollowUps(queued, target);
       if (targets.error) {
-        return { ok: false, detail: targets.error, queued, dropped };
+        return { ok: false, detail: targets.error, queued, dropped, edited, sent };
       }
-      for (const entry of targets.entries) {
-        const response = await client.request("thread/queue/delete", { threadId, queuedSubmissionId: entry.id });
-        if (response?.deleted) {
-          dropped.push(entry);
+      if (edit) {
+        if (targets.entries.length !== 1) {
+          return { ok: false, detail: "--edit changes one queued message; give its number", queued, dropped, edited, sent };
+        }
+        const response = await client.request("thread/queue/update", {
+          threadId,
+          queuedSubmissionId: targets.entries[0].id,
+          input: buildTurnInput(edit.message)
+        });
+        edited = {
+          id: targets.entries[0].id,
+          previous: targets.entries[0].text,
+          text: response?.queuedSubmission ? queuedSubmissionText(response.queuedSubmission) : edit.message
+        };
+      } else if (sendNow !== null) {
+        const runningTurnId = await readRunningTurnId(client, threadId);
+        if (!runningTurnId) {
+          return {
+            ok: false,
+            detail: "Codex is between turns, so there is no turn to send it into; it starts the queued messages on its own, in order",
+            queued,
+            dropped,
+            edited,
+            sent
+          };
+        }
+        for (const entry of targets.entries) {
+          await client.request("turn/steer", { threadId, expectedTurnId: runningTurnId, input: inputs.get(entry.id) ?? buildTurnInput(entry.text) });
+          const response = await client.request("thread/queue/delete", { threadId, queuedSubmissionId: entry.id });
+          // Not deleted: the turn ended meanwhile and Codex already started the message as its own turn.
+          sent.push({ ...entry, alsoStartedAsTurn: !response?.deleted });
+        }
+      } else {
+        for (const entry of targets.entries) {
+          const response = await client.request("thread/queue/delete", { threadId, queuedSubmissionId: entry.id });
+          if (response?.deleted) {
+            dropped.push(entry);
+          }
         }
       }
       queued = await list();
     }
-    return { ok: true, detail: null, queued, dropped };
+    return { ok: true, detail: null, queued, dropped, edited, sent };
   } catch (error) {
     if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
       return {
         ok: false,
         detail:
-          "the shared Codex runtime is busy with another request; try again in a moment. A runtime started before the plugin was updated only lists its queue after a new Claude Code session starts."
+          "the shared Codex runtime is busy with another request; try again in a moment. A runtime started before the plugin was updated only manages its queue this way after a new Claude Code session starts."
       };
     }
     return { ok: false, detail: readableCodexErrorMessage(error) };

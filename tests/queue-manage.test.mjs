@@ -60,7 +60,7 @@ test("steer --queued lists a job's queued messages and --unqueue takes them off 
   assert.equal(listed.status, 0, listed.stderr);
   assert.match(
     listed.stdout,
-    new RegExp(`Queued for ${jobId}, in the order Codex starts them as new turns:\\n1\\. update the docs\\n2\\. add a changelog entry\\n3\\. run the linter\\n\\nRemove one with /codex:steer ${jobId} --unqueue <number>, or all of them with --unqueue all\\.`)
+    new RegExp(`Queued for ${jobId}, in the order Codex starts them as new turns:\\n1\\. update the docs\\n2\\. add a changelog entry\\n3\\. run the linter\\n\\nRemove one with /codex:steer ${jobId} --unqueue <number> \\(or all with --unqueue all\\), change one with --edit <number> <message>, or send one into the running turn now with --send-now <number>\\.`)
   );
 
   const dropped = JSON.parse(run("node", [SCRIPT, "steer", "--unqueue", "2", "--json"], { cwd: repo, env }).stdout);
@@ -119,11 +119,88 @@ test("steer --unqueue all empties the queue, and the queue flags stand alone", a
 
   const mixed = run("node", [SCRIPT, "steer", "--queued", "also", "this"], { cwd: repo, env });
   assert.notEqual(mixed.status, 0);
-  assert.match(mixed.stderr, /--queued and --unqueue only list or remove queued messages/);
+  assert.match(mixed.stderr, /--queued, --unqueue, --edit and --send-now only manage queued messages/);
 
   const nothing = run("node", [SCRIPT, "steer", "--unqueue", "1"], { cwd: repo, env });
   assert.notEqual(nothing.status, 0);
   assert.match(nothing.stderr, /nothing is queued/);
+
+  run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("steer --edit changes a queued message and --send-now sends one into the running turn", async () => {
+  const { repo, env, readFakeState } = setUp("queue-task-slow");
+  const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: repo, env });
+  const { jobId } = JSON.parse(launched.stdout);
+  const running = await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.status === "running" && job.turnId ? job : null;
+  });
+  for (const message of ["update the docs", "add a changelog entry", "run the linter"]) {
+    assert.equal(run("node", [SCRIPT, "steer", "--queue", message], { cwd: repo, env }).status, 0);
+  }
+
+  const edited = run("node", [SCRIPT, "steer", "--edit", "2", "add", "a", "CHANGELOG", "entry", "under", "Unreleased"], { cwd: repo, env });
+  assert.equal(edited.status, 0, edited.stderr);
+  assert.match(
+    edited.stdout,
+    new RegExp(`Edited in ${jobId}'s queue: add a CHANGELOG entry under Unreleased\\nIt said before: add a changelog entry\\n\\nQueued for ${jobId}, in the order Codex starts them as new turns:\\n1\\. update the docs\\n2\\. add a CHANGELOG entry under Unreleased\\n3\\. run the linter\\n`)
+  );
+  assert.deepEqual(readFakeState().queueUpdates, [{ id: "queued_2", text: "add a CHANGELOG entry under Unreleased" }]);
+
+  const sent = JSON.parse(run("node", [SCRIPT, "steer", jobId, "--send-now", "3", "--json"], { cwd: repo, env }).stdout);
+  assert.deepEqual(sent, {
+    jobId,
+    threadId: running.threadId,
+    queued: [
+      { id: "queued_1", text: "update the docs" },
+      { id: "queued_2", text: "add a CHANGELOG entry under Unreleased" }
+    ],
+    sent: [{ id: "queued_3", text: "run the linter", alsoStartedAsTurn: false }]
+  });
+  const state = readFakeState();
+  assert.deepEqual(state.steers, [{ threadId: running.threadId, turnId: running.turnId, text: "run the linter" }]);
+  assert.deepEqual(state.queueDeletes, ["queued_3"]);
+
+  const finished = await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.status === "completed" ? job : null;
+  }, 20000);
+  const result = run("node", [SCRIPT, "result", jobId], { cwd: repo, env });
+  assert.match(result.stdout, /^Follow-up handled: add a CHANGELOG entry under Unreleased\n/);
+  const log = fs.readFileSync(finished.logFile, "utf8");
+  assert.match(log, /Follow-up edited by user: add a changelog entry -> add a CHANGELOG entry under Unreleased/);
+  assert.match(log, /Follow-up sent into the running turn by user: run the linter/);
+  assert.doesNotMatch(log, /Follow-up handled: run the linter/);
+  // It does not wait for a turn the sent message will never start.
+  assert.ok(Date.parse(finished.completedAt) - Date.parse(finished.startedAt) < 20000);
+});
+
+test("steer --edit and --send-now check what they are given", async () => {
+  const { repo, env } = setUp("queue-task-slow");
+  const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: repo, env });
+  const { jobId } = JSON.parse(launched.stdout);
+  await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.status === "running" && job.turnId ? job : null;
+  });
+  run("node", [SCRIPT, "steer", "--queue", "one"], { cwd: repo, env });
+
+  const noText = run("node", [SCRIPT, "steer", "--edit", "1"], { cwd: repo, env });
+  assert.notEqual(noText.status, 0);
+  assert.match(noText.stderr, /--edit takes the number \/codex:steer --queued shows for a message, followed by its new text/);
+
+  const editAll = run("node", [SCRIPT, "steer", "--edit", "all", "two"], { cwd: repo, env });
+  assert.notEqual(editAll.status, 0);
+  assert.match(editAll.stderr, /--edit changes one queued message; give the number \/codex:steer --queued shows for it\./);
+
+  const both = run("node", [SCRIPT, "steer", "--unqueue", "1", "--send-now", "1"], { cwd: repo, env });
+  assert.notEqual(both.status, 0);
+  assert.match(both.stderr, /Use one of --unqueue, --edit and --send-now at a time\./);
+
+  const withMessage = run("node", [SCRIPT, "steer", "--send-now", "1", "and", "more"], { cwd: repo, env });
+  assert.notEqual(withMessage.status, 0);
+  assert.match(withMessage.stderr, /only manage queued messages/);
 
   run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
 });
