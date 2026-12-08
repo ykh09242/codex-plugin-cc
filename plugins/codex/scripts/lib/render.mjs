@@ -405,6 +405,91 @@ export function renderPermissionProfileLines(permissionProfiles) {
   return lines;
 }
 
+function formatHookHandler(handler) {
+  if (handler.type === "command") {
+    const command = handler.command.length > 80 ? `${handler.command.slice(0, 77)}...` : handler.command;
+    return `\`${command}\``;
+  }
+  if (handler.type === "mcpTool") {
+    return `MCP tool ${handler.server}.${handler.tool}`;
+  }
+  return `${handler.type} hook`;
+}
+
+function formatHookState(hook, hooksOn) {
+  if (!hook.enabled) {
+    return "disabled";
+  }
+  if (!hooksOn) {
+    return "does not run: Codex's hooks feature is off";
+  }
+  switch (hook.trust) {
+    case "untrusted":
+      return "not reviewed yet, so Codex skips it";
+    case "modified":
+      return "changed since you trusted it, so Codex skips it until you review it again";
+    case "managed":
+      return "runs (managed)";
+    default:
+      return "runs";
+  }
+}
+
+/**
+ * Lines for the hooks Codex loads for the folder, or [] when setup did not read them or there are
+ * none. The event names read as they do in hooks.json.
+ */
+export function renderHookLines(hooks, features) {
+  if (!hooks) {
+    return [];
+  }
+  if (!hooks.available) {
+    return [`- not available (${hooks.detail || "Codex did not list them"})`];
+  }
+  const hooksOn = features?.plugin?.find((feature) => feature.name === "hooks")?.enabled !== false;
+  const lines = hooks.hooks.map((hook) => {
+    const event = `${hook.event.charAt(0).toUpperCase()}${hook.event.slice(1)}`;
+    const matcher = hook.matcher ? ` (${hook.matcher})` : "";
+    const from = hook.plugin ? `plugin ${hook.plugin}` : hook.sourcePath ?? hook.source ?? "unknown source";
+    return `- ${event}${matcher}: ${formatHookHandler(hook.handler)} from ${from}: ${formatHookState(hook, hooksOn)}`;
+  });
+  for (const warning of hooks.warnings) {
+    lines.push(`- problem: ${warning}`);
+  }
+  return lines;
+}
+
+const PLUGIN_FEATURE_NOTES = {
+  goals: { on: "/codex:rescue --goal works", off: "/codex:rescue --goal needs it" },
+  hooks: { on: "Codex runs the hooks it trusts", off: "Codex runs no hooks" },
+  step_model_switching: {
+    on: "/codex:steer --model, --effort and --speed also change the running turn",
+    off: "/codex:steer --model, --effort and --speed apply from Codex's next turn"
+  }
+};
+
+const FEATURE_STAGES = { underDevelopment: "under development", beta: "beta", deprecated: "deprecated" };
+
+/** Lines for the Codex features the plugin depends on and the ones changed from Codex's default. */
+export function renderFeatureLines(features) {
+  if (!features) {
+    return [];
+  }
+  if (!features.available) {
+    return [`- not available (${features.detail || "Codex did not list them"})`];
+  }
+  const lines = features.plugin.map((feature) => {
+    const stage = FEATURE_STAGES[feature.stage] ? `, ${FEATURE_STAGES[feature.stage]}` : "";
+    const note = PLUGIN_FEATURE_NOTES[feature.name]?.[feature.enabled ? "on" : "off"];
+    return `- ${feature.name}: ${feature.enabled ? "on" : "off"}${stage}${note ? ` (${note})` : ""}`;
+  });
+  if (features.changed.length > 0) {
+    const changed = features.changed.map((feature) => `${feature.name} ${feature.enabled ? "on" : "off"}`).join(", ");
+    lines.push(`- changed from Codex's defaults in your config: ${changed}`);
+  }
+  return lines;
+}
+
 /** The Checks line for Codex's Windows sandbox, or null off Windows. */
 export function formatWindowsSandbox(windowsSandbox) {
   if (!windowsSandbox) {
@@ -464,6 +549,16 @@ export function renderSetupReport(report) {
   const profileLines = renderPermissionProfileLines(report.permissionProfiles);
   if (profileLines.length > 0) {
     lines.push("Permission profiles (for /codex:rescue --permissions):", ...profileLines, "");
+  }
+
+  const hookLines = renderHookLines(report.hooks, report.features);
+  if (hookLines.length > 0) {
+    lines.push("Codex hooks:", ...hookLines, "");
+  }
+
+  const featureLines = renderFeatureLines(report.features);
+  if (featureLines.length > 0) {
+    lines.push("Codex features:", ...featureLines, "");
   }
 
   if (report.actionsTaken.length > 0) {

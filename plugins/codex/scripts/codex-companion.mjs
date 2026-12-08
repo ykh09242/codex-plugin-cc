@@ -489,6 +489,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     mcpServers = null,
     permissionProfiles = null,
     windowsSandbox = null,
+    hooks = null,
+    features = null,
     ...authStatus
   } = await getCodexAuthStatus(cwd, {
     includeRateLimits: true,
@@ -496,7 +498,9 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     includeMcpServers: true,
     includePermissionProfiles: true,
     // Codex answers the question on every platform, but only Windows has this sandbox to set up.
-    includeWindowsSandbox: process.platform === "win32"
+    includeWindowsSandbox: process.platform === "win32",
+    includeHooks: true,
+    includeFeatures: true
   });
   const config = getConfig(workspaceRoot);
   const modelWarnings = describeConfiguredModelProblems(models, config);
@@ -519,6 +523,15 @@ async function buildSetupReport(cwd, actionsTaken = []) {
       nextSteps.push(`Run \`!codex mcp login ${server.name}\` to sign Codex in to the ${server.name} MCP server.`);
     }
   }
+  const hooksOn = features?.plugin?.find((feature) => feature.name === "hooks")?.enabled !== false;
+  if (hooksOn && (hooks?.hooks ?? []).some((hook) => hook.enabled && (hook.trust === "untrusted" || hook.trust === "modified"))) {
+    nextSteps.push(
+      "Review the Codex hooks waiting for review: run `codex` in a terminal and open `/hooks` (or Settings > Hooks in the Codex app). Codex skips them until you trust them, in rescue runs too, where nobody is asked."
+    );
+  }
+  if (features?.plugin?.some((feature) => feature.name === "goals" && !feature.enabled)) {
+    nextSteps.push("Run `!codex features enable goals` to use `/codex:rescue --goal`; your Codex config turns goals off.");
+  }
   if (!config.stopReviewGate) {
     nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
   }
@@ -535,6 +548,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     mcpServers,
     permissionProfiles,
     windowsSandbox,
+    hooks,
+    features,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     reviewGate: {
