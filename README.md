@@ -165,7 +165,7 @@ Ask Codex to redesign the database connection to be more resilient.
 **Notes:**
 
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults (currently `gpt-6.2-sol`). Pass any model your Codex offers, such as `gpt-6.2-astra` for demanding work or `gpt-6-luna` for a fast, inexpensive pass; [`/codex:setup`](#codexsetup) lists what your account can use and the reasoning efforts each model takes.
-- `--model` and `--effort` are checked against Codex's model list before anything starts, so a misspelled model or an effort the model does not take (such as `ultra` on `gpt-6-luna`) stops at once with the valid choices. When Codex cannot list models (an older Codex or another model provider), the values are passed through unchecked.
+- `--model` and `--effort` are checked against Codex's model list before anything starts, so a misspelled model or an effort the model does not take (such as `ultra` on `gpt-6-luna`) stops at once with the valid choices. When Codex cannot list models (an older Codex) or your config selects another `model_provider` (a local server, a gateway, Bedrock), whose models Codex's list does not cover, the values are passed through unchecked.
 - when Codex is retiring the model a run uses, or reports a deprecated or broken setting, the result ends with a `Codex warnings:` list.
 - the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo

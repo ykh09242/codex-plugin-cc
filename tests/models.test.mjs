@@ -170,3 +170,20 @@ test("setup checks the review gate's model and effort before saving them", () =>
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(JSON.parse(ok.stdout).reviewGate.model, "gpt-6-luna");
 });
+
+test("models are not checked when the config selects another provider", () => {
+  // model/list only knows OpenAI's models, whatever provider the config selects.
+  const { repo, env, readFakeState } = setUp("custom-provider");
+  const result = run("node", [SCRIPT, "task", "--model", "qwen-coder-large", "--effort", "ultra", "fix the bug"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFakeState().lastTurnStart.model, "qwen-coder-large");
+
+  const report = JSON.parse(run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(report.models.available, false);
+  assert.deepEqual(report.modelWarnings, []);
+  const text = run("node", [SCRIPT, "setup"], { cwd: repo, env }).stdout;
+  assert.match(text, /Models:\n- not checked: the local-llm provider manages its own models\n/);
+
+  const gate = run("node", [SCRIPT, "setup", "--review-gate-model", "qwen-coder-large", "--json"], { cwd: repo, env });
+  assert.equal(gate.status, 0, gate.stderr);
+});
