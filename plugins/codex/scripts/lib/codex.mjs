@@ -1958,6 +1958,21 @@ export async function readCodexModelCatalog(cwd) {
   }
 }
 
+/**
+ * The turn running on a thread, by asking Codex: a job's recorded turn id lags behind when Codex
+ * starts turns on its own (a goal's next turn, a queued follow-up). Null when none is running or
+ * Codex cannot say.
+ */
+async function readRunningTurnId(client, threadId) {
+  try {
+    const response = await client.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
+    const turn = response?.data?.[0] ?? null;
+    return turn?.id && turn.status === "inProgress" ? turn.id : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false, stopBackground = false }) {
   if (!threadId || !turnId) {
     return {
@@ -1985,7 +2000,8 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       // Otherwise Codex would start the goal's next turn as soon as this one stops.
       await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
     }
-    await client.request("turn/interrupt", { threadId, turnId });
+    const runningTurnId = (await readRunningTurnId(client, threadId)) ?? turnId;
+    await client.request("turn/interrupt", { threadId, turnId: runningTurnId });
     // The commands the job started in the background would otherwise keep running in the shared
     // runtime until the session ends.
     const backgroundStopped =
@@ -2000,7 +2016,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       interrupted: true,
       backgroundStopped,
       transport: client.transport,
-      detail: `Interrupted ${turnId} on ${threadId}.`
+      detail: `Interrupted ${runningTurnId} on ${threadId}.`
     };
   } catch (error) {
     return {
@@ -2132,7 +2148,8 @@ export async function steerAppServerTurn(cwd, { threadId, turnId, message }) {
   let client = null;
   try {
     client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
-    await client.request("turn/steer", { threadId, expectedTurnId: turnId, input: buildTurnInput(message) });
+    const runningTurnId = (await readRunningTurnId(client, threadId)) ?? turnId;
+    await client.request("turn/steer", { threadId, expectedTurnId: runningTurnId, input: buildTurnInput(message) });
     return { sent: true, detail: null };
   } catch (error) {
     if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {

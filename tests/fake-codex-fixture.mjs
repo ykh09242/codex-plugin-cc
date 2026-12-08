@@ -235,6 +235,12 @@ function sendGoalUpdate(threadId, turnId) {
 }
 
 function runGoalTurn(threadId, turnId, index) {
+  const startState = loadState();
+  const startThread = startState.threads.find((candidate) => candidate.id === threadId);
+  if (startThread) {
+    startThread.lastTurnId = turnId;
+    saveState(startState);
+  }
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
   const delay = BEHAVIOR === "goal-slow" ? 300 : 60;
   const timer = setTimeout(() => {
@@ -256,7 +262,6 @@ function runGoalTurn(threadId, turnId, index) {
     saveState(state);
     if (goal && goal.status === "active" && index < 50) {
       runGoalTurn(threadId, nextTurnId(state), index + 1);
-      saveState(state);
     }
   }, delay);
   interruptibleTurns.set(turnId, { threadId, timer });
