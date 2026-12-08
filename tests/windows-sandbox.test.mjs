@@ -44,7 +44,7 @@ async function withEnv(env, fn) {
 }
 
 test("Codex reports whether its Windows sandbox is set up, and sets it up on request", async () => {
-  const { repo, env, readFakeState } = setUp();
+  const { repo, env, readFakeState } = setUp("windows-sandbox-not-set-up");
   await withEnv(env, async () => {
     const before = await getCodexAuthStatus(repo, { includeWindowsSandbox: true });
     assert.deepEqual(before.windowsSandbox, { status: "notConfigured", detail: null });
@@ -93,7 +93,7 @@ test("Codex's warning about folders every Windows user can write reads as a run 
 });
 
 test("setup checks the Windows sandbox on Windows only, and sets it up with --windows-sandbox", { skip: !WINDOWS && "Windows only" }, () => {
-  const { repo, env, readFakeState } = setUp();
+  const { repo, env, readFakeState } = setUp("windows-sandbox-not-set-up");
   const report = JSON.parse(run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env }).stdout);
   assert.deepEqual(report.windowsSandbox, { status: "notConfigured", detail: null });
   assert.ok(report.nextSteps.some((step) => step.includes("/codex:setup --windows-sandbox elevated")), report.nextSteps.join("\n"));

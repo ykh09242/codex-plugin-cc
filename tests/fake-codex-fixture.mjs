@@ -727,7 +727,10 @@ rl.on("line", (line) => {
       }
 
       case "windowsSandbox/readiness": {
-        const status = state.windowsSandbox || (BEHAVIOR === "windows-sandbox-update" ? "updateRequired" : "notConfigured");
+        // Set up unless a windows-sandbox behavior says otherwise, so setup reports on Windows
+        // only add a next step in the tests about the sandbox.
+        const unset = BEHAVIOR === "windows-sandbox-update" ? "updateRequired" : BEHAVIOR.startsWith("windows-sandbox") ? "notConfigured" : "ready";
+        const status = state.windowsSandbox || unset;
         send({ id: message.id, result: { status } });
         break;
       }
