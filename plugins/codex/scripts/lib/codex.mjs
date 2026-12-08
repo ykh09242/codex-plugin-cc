@@ -69,6 +69,7 @@ import {
   BROKER_ENDPOINT_ENV,
   CODEX_QUESTIONS_NOTIFICATION,
   CodexAppServerClient,
+  FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION
 } from "./app-server.mjs";
@@ -1130,6 +1131,12 @@ function applyTurnNotification(state, message) {
         state.settingsChange = { ...state.settingsChange, ...changed };
         const fields = describeChangedSettings(changed);
         emitProgress(state.onProgress, `Settings changed by user: ${fields.summary}.`, null, fields.job);
+      }
+      break;
+    case FOLLOW_UP_DROPPED_NOTIFICATION:
+      if (!state.goalMode && (message.params.threadId ?? null) === state.threadId && state.pendingFollowUps > 0) {
+        state.pendingFollowUps -= 1;
+        emitProgress(state.onProgress, "A queued follow-up message was removed; Codex will not start a turn for it.");
       }
       break;
     case FOLLOW_UP_QUEUED_NOTIFICATION:
@@ -2210,6 +2217,84 @@ export async function queueAppServerFollowUp(cwd, { threadId, message }) {
   } finally {
     await client?.close().catch(() => {});
   }
+}
+
+function queuedSubmissionText(submission) {
+  return (Array.isArray(submission?.input) ? submission.input : [])
+    .filter((item) => item?.type === "text")
+    .map((item) => String(item.text ?? ""))
+    .join("\n")
+    .trim();
+}
+
+/**
+ * The follow-up messages queued on a running job's thread (`thread/queue/list`), in the order Codex
+ * starts them, and with `drop` ("all", a 1-based position in that list, or a queued id) removes
+ * those first (`thread/queue/delete`). Returns `{ ok, detail, queued: [{ id, text }], dropped }`.
+ */
+export async function manageQueuedFollowUps(cwd, { threadId, drop = null }) {
+  if (!threadId) {
+    return { ok: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
+  }
+  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+    return { ok: false, detail: "no shared Codex runtime is running for this repository, so the job's thread cannot be reached" };
+  }
+
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    const list = async () =>
+      (await listAllPages(client, "thread/queue/list", { threadId })).map((submission) => ({
+        id: submission.id,
+        text: queuedSubmissionText(submission)
+      }));
+    let queued = await list();
+    const dropped = [];
+    if (drop !== null) {
+      const targets = pickQueuedFollowUps(queued, drop);
+      if (targets.error) {
+        return { ok: false, detail: targets.error, queued, dropped };
+      }
+      for (const entry of targets.entries) {
+        const response = await client.request("thread/queue/delete", { threadId, queuedSubmissionId: entry.id });
+        if (response?.deleted) {
+          dropped.push(entry);
+        }
+      }
+      queued = await list();
+    }
+    return { ok: true, detail: null, queued, dropped };
+  } catch (error) {
+    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+      return {
+        ok: false,
+        detail:
+          "the shared Codex runtime is busy with another request; try again in a moment. A runtime started before the plugin was updated only lists its queue after a new Claude Code session starts."
+      };
+    }
+    return { ok: false, detail: readableCodexErrorMessage(error) };
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
+/** The queued messages `--unqueue` names: all of them, the one at a 1-based position, or one by id. */
+function pickQueuedFollowUps(queued, drop) {
+  const value = String(drop).trim();
+  if (queued.length === 0) {
+    return { error: "nothing is queued" };
+  }
+  if (value.toLowerCase() === "all") {
+    return { entries: queued };
+  }
+  if (/^\d+$/.test(value)) {
+    const entry = queued[Number(value) - 1];
+    return entry
+      ? { entries: [entry] }
+      : { error: `there is no queued message ${value}; ${queued.length === 1 ? "1 is" : `${queued.length} are`} queued` };
+  }
+  const entry = queued.find((candidate) => candidate.id === value);
+  return entry ? { entries: [entry] } : { error: `no queued message has the id "${value}"` };
 }
 
 /**

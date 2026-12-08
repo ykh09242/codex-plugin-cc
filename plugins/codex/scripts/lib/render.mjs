@@ -1017,6 +1017,26 @@ function describeSteeredSettings(settings) {
     .join(", ");
 }
 
+/** The messages queued on a job with /codex:steer --queue, after --unqueue removed some. */
+export function renderQueueReport(job, outcome, options = {}) {
+  const lines = ["# Codex Queue", ""];
+  if (options.dropping) {
+    for (const entry of outcome.dropped) {
+      lines.push(`Removed from ${job.id}'s queue: ${entry.text}`);
+    }
+    lines.push("");
+  }
+  if (outcome.queued.length === 0) {
+    lines.push(`Nothing ${options.dropping ? "else " : ""}is queued for ${job.id}.`);
+  } else {
+    lines.push(`Queued for ${job.id}, in the order Codex starts them as new turns:`);
+    outcome.queued.forEach((entry, index) => lines.push(`${index + 1}. ${entry.text}`));
+    lines.push("", `Remove one with /codex:steer ${job.id} --unqueue <number>, or all of them with --unqueue all.`);
+  }
+  lines.push(`- Check progress: /codex:status ${job.id}`, "");
+  return lines.join("\n");
+}
+
 export function renderSteerReport(job, message, options = {}) {
   const lines = ["# Codex Steer", ""];
   const settings = options.settings ?? null;

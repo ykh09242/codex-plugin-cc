@@ -93,6 +93,12 @@ export const CODEX_QUESTIONS_NOTIFICATION = "codexCompanion/questionsAsked";
 export const FOLLOW_UP_QUEUED_NOTIFICATION = "codexCompanion/followUpQueued";
 
 /**
+ * The broker tells the same client that a queued follow-up message was taken off the queue
+ * (`thread/queue/delete` from `/codex:steer --unqueue`), so it stops waiting for that turn.
+ */
+export const FOLLOW_UP_DROPPED_NOTIFICATION = "codexCompanion/followUpDropped";
+
+/**
  * The broker tells the client whose turn is running that another client changed the thread's
  * model, effort or speed (`thread/settings/update` from `/codex:steer --model/--effort/--speed`),
  * with the fields that changed, so the job reports the settings it ends with.
