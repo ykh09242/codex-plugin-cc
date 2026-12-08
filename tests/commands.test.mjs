@@ -87,7 +87,8 @@ test("continue is not exposed as a user-facing command", () => {
     "setup.md",
     "status.md",
     "steer.md",
-    "transfer.md"
+    "transfer.md",
+    "undo.md"
   ]);
 });
 

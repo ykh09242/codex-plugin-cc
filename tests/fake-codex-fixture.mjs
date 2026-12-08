@@ -16,6 +16,8 @@ const readline = require("node:readline");
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
 	const interruptibleTurns = new Map();
+	// Threads this app-server process has open: Codex adds to a thread's history only once it is loaded.
+	const loadedThreads = new Set();
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
@@ -621,6 +623,7 @@ rl.on("line", (line) => {
           send({ method: "windows/worldWritableWarning", params: { samplePaths: ["C:\\\\Users\\\\Public", "C:\\\\tools"], extraCount: 3, failedScan: false } });
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
+        loadedThreads.add(thread.id);
         state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
@@ -690,6 +693,7 @@ rl.on("line", (line) => {
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
         checkPermissions(message, state);
+        loadedThreads.add(thread.id);
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
@@ -752,6 +756,16 @@ rl.on("line", (line) => {
           ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : "completed", items: [] }]
           : [];
         send({ id: message.id, result: { data, nextCursor: null } });
+        break;
+      }
+
+      case "thread/inject_items": {
+        if (BEHAVIOR === "inject-fails" || !loadedThreads.has(message.params.threadId)) {
+          throw new Error("thread not found: " + message.params.threadId);
+        }
+        state.injectedItems = (state.injectedItems || []).concat([{ threadId: message.params.threadId, items: message.params.items }]);
+        saveState(state);
+        send({ id: message.id, result: {} });
         break;
       }
 
@@ -886,6 +900,7 @@ rl.on("line", (line) => {
         }
         checkPermissions(message, state);
         const thread = nextThread(state, message.params.cwd || source.cwd, false);
+        loadedThreads.add(thread.id);
         state.lastThreadFork = { sourceThreadId: source.id, threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, excludeTurns: message.params.excludeTurns ?? null, ephemeral: message.params.ephemeral ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: null } });
@@ -1257,6 +1272,21 @@ rl.on("line", (line) => {
 	              }
 	            }
 	          ]));
+	        } else if (BEHAVIOR === "undo-edits" || BEHAVIOR === "inject-fails") {
+	          // Every kind of change undo puts back: an edit, a deletion, files added in new folders,
+	          // a binary file, and a mode change where the platform keeps one.
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          fs.appendFileSync(path.join(thread.cwd, "README.md"), "formatted\\n");
+	          fs.rmSync(path.join(thread.cwd, "old.txt"));
+	          fs.mkdirSync(path.join(thread.cwd, "gen", "deep"), { recursive: true });
+	          fs.writeFileSync(path.join(thread.cwd, "gen", "deep", "out.txt"), "generated\\n");
+	          fs.writeFileSync(path.join(thread.cwd, "notes.txt"), "rewritten by codex\\n");
+	          fs.writeFileSync(path.join(thread.cwd, "image.bin"), Buffer.from([0, 255, 1, 254, 0, 0, 7]));
+	          if (process.platform !== "win32") {
+	            fs.chmodSync(path.join(thread.cwd, "run.sh"), 0o755);
+	          }
+	          fs.writeFileSync(path.join(thread.cwd, "build.log"), "ignored\\n");
+	          emitTurnCompleted(thread.id, turnId, items);
 	        } else if (BEHAVIOR === "shell-edits") {
 	          // Edits made by shell commands: no fileChange items, only the files on disk.
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });

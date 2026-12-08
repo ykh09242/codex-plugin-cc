@@ -27,6 +27,7 @@ import {
     changeAppServerSettings,
     manageQueuedFollowUps,
     askAppServerThread,
+    noteUndoInThread,
     parseStructuredOutput,
     readableCodexErrorMessage,
     readCodexModelCatalog,
@@ -53,6 +54,7 @@ import {
   getConfig,
   resolveConfigRoot,
   resolveJobDiffFile,
+  resolveJobUndoDir,
   setConfig,
   upsertJob,
   writeJobFile
@@ -70,8 +72,10 @@ import {
   resolveAskableJob,
   resolveTaskSourceJob,
   resolveResultJob,
+  resolveUndoableJob,
   sortJobsNewestFirst
 } from "./lib/job-control.mjs";
+import { applyUndo, planUndo, readUndoManifest, recordUndoSnapshot } from "./lib/undo.mjs";
 import {
   appendLogLine,
   createJobLogFile,
@@ -95,6 +99,7 @@ import {
   renderSteerReport,
   renderQueueReport,
   renderAskReport,
+  renderUndoReport,
   renderJobStatusReport,
   renderSetupReport,
   renderStatusReport,
@@ -131,6 +136,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs steer [job-id] [--queue] [--model <model>] [--effort <effort>] [--speed <fast|standard>] [message] [--json]",
       "  node scripts/codex-companion.mjs steer [job-id] --queued|--unqueue <number|all> [--json]",
       "  node scripts/codex-companion.mjs ask [job-id] <question> [--json]",
+      "  node scripts/codex-companion.mjs undo [job-id] [--dry-run] [--json]",
       "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
     ].join("\n")
   );
@@ -959,7 +965,8 @@ function recordCodexTurnDiff(workspaceRoot, turnDiff, jobId) {
 
 /**
  * Compares the working tree with the snapshot taken before the run and saves the patch next to the
- * job, for `/codex:result --diff`. Returns `{ root, changes, diffFile }`, or null without a snapshot.
+ * job, for `/codex:result --diff`, and the earlier version of the changed files, for `/codex:undo`.
+ * Returns `{ root, changes, diffFile, undoFile }`, or null without a snapshot.
  */
 function recordWorkingTreeChanges(workspaceRoot, before, jobId) {
   if (!before) {
@@ -971,12 +978,21 @@ function recordWorkingTreeChanges(workspaceRoot, before, jobId) {
     return null;
   }
   let diffFile = null;
+  let undoFile = null;
   const patch = changes.length > 0 && jobId ? snapshotPatch(before, after) : null;
   if (patch) {
     diffFile = resolveJobDiffFile(workspaceRoot, jobId);
     fs.writeFileSync(diffFile, patch, "utf8");
   }
-  return { root: before.root, changes, diffFile };
+  if (changes.length > 0 && jobId) {
+    try {
+      undoFile = recordUndoSnapshot(before, after, resolveJobUndoDir(workspaceRoot, jobId));
+    } catch {
+      // The result stands without it; /codex:undo then says the job cannot be undone.
+      undoFile = null;
+    }
+  }
+  return { root: before.root, changes, diffFile, undoFile };
 }
 
 /**
@@ -1119,6 +1135,7 @@ async function executeTaskRun(request) {
       reasoningSummary: result.reasoningSummary,
       fileChanges,
       diffFile,
+      undoFile: snapshot?.undoFile ?? null,
       autoReviews: result.autoReviews,
       questions: result.questions ?? [],
       proposedPlan: Boolean(result.proposedPlan),
@@ -1146,6 +1163,7 @@ async function executeTaskRun(request) {
     fileChanges,
     diffFile,
     ...(diffSource ? { diffSource } : {}),
+    ...(snapshot?.undoFile ? { undoFile: snapshot.undoFile } : {}),
     autoReviews: result.autoReviews ?? [],
     questions: result.questions ?? [],
     ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
@@ -1918,6 +1936,72 @@ async function handleAsk(argv) {
   outputCommandResult(payload, renderAskReport(job, question, answer.text, { running }), options.json);
 }
 
+/** Why a job has nothing `/codex:undo` can put back. */
+function describeMissingUndo(job, storedJob) {
+  const result = storedJob?.result ?? null;
+  if (result?.diffSource === "codex") {
+    return `${job.id} ran outside a Git repository, where the plugin keeps only the diff Codex reported, not the earlier version of the files, so it cannot be undone. /codex:result ${job.id} --diff shows what it changed.`;
+  }
+  if (result?.diffFile) {
+    return `The plugin did not save the earlier version of the files ${job.id} changed (it may have run before /codex:undo existed), so it cannot be undone. /codex:result ${job.id} --diff shows what it changed.`;
+  }
+  return `${job.id} changed no files the plugin recorded. Only rescue runs that could write (--write) in a Git repository can be undone.`;
+}
+
+function describeUndoChange(entry) {
+  return { path: entry.path, change: !entry.before ? "added" : !entry.after ? "deleted" : "modified" };
+}
+
+async function handleUndo(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json", "dry-run"]
+  });
+  const cwd = resolveCommandCwd(options);
+  const reference = positionals[0] ?? "";
+  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+    resolveUndoableJob(lookupCwd, reference, { env: process.env })
+  );
+  const storedJob = readStoredJob(workspaceRoot, job.id) ?? {};
+  const undoFile = storedJob.result?.undoFile ?? null;
+  const manifest = readUndoManifest(undoFile);
+  if (!manifest) {
+    throw new Error(describeMissingUndo(job, storedJob));
+  }
+
+  const dryRun = Boolean(options["dry-run"]);
+  const plan = planUndo(manifest);
+  const nothingLeft = Object.values(plan).every((entries) => entries.length === 0);
+  let outcome = { restored: [], failed: [] };
+  let thread = null;
+  if (!dryRun && !nothingLeft) {
+    outcome = applyUndo(undoFile, manifest, plan);
+    if (outcome.restored.length > 0) {
+      appendLogLine(job.logFile, `Undone by user: ${outcome.restored.map((entry) => entry.path).join(", ")}`);
+      // The job's Codex runs in the broker of the repository that started it.
+      const noteCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
+      thread = await noteUndoInThread(noteCwd, {
+        threadId: storedJob.threadId ?? job.threadId ?? null,
+        restored: outcome.restored,
+        leftAlone: [...plan.changedSince, ...plan.notRestorable, ...outcome.failed]
+      });
+    }
+  }
+
+  const report = { dryRun, nothingLeft, ...plan, restored: outcome.restored, failed: outcome.failed, thread };
+  const payload = {
+    jobId: job.id,
+    dryRun,
+    ...(dryRun ? { wouldRestore: plan.restore.map(describeUndoChange) } : { restored: outcome.restored.map(describeUndoChange) }),
+    alreadyRestored: plan.unchanged.map((entry) => entry.path),
+    changedSince: plan.changedSince.map((entry) => entry.path),
+    notRestored: [...plan.notRestorable, ...outcome.failed].map((entry) => ({ path: entry.path, reason: entry.reason })),
+    threadNoted: thread?.noted ?? false,
+    ...(thread && !thread.noted ? { threadError: thread.detail } : {})
+  };
+  outputCommandResult(payload, renderUndoReport(job, report), options.json);
+}
+
 async function handleSteer(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd", "model", "effort", "speed", "unqueue"],
@@ -2077,6 +2161,9 @@ async function main() {
       break;
     case "ask":
       await handleAsk(argv);
+      break;
+    case "undo":
+      await handleUndo(argv);
       break;
     case "clear":
       await handleClear(argv);
