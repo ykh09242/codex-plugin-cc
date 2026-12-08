@@ -31,7 +31,10 @@ const DEFAULT_CLIENT_INFO = {
 
 /** @type {InitializeCapabilities} */
 const DEFAULT_CAPABILITIES = {
-  experimentalApi: false,
+  // Plan mode, permission profiles, the follow-up queue and background terminal cleanup are only
+  // served to clients that opt into Codex's experimental API. Opting in changes nothing else: the
+  // stable requests and notifications the plugin uses look the same either way.
+  experimentalApi: true,
   requestAttestation: false,
   optOutNotificationMethods: [
     "item/agentMessage/delta",
@@ -82,6 +85,18 @@ export function declineServerRequest(method) {
   }
 }
 
+/**
+ * A shared runtime started by an older plugin version did not opt into Codex's experimental API,
+ * so Codex refuses the options that need it. It lives as long as the Claude Code session that
+ * started it, so say how to get one that serves them.
+ */
+export function explainStaleRuntimeError(text) {
+  if (!/requires experimentalApi capability/i.test(String(text ?? ""))) {
+    return text;
+  }
+  return `${text}. The shared Codex runtime of this Claude Code session was started by an older version of the plugin; start a new Claude Code session to use this option.`;
+}
+
 function buildJsonRpcError(code, message, data) {
   return data === undefined ? { code, message } : { code, message, data };
 }
@@ -120,6 +135,11 @@ class AppServerClientBase {
 
   setNotificationHandler(handler) {
     this.notificationHandler = handler;
+  }
+
+  /** The message a failed request reports. The shared runtime adds why an option it predates fails. */
+  explainRequestError(text) {
+    return text;
   }
 
   /**
@@ -186,7 +206,8 @@ class AppServerClientBase {
       this.pending.delete(message.id);
 
       if (message.error) {
-        pending.reject(createProtocolError(message.error.message ?? `codex app-server ${pending.method} failed.`, message.error));
+        const text = this.explainRequestError(message.error.message ?? `codex app-server ${pending.method} failed.`);
+        pending.reject(createProtocolError(text, message.error));
       } else {
         pending.resolve(message.result ?? {});
       }
@@ -340,6 +361,10 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     super(cwd, options);
     this.transport = "broker";
     this.endpoint = options.brokerEndpoint;
+  }
+
+  explainRequestError(text) {
+    return explainStaleRuntimeError(text);
   }
 
   async initialize() {
