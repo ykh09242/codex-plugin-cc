@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run, withPath, workspaceRootOf } from "./helpers.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -47,14 +47,12 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
 test("setup is ready without npm when Codex is already installed and authenticated", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir);
-  fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+  // Only node, which the fake Codex runs with, and no npm next to it.
+  fs.symlinkSync(process.execPath, path.join(binDir, process.platform === "win32" ? "node.exe" : "node"));
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
-    env: {
-      ...process.env,
-      PATH: binDir
-    }
+    env: withPath(process.env, binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
@@ -263,6 +261,7 @@ test("transfer delegates the current Claude session directly to native import", 
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex"),
       CODEX_COMPANION_TRANSCRIPT_PATH: sourcePath
     }
@@ -308,6 +307,7 @@ test("transfer reports an actionable upgrade error when native import is unsuppo
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex")
     }
   });
@@ -338,6 +338,7 @@ test("transfer fails visibly when native import completes without a ledger recor
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex")
     }
   });
@@ -363,7 +364,7 @@ test("transfer rejects sources outside the Claude projects directory", () => {
 
   const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
     cwd: repo,
-    env: { ...buildEnv(binDir), HOME: home }
+    env: { ...buildEnv(binDir), HOME: home, USERPROFILE: home }
   });
 
   assert.notEqual(result.status, 0);
@@ -3149,7 +3150,12 @@ test("task reads a heredoc prompt from stdin with quotes, backticks and $ intact
   const text = "Fix the `parse` call in \"src/app.js\" so $HOME isn't expanded; it's urgent.";
   const script = `node ${JSON.stringify(SCRIPT)} task --write <<'CODEX_TASK'\n${text}\nCODEX_TASK\n`;
 
-  const result = run("bash", ["-c", script], { cwd: repo, env: buildEnv(binDir) });
+  // Windows has no POSIX shell to run the heredoc with for sure; there the prompt goes to stdin as
+  // the heredoc would send it.
+  const result =
+    process.platform === "win32"
+      ? run("node", [SCRIPT, "task", "--write"], { cwd: repo, env: buildEnv(binDir), input: `${text}\n` })
+      : run("bash", ["-c", script], { cwd: repo, env: buildEnv(binDir) });
   assert.equal(result.status, 0, result.stderr);
   const fakeState = readFakeState(binDir);
   assert.equal(fakeState.lastTurnStart.prompt.trim(), text);
@@ -3191,7 +3197,7 @@ test("task records the model, effort and tokens of the run and shows them in sta
   const resumedPayload = JSON.parse(resumed.stdout);
   assert.equal(resumedPayload.model, "gpt-6-luna");
   assert.equal(resumedPayload.effort, "high");
-  assert.equal(resumedPayload.tokenUsage.totalTokens, 2400);
+  assert.equal(resumedPayload.tokenUsage?.totalTokens, 2400, resumed.stdout);
 
   const result = run("node", [SCRIPT, "result"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
@@ -3320,6 +3326,15 @@ function isolatedEnv(binDir) {
   return { ...buildEnv(binDir), CLAUDE_PLUGIN_DATA: makeTempDir() };
 }
 
+/**
+ * Deletes a repository the way a user would after its Claude Code session ended: the session's
+ * broker runs in the folder, and Windows does not delete a folder a process runs in.
+ */
+function removeRepository(repo, env) {
+  run("node", [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) });
+  fs.rmSync(repo, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+}
+
 function latestJobId(repo, env) {
   const snapshot = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout);
   return (snapshot.running[0] ?? snapshot.latestFinished).id;
@@ -3335,21 +3350,22 @@ test("status --all-workspaces lists jobs from every repository, including delete
   for (const repo of [repoA, repoB, repoGone]) {
     assert.equal(run("node", [SCRIPT, "task", `look around ${path.basename(repo)}`], { cwd: repo, env }).status, 0);
   }
-  fs.rmSync(repoGone, { recursive: true, force: true });
+  const [rootA, rootB, rootGone] = [repoA, repoB, repoGone].map(workspaceRootOf);
+  removeRepository(repoGone, env);
 
   const result = run("node", [SCRIPT, "status", "--all-workspaces"], { cwd: repoA, env });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^# Codex Jobs In All Workspaces\n/);
-  assert.ok(result.stdout.includes(`- ${repoA}: 1 job\n`), result.stdout);
-  assert.ok(result.stdout.includes(`- ${repoB}: 1 job\n`), result.stdout);
-  assert.ok(result.stdout.includes(`- ${repoGone} (folder no longer exists): 1 job\n`), result.stdout);
+  assert.ok(result.stdout.includes(`- ${rootA}: 1 job\n`), result.stdout);
+  assert.ok(result.stdout.includes(`- ${rootB}: 1 job\n`), result.stdout);
+  assert.ok(result.stdout.includes(`- ${rootGone} (folder no longer exists): 1 job\n`), result.stdout);
   assert.ok(result.stdout.includes(`| ${path.basename(repoGone)} | task-`), result.stdout);
   assert.match(result.stdout, /\| completed \| gpt-6\.2-sol \| just now \|/);
 
   const json = JSON.parse(run("node", [SCRIPT, "status", "--all-workspaces", "--json"], { cwd: repoB, env }).stdout);
   assert.equal(json.workspaces.length, 3);
   assert.equal(json.totalJobs, 3);
-  assert.deepEqual(new Set(json.jobs.map((job) => job.workspaceRoot)), new Set([repoA, repoB, repoGone]));
+  assert.deepEqual(new Set(json.jobs.map((job) => job.workspaceRoot)), new Set([rootA, rootB, rootGone]));
 });
 
 test("result, status and cancel accept a job id recorded in another repository", async () => {
@@ -3463,10 +3479,11 @@ test("clear --all-workspaces drops the state of deleted folders and clear takes 
   }
   const jobA = latestJobId(repoA, env);
   const goneStateDir = resolveStateDirFor(repoGone, env);
-  fs.rmSync(repoGone, { recursive: true, force: true });
+  const rootGone = workspaceRootOf(repoGone);
+  removeRepository(repoGone, env);
 
   const one = JSON.parse(run("node", [SCRIPT, "clear", jobA, "--json"], { cwd: repoB, env }).stdout);
-  assert.equal(one.workspaces[0].workspaceRoot, repoA);
+  assert.equal(one.workspaces[0].workspaceRoot, workspaceRootOf(repoA));
   assert.deepEqual(one.workspaces[0].removed, [jobA]);
   assert.equal(one.workspaces[0].stateRemoved, false);
 
@@ -3476,7 +3493,7 @@ test("clear --all-workspaces drops the state of deleted folders and clear takes 
 
   const all = run("node", [SCRIPT, "clear", "--all-workspaces"], { cwd: repoB, env });
   assert.equal(all.status, 0, all.stderr);
-  assert.ok(all.stdout.includes(`- ${repoGone} (folder no longer exists): removed 1 finished job`), all.stdout);
+  assert.ok(all.stdout.includes(`- ${rootGone} (folder no longer exists): removed 1 finished job`), all.stdout);
   assert.match(all.stdout, /removed the plugin state of this missing folder/);
   assert.ok(!fs.existsSync(goneStateDir));
 

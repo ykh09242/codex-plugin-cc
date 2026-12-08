@@ -102,6 +102,41 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.match(outcome.result.stdout, /not found/i);
 });
 
+test("terminateProcessTree leaves the processes below the target alone on Windows when asked", () => {
+  let captured = null;
+  terminateProcessTree(1234, {
+    platform: "win32",
+    tree: false,
+    runCommandImpl(command, args) {
+      captured = args;
+      return { command, args, status: 0, signal: null, stdout: "", stderr: "", error: null };
+    }
+  });
+  assert.deepEqual(captured, ["/PID", "1234", "/F"]);
+});
+
+test("terminateProcessTree counts a Windows kill as done once the process is gone, whatever happened below it", () => {
+  const failure = (command, args) => ({
+    command,
+    args,
+    status: 128,
+    signal: null,
+    stdout: "SUCCESS: The process with PID 1234 (child process of PID 99) has been terminated.",
+    stderr: "ERROR: The process with PID 5678 (child process of PID 1234) could not be terminated.\nReason: The operation attempted is not supported.",
+    error: null
+  });
+
+  const gone = terminateProcessTree(1234, { platform: "win32", runCommandImpl: failure, isAliveImpl: () => false });
+  assert.equal(gone.delivered, true);
+  assert.equal(gone.method, "taskkill");
+
+  // While the process itself still runs, the failure stands.
+  assert.throws(
+    () => terminateProcessTree(1234, { platform: "win32", runCommandImpl: failure, isAliveImpl: () => true }),
+    /taskkill \/PID 1234 \/T \/F: exit=128: ERROR: The process with PID 5678/
+  );
+});
+
 test("terminateProcessTree signals the process when it does not lead a process group", () => {
   const calls = [];
   const outcome = terminateProcessTree(1234, {

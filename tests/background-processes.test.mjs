@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run, workspaceRootOf } from "./helpers.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
@@ -40,8 +40,10 @@ test("a rescue run stops the background processes Codex left running", () => {
   const result = run("node", [SCRIPT, "task", "--write", "--json", "start the dev server and check the page"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
+  // Codex runs in the repository's root as git reports it (forward slashes on Windows too).
+  const root = workspaceRootOf(repo);
   assert.deepEqual(payload.backgroundProcesses, {
-    stopped: [{ command: "npm run dev", processId: "4242", cwd: fs.realpathSync(repo) }],
+    stopped: [{ command: "npm run dev", processId: "4242", cwd: root }],
     running: []
   });
   assert.deepEqual(readFakeState().backgroundCleaned, [payload.threadId]);

@@ -7,6 +7,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
+import { loadBrokerSession } from "./lib/broker-lifecycle.mjs";
 import {
     archiveCodexThreads,
     deleteCodexThreads,
@@ -1771,7 +1772,10 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
+  // A worker whose Codex runs in the shared broker may have started that broker, which other
+  // jobs and commands still use: on Windows, end the worker without the processes below it.
+  const sharedRuntime = interrupt.transport === "broker" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
+  terminateProcessTree(job.pid ?? Number.NaN, { tree: !sharedRuntime });
   appendLogLine(job.logFile, "Cancelled by user.");
 
   const completedAt = nowIso();

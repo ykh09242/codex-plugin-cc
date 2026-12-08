@@ -86,7 +86,7 @@ test("--allow-git makes the repository's git directories writable, worktrees inc
   assert.equal(result.status, 0, result.stderr);
   const policy = readFakeState().lastTurnStart.sandboxPolicy;
   assert.equal(policy.networkAccess, false);
-  assert.deepEqual(policy.writableRoots, ["/configured/extra", fs.realpathSync(path.join(repo, ".git"))]);
+  assert.deepEqual(policy.writableRoots, ["/configured/extra", fs.realpathSync.native(path.join(repo, ".git"))]);
 
   const worktree = path.join(makeTempDir(), "wt");
   run("git", ["worktree", "add", "-b", "feature", worktree], { cwd: repo });
@@ -94,8 +94,8 @@ test("--allow-git makes the repository's git directories writable, worktrees inc
   assert.equal(fromWorktree.status, 0, fromWorktree.stderr);
   assert.deepEqual(readFakeState().lastTurnStart.sandboxPolicy.writableRoots, [
     "/configured/extra",
-    fs.realpathSync(path.join(repo, ".git", "worktrees", "wt")),
-    fs.realpathSync(path.join(repo, ".git"))
+    fs.realpathSync.native(path.join(repo, ".git", "worktrees", "wt")),
+    fs.realpathSync.native(path.join(repo, ".git"))
   ]);
 });
 

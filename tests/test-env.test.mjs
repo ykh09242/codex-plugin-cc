@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { TEST_ROOT } from "./test-env.mjs";
 import { isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
@@ -34,7 +34,8 @@ test("a test process stops the brokers it started and removes its temp folder on
     process.stdout.write(JSON.stringify({ root: os.tmpdir(), pid: child.pid, pluginData: process.env.CLAUDE_PLUGIN_DATA ?? null }));
   `;
   const leakedPluginData = fs.mkdtempSync(path.join(TEST_ROOT, "leaked-plugin-data-"));
-  const result = spawnSync(process.execPath, ["--import", TEST_ENV, "--input-type=module", "-e", script], {
+  // --import takes a URL; a Windows path would read as one with a "d:" scheme.
+  const result = spawnSync(process.execPath, ["--import", pathToFileURL(TEST_ENV).href, "--input-type=module", "-e", script], {
     encoding: "utf8",
     env: { ...process.env, CLAUDE_PLUGIN_DATA: leakedPluginData }
   });

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
-import { writeExecutable } from "./helpers.mjs";
+import { withPath, writeExecutable } from "./helpers.mjs";
 
 export function installFakeCodex(binDir, behavior = "review-ok") {
   const statePath = path.join(binDir, "fake-codex-state.json");
@@ -24,8 +24,23 @@ const readline = require("node:readline");
 	  return JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
 	}
 
+// Tests read this file while a fake Codex runs, so it is replaced in one rename: written in place,
+// a reader could catch it empty. Windows refuses the rename while a reader has the file open.
 function saveState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+  const tempPath = STATE_PATH + "." + process.pid + ".tmp";
+  fs.writeFileSync(tempPath, JSON.stringify(state, null, 2));
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(tempPath, STATE_PATH);
+      return;
+    } catch (error) {
+      const busy = error && (error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY");
+      if (!busy || attempt >= 50) {
+        throw error;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
 }
 
 function requiresExperimental(field, message, state) {
@@ -316,11 +331,14 @@ function saveImportLedger(ledger) {
 }
 
 // Two model requests per turn, each 1000 input (400 cached) and 200 output (50 reasoning) tokens,
-// added to a per-thread running total the way Codex reports thread/tokenUsage/updated.
-function emitTokenUsage(threadId, turnId) {
+// added to a per-thread running total the way Codex reports thread/tokenUsage/updated. The file
+// work happens before the turn's items go out: the client infers a turn's end 250 ms after its
+// final answer, and a slow file read (Windows scans a file written moments ago) could pass that.
+function prepareTokenUsage(threadId, turnId) {
   const totalsPath = STATE_PATH + ".tokens.json";
   const totals = fs.existsSync(totalsPath) ? JSON.parse(fs.readFileSync(totalsPath, "utf8")) : {};
   const last = { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 400, cacheWriteInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 50 };
+  const updates = [];
   for (let request = 0; request < 2; request += 1) {
     const previous = totals[threadId] || { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
     const total = {};
@@ -328,13 +346,15 @@ function emitTokenUsage(threadId, turnId) {
       total[key] = previous[key] + last[key];
     }
     totals[threadId] = total;
-    send({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { total, last, modelContextWindow: 272000 } } });
+    updates.push({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { total, last, modelContextWindow: 272000 } } });
   }
   fs.writeFileSync(totalsPath, JSON.stringify(totals));
+  return updates;
 }
 
 function emitTurnCompleted(threadId, turnId, item) {
   const items = Array.isArray(item) ? item : [item];
+  const tokenUpdates = BEHAVIOR === "with-token-usage" || BEHAVIOR === "review-model-configured" ? prepareTokenUsage(threadId, turnId) : [];
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
   if (BEHAVIOR === "model-rerouted") {
     send({ method: "model/rerouted", params: { threadId, turnId, fromModel: "gpt-6.2-sol", toModel: "gpt-6-luna", reason: "highRiskCyberActivity" } });
@@ -347,8 +367,8 @@ function emitTurnCompleted(threadId, turnId, item) {
       send({ method: "item/completed", params: { threadId, turnId, item: entry.completed } });
     }
   }
-  if (BEHAVIOR === "with-token-usage" || BEHAVIOR === "review-model-configured") {
-    emitTokenUsage(threadId, turnId);
+  for (const update of tokenUpdates) {
+    send(update);
   }
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
@@ -1346,9 +1366,5 @@ rl.on("line", (line) => {
 }
 
 export function buildEnv(binDir) {
-  const sep = process.platform === "win32" ? ";" : ":";
-  return {
-    ...process.env,
-    PATH: `${binDir}${sep}${process.env.PATH}`
-  };
+  return withPath(process.env, `${binDir}${path.delimiter}${process.env.PATH}`);
 }

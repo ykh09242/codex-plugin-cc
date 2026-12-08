@@ -16,9 +16,11 @@ const LOCK_FILE_NAME = "state.lock";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
 const LOCK_WAIT_MS = 5000;
+const LOCK_MAX_WAIT_MS = 30000;
 const LOCK_RETRY_MS = 15;
 const LOCK_STALE_MS = 30000;
 const RENAME_RETRIES = 5;
+const LOCK_BUSY_CODES = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
 const MAX_STOP_GATE_SESSIONS = 20;
 export const DEFAULT_STOP_REVIEW_MAX_BLOCKS = 3;
 
@@ -60,22 +62,39 @@ export function writeFileAtomic(filePath, content) {
   }
 }
 
-function lockIsStale(lockPath) {
+function readLockOwner(lockPath) {
+  return Number.parseInt(fs.readFileSync(lockPath, "utf8"), 10);
+}
+
+/**
+ * Looks at the lock another process holds: `holder` names that hold (its owner and when it was
+ * taken), and `stale` says whether its owner died or the hold is too old to be a live one.
+ */
+function inspectLock(lockPath) {
   try {
     const stat = fs.statSync(lockPath);
+    const owner = readLockOwner(lockPath);
+    const holder = `${owner}:${stat.mtimeMs}`;
     if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-      return true;
+      return { holder, stale: true };
     }
-    const owner = Number.parseInt(fs.readFileSync(lockPath, "utf8"), 10);
-    return Number.isInteger(owner) && owner !== process.pid && !isProcessAlive(owner);
+    if (!Number.isInteger(owner) || owner === process.pid || isProcessAlive(owner)) {
+      return { holder, stale: false };
+    }
+    // The owner may have released the lock and exited after the read above, and another process
+    // may hold a new lock by now: only a lock that still names the dead owner is stale.
+    return { holder, stale: readLockOwner(lockPath) === owner };
   } catch {
-    // The lock vanished between the failed create and this check; just retry.
-    return false;
+    // The lock vanished between the failed create and this check, or Windows is still deleting
+    // it; just retry.
+    return { holder: null, stale: false };
   }
 }
 
 function acquireLock(lockPath) {
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const startedAt = Date.now();
+  let deadline = startedAt + LOCK_WAIT_MS;
+  let lastHolder = null;
   for (;;) {
     try {
       const fd = fs.openSync(lockPath, "wx");
@@ -86,15 +105,25 @@ function acquireLock(lockPath) {
       }
       return true;
     } catch (error) {
-      if (error?.code !== "EEXIST") {
+      // Windows refuses to create the lock file while the last holder's delete is still pending
+      // (EPERM), which means the lock is about to be free, not that locking cannot work.
+      if (!LOCK_BUSY_CODES.has(error?.code)) {
         return false;
       }
     }
-    if (lockIsStale(lockPath)) {
+    const { holder, stale } = inspectLock(lockPath);
+    if (stale) {
       fs.rmSync(lockPath, { force: true });
       continue;
     }
-    if (Date.now() >= deadline) {
+    const now = Date.now();
+    // Many processes taking turns is progress, not a stuck lock: wait out each holder in turn
+    // (slow disks make a queue of them take seconds), up to an overall cap.
+    if (holder !== null && holder !== lastHolder) {
+      lastHolder = holder;
+      deadline = Math.min(now + LOCK_WAIT_MS, startedAt + LOCK_MAX_WAIT_MS);
+    }
+    if (now >= deadline) {
       // Never wedge a command on a lock: fall back to the unlocked read-modify-write.
       return false;
     }
@@ -236,6 +265,24 @@ export function ensureStateDir(cwd) {
   fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
 }
 
+/**
+ * Reads a file another process may be replacing: Windows briefly refuses to open a file that a
+ * rename or a virus scan holds. Reading it as missing would drop every job in it on the next save.
+ */
+function readFileRetrying(filePath) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return fs.readFileSync(filePath, "utf8");
+    } catch (error) {
+      const retryable = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY";
+      if (!retryable || attempt >= RENAME_RETRIES) {
+        throw error;
+      }
+      sleepSync(LOCK_RETRY_MS * (attempt + 1));
+    }
+  }
+}
+
 export function loadState(cwd) {
   const stateFile = resolveStateFile(cwd);
   if (!fs.existsSync(stateFile)) {
@@ -243,7 +290,7 @@ export function loadState(cwd) {
   }
 
   try {
-    const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const parsed = JSON.parse(readFileRetrying(stateFile));
     return {
       ...defaultState(),
       ...parsed,

@@ -113,9 +113,14 @@ export function terminateProcessTree(pid, options = {}) {
   const platform = options.platform ?? process.platform;
   const runCommandImpl = options.runCommandImpl ?? runCommand;
   const killImpl = options.killImpl ?? process.kill.bind(process);
+  const isAliveImpl = options.isAliveImpl ?? isProcessAlive;
 
   if (platform === "win32") {
-    const result = runCommandImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
+    // `/T` also ends every process the target started, following parent process ids. A job
+    // worker that started the session's shared broker is that broker's parent, and the broker
+    // must outlive the job, so callers pass `tree: false` for a worker whose Codex runs there.
+    const treeArgs = options.tree === false ? [] : ["/T"];
+    const result = runCommandImpl("taskkill", ["/PID", String(pid), ...treeArgs, "/F"], {
       cwd: options.cwd,
       env: options.env,
       // runCommand prefers process.env.SHELL on Windows, so under Git Bash this
@@ -133,6 +138,13 @@ export function terminateProcessTree(pid, options = {}) {
     const combinedOutput = `${result.stderr}\n${result.stdout}`.trim();
     if (!result.error && looksLikeMissingProcessMessage(combinedOutput)) {
       return { attempted: true, delivered: false, method: "taskkill", result };
+    }
+
+    // taskkill also fails when it ended the process but not every process below it ("The
+    // operation attempted is not supported" for one that is exiting or out of its reach); the
+    // process itself is what has to stop.
+    if (!result.error && !isAliveImpl(pid)) {
+      return { attempted: true, delivered: true, method: "taskkill", result };
     }
 
     if (result.error?.code === "ENOENT") {
