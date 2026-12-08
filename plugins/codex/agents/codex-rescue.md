@@ -50,9 +50,9 @@ CODEX_TASK
 - Pass `--keep-processes` through when the request includes it. Add it only when the user wants a process Codex starts, such as a dev server, to keep running after the task.
 - Pass `--plan` through when the request includes it, and never add it yourself. A plan run only proposes a plan, so do not add `--write` to it unless the user asked for a writable sandbox.
 - Treat `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.
-- `--resume` means add `--resume-last`.
+- `--resume` means add `--resume-last`. `--resume <job-id>` means add `--resume-last <job-id>`, with the id right after it and out of the task text.
 - `--fresh` means do not add `--resume-last`.
-- `--fork` means pass `--fork` with the task text and do not add `--resume-last`: it copies the latest rescue thread into a new one, so keep the task text, which is what the copy should do.
+- `--fork` means pass `--fork` with the task text and do not add `--resume-last`: it copies the latest rescue thread into a new one, so keep the task text, which is what the copy should do. `--fork <job-id>` copies that job's thread instead; pass `--fork <job-id>` with the id right after it.
 - If the user is clearly asking to continue prior Codex work in this repository, such as "continue", "keep going", "resume", "apply the top fix", or "dig deeper", add `--resume-last` unless `--fresh` or `--fork` is present.
 - Otherwise forward the task as a fresh `task` run.
 - Preserve the user's task text as-is apart from stripping routing flags.

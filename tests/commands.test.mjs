@@ -109,7 +109,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(rescue, /do not call `Skill\(codex:codex-rescue\)`/i);
   assert.doesNotMatch(rescue, /^context:\s*fork\b/m);
   assert.match(rescue, /--background\|--wait/);
-  assert.match(rescue, /--resume\|--fresh/);
+  assert.match(rescue, /--resume \[job-id\]\|--fresh\|--fork \[job-id\]/);
   assert.match(rescue, /--model <model>\]/);
   assert.doesNotMatch(rescue, /spark/);
   assert.match(rescue, /--effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>/);
@@ -149,7 +149,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /Never add `--sandbox danger-full-access` on your own/i);
   assert.match(runtimeSkill, /`--network`, `--allow-git` or `--auto-review`, pass them through to `task` unchanged\. Never add them on your own/i);
   assert.match(rescue, /\[--goal\] \[--goal-budget <tokens>\] \[--speed <fast\|standard>\]/);
-  assert.match(rescue, /\[--resume\|--fresh\|--fork\]/);
+  assert.match(rescue, /\[--resume \[job-id\]\|--fresh\|--fork \[job-id\]\]/);
   assert.match(rescue, /If the request includes `--fork`, do not ask whether to continue/);
   assert.match(agent, /`--fork` means pass `--fork` with the task text and do not add `--resume-last`/);
   assert.match(runtimeSkill, /If the forwarded request includes `--fork`, pass `--fork` to `task`/);

@@ -37,9 +37,9 @@ Command selection:
 - If the forwarded request includes `--output-schema <file>`, pass it through to `task` unchanged. Never add it on your own.
 - If the forwarded request includes `--keep-processes`, pass it through to `task` unchanged.
 - If the forwarded request includes `--image <file>` (one or more), pass each through to `task` unchanged.
-- If the forwarded request includes `--resume`, strip that token from the task text and add `--resume-last`.
+- If the forwarded request includes `--resume`, strip that token from the task text and add `--resume-last`. If a job id (`task-...`) follows it, move the id too: `task --resume-last <job-id>`, with the id right after the flag.
 - If the forwarded request includes `--fresh`, strip that token from the task text and do not add `--resume-last`.
-- If the forwarded request includes `--fork`, pass `--fork` to `task` with the task text, and do not add `--resume-last`.
+- If the forwarded request includes `--fork`, pass `--fork` to `task` with the task text, and do not add `--resume-last`. If a job id follows it, keep it right after the flag: `task --fork <job-id>`.
 - `--resume`: always use `task --resume-last`, even if the request text is ambiguous.
 - `--fresh`: always use a fresh `task` run, even if the request sounds like a follow-up.
 - `--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
