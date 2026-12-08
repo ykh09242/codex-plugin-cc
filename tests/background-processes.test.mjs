@@ -87,6 +87,30 @@ test("cancel stops the background processes of the job it interrupts", async () 
   assert.ok(readFakeState().backgroundCleaned.includes(job.threadId));
 });
 
+test("cancel stops the job's background processes while the run is still settling its turn", async () => {
+  const { repo, env, readFakeState } = setUp("interruptible-long-task");
+  const slowEnv = { ...env, FAKE_CODEX_SLOW_SETTLE: "1" };
+  const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "start the dev server and keep working"], {
+    cwd: repo,
+    env: slowEnv
+  });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  const job = await waitFor(() => {
+    const current = JSON.parse(run("node", [SCRIPT, "status", jobId, "--json"], { cwd: repo, env: slowEnv }).stdout).job;
+    return current.status === "running" && current.turnId ? current : null;
+  });
+
+  // The interrupted turn ends first, and the run's own question about its background commands
+  // holds the shared runtime when the cancel asks it to stop them: that request was refused.
+  const cancelled = run("node", [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env: slowEnv });
+  assert.equal(cancelled.status, 0, cancelled.stderr);
+  const payload = JSON.parse(cancelled.stdout);
+  assert.equal(payload.turnInterrupted, true);
+  assert.equal(payload.backgroundStopped, true);
+  assert.ok(readFakeState().backgroundCleaned.includes(job.threadId));
+});
+
 test("a shared runtime that takes a few seconds to start is still the one the run uses", () => {
   const { repo, env } = setUp();
   // Busy machines (Windows CI runners) can take seconds to start the broker's Node process; a run

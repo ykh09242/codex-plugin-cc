@@ -2209,6 +2209,26 @@ async function readRunningTurnId(client, threadId) {
   }
 }
 
+// The shared runtime answers "busy" while another client's request runs there. As an interrupted
+// turn ends, the job's own worker lists and stops its background commands, so a cancel that came
+// right then was refused: it then reported nothing stopped, or left the turn running. Try again
+// for a moment instead.
+const BROKER_BUSY_RETRY_MS = 5000;
+
+async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKER_BUSY_RETRY_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await client.request(method, params);
+    } catch (error) {
+      if (client.transport !== "broker" || error?.rpcCode !== BROKER_BUSY_RPC_CODE || Date.now() >= deadline) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false, stopBackground = false }) {
   if (!threadId || !turnId) {
     return {
@@ -2237,12 +2257,12 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
     }
     const runningTurnId = (await readRunningTurnId(client, threadId)) ?? turnId;
-    await client.request("turn/interrupt", { threadId, turnId: runningTurnId });
+    await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId: runningTurnId });
     // The commands the job started in the background would otherwise keep running in the shared
     // runtime until the session ends.
     const backgroundStopped =
       stopBackground && client.transport === "broker"
-        ? await client.request("thread/backgroundTerminals/clean", { threadId }).then(
+        ? await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId }).then(
             () => true,
             () => false
           )
