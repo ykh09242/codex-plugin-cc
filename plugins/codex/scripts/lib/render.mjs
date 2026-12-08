@@ -356,6 +356,49 @@ export function renderRateLimitLines(rateLimits, nowMs = Date.now()) {
   return lines;
 }
 
+/** Lines for Codex's MCP servers, or [] when setup did not read them. */
+export function renderMcpServerLines(mcpServers) {
+  if (!mcpServers) {
+    return [];
+  }
+  if (!mcpServers.available) {
+    return [`- not available (${mcpServers.detail || "Codex did not list them"})`];
+  }
+  if (mcpServers.servers.length === 0) {
+    return ["- none configured"];
+  }
+  return mcpServers.servers.map((server) => {
+    const name = server.plugin ? `${server.name} (from plugin ${server.plugin})` : server.name;
+    switch (server.state) {
+      case "disabled":
+        return `- ${name}: disabled`;
+      case "needsLogin":
+        return `- ${name}: needs login (\`!codex mcp login ${server.name}\`)`;
+      case "failed":
+        return `- ${name}: failed to start: ${server.error}`;
+      default:
+        return `- ${name}: ready, ${server.tools} ${server.tools === 1 ? "tool" : "tools"}`;
+    }
+  });
+}
+
+/** Lines for the permission profiles `--permissions` can name, or [] when setup did not read them. */
+export function renderPermissionProfileLines(permissionProfiles) {
+  if (!permissionProfiles?.available || permissionProfiles.profiles.length === 0) {
+    return [];
+  }
+  const builtIn = permissionProfiles.profiles.filter((profile) => profile.id.startsWith(":") && profile.allowed);
+  const lines = builtIn.length > 0 ? [`- built in: ${builtIn.map((profile) => profile.id).join(", ")}`] : [];
+  for (const profile of permissionProfiles.profiles) {
+    if (profile.id.startsWith(":") && profile.allowed) {
+      continue;
+    }
+    const note = profile.allowed ? profile.description : "not allowed by your Codex requirements";
+    lines.push(`- ${profile.id}${note ? `: ${note}` : ""}`);
+  }
+  return lines;
+}
+
 export function renderSetupReport(report) {
   const lines = [
     "# Codex Setup",
@@ -384,6 +427,16 @@ export function renderSetupReport(report) {
 
   if (report.modelWarnings?.length > 0) {
     lines.push("Model warnings:", ...report.modelWarnings.map((warning) => `- ${warning}`), "");
+  }
+
+  const mcpLines = renderMcpServerLines(report.mcpServers);
+  if (mcpLines.length > 0) {
+    lines.push("Codex MCP servers:", ...mcpLines, "");
+  }
+
+  const profileLines = renderPermissionProfileLines(report.permissionProfiles);
+  if (profileLines.length > 0) {
+    lines.push("Permission profiles (for /codex:rescue --permissions):", ...profileLines, "");
   }
 
   if (report.actionsTaken.length > 0) {

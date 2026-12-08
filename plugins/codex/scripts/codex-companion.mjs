@@ -410,8 +410,15 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   const {
     rateLimits = null,
     models = null,
+    mcpServers = null,
+    permissionProfiles = null,
     ...authStatus
-  } = await getCodexAuthStatus(cwd, { includeRateLimits: true, includeModels: true });
+  } = await getCodexAuthStatus(cwd, {
+    includeRateLimits: true,
+    includeModels: true,
+    includeMcpServers: true,
+    includePermissionProfiles: true
+  });
   const config = getConfig(workspaceRoot);
   const modelWarnings = describeConfiguredModelProblems(models, config);
 
@@ -422,6 +429,11 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   if (codexStatus.available && !authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
     nextSteps.push("Run `!codex login`.");
     nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
+  }
+  for (const server of mcpServers?.servers ?? []) {
+    if (server.state === "needsLogin") {
+      nextSteps.push(`Run \`!codex mcp login ${server.name}\` to sign Codex in to the ${server.name} MCP server.`);
+    }
   }
   if (!config.stopReviewGate) {
     nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
@@ -436,6 +448,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     rateLimits,
     models,
     modelWarnings,
+    mcpServers,
+    permissionProfiles,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     reviewGate: {
