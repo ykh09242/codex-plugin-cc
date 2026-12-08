@@ -93,6 +93,8 @@ function buildConfigReadResult() {
       return { config: { model_provider: "local-llm", model: "qwen-coder", model_providers: { "local-llm": { name: "Local LLM", requires_openai_auth: false } } }, origins: {} };
     case "luna-config-model":
       return { config: { model_provider: "openai", model: "gpt-6-luna" }, origins: {} };
+    case "plan-tool-off":
+      return { config: { model_provider: "openai", tools: { update_plan: { enabled: false } } }, origins: {} };
     case "provider-no-auth":
       return {
         config: { model_provider: "ollama" },
@@ -511,7 +513,7 @@ rl.on("line", (line) => {
         }
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
-        state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
+        state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         break;
@@ -833,6 +835,23 @@ rl.on("line", (line) => {
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
+	        } else if (BEHAVIOR === "with-plan") {
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          const planUpdate = (threadId, plan) => ({ method: "turn/plan/updated", params: { threadId, turnId, explanation: threadId === thread.id ? "Fix the parser first." : null, plan } });
+	          send(planUpdate("thr_subagent", [{ step: "Subagent private step", status: "inProgress" }]));
+	          send(planUpdate(thread.id, [
+	            { step: "Read the parser", status: "completed" },
+	            { step: "Fix the off-by-one", status: "inProgress" },
+	            { step: "Run the tests", status: "pending" }
+	          ]));
+	          setTimeout(() => {
+	            send(planUpdate(thread.id, [
+	              { step: "Read the parser", status: "completed" },
+	              { step: "Fix the off-by-one", status: "completed" },
+	              { step: "Run the tests", status: "completed" }
+	            ]));
+	            emitTurnCompleted(thread.id, turnId, items);
+	          }, 2500);
 	        } else if (BEHAVIOR === "turn-fails-with-error") {
 	          const turnError = {
 	            message: 'unexpected status 400 Bad Request: {\\n  "error": {\\n    "message": "Unsupported value: ultra is not supported with this model.",\\n    "type": "invalid_request_error"\\n  }\\n}',

@@ -106,6 +106,12 @@ function formatCodexResumeCommand(job) {
   return `codex resume ${job.threadId}`;
 }
 
+function formatPhaseCell(job) {
+  const plan = Array.isArray(job.plan) && job.plan.length > 0 ? job.plan : null;
+  const planCell = plan ? `plan ${plan.filter((entry) => entry.status === "completed").length}/${plan.length}` : null;
+  return [job.phase, planCell].filter(Boolean).join(", ");
+}
+
 function appendActiveJobsTable(lines, jobs) {
   lines.push("Active jobs:");
   lines.push("| Job | Kind | Status | Phase | Elapsed | Codex Session ID | Summary | Actions |");
@@ -116,7 +122,7 @@ function appendActiveJobsTable(lines, jobs) {
       actions.push(`/codex:cancel ${job.id}`);
     }
     lines.push(
-      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(job.phase ?? "")} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(job.threadId ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |`
+      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(formatPhaseCell(job))} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(job.threadId ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |`
     );
   }
 }
@@ -170,6 +176,27 @@ function runtimeLines(job, indent = "") {
   return lines;
 }
 
+const PLAN_MARKERS = { completed: "[x]", inProgress: "[>]", pending: "[ ]" };
+
+export function formatPlanStep(entry) {
+  return `${PLAN_MARKERS[entry.status] ?? "[ ]"} ${entry.step}`;
+}
+
+/** "2 of 5 steps done, now: <step>" for a Codex plan. */
+export function summarizePlan(plan) {
+  if (!Array.isArray(plan) || plan.length === 0) {
+    return null;
+  }
+  const done = plan.filter((entry) => entry.status === "completed").length;
+  if (done === plan.length) {
+    return `all ${plan.length} steps done`;
+  }
+  const current = plan.find((entry) => entry.status === "inProgress");
+  const next = current ? null : plan.find((entry) => entry.status === "pending");
+  const position = current ? `, now: ${current.step}` : next ? `, next: ${next.step}` : "";
+  return `${done} of ${plan.length} steps done${position}`;
+}
+
 function pushJobDetails(lines, job, options = {}) {
   lines.push(`- ${formatJobLine(job)}`);
   if (job.summary) {
@@ -177,6 +204,15 @@ function pushJobDetails(lines, job, options = {}) {
   }
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
+  }
+  const planSummary = summarizePlan(job.plan);
+  if (planSummary) {
+    lines.push(`  Plan: ${planSummary}`);
+    if (options.showPlanSteps) {
+      for (const entry of job.plan) {
+        lines.push(`    ${formatPlanStep(entry)}`);
+      }
+    }
   }
   lines.push(...runtimeLines(job, "  "));
   if (job.status === "failed" && job.errorMessage) {
@@ -630,6 +666,7 @@ export function renderJobStatusReport(job, options = {}) {
     showElapsed: job.status === "queued" || job.status === "running",
     showDuration: job.status !== "queued" && job.status !== "running",
     showLog: true,
+    showPlanSteps: true,
     showCancelHint: true,
     showResultHint: true,
     showReviewHint: true

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:status` shows how far a rescue job got through Codex's plan: `plan 2/5` in the active jobs table, `Plan: 2 of 5 steps done, now: <step>` in the job details, and the whole checklist for one job (`plan` in `--json`). Rescue runs turn on Codex's `update_plan` tool for this, which Codex leaves off by default, unless your config sets `tools.update_plan.enabled = false`
 - `/codex:status` also lists the jobs running in other repositories and those another Claude session started in this one (`Also running:`), and counts the other repositories' jobs with a pointer to `--all-workspaces`
 - `/codex:rescue --network` turns on network access and keeps the rest of the sandbox, `--allow-git` lets Codex write the repository's `.git` (worktrees included) so it can commit with the network still off, and `--auto-review` lets Codex's reviewer agent approve or deny Codex's requests to go past its sandbox; results list the reviewer's decisions under `Auto-review decisions:` (`autoReviews` in `--json`)
 - Approval requests, MCP forms and questions Codex sends during a run are declined the way a person would decline them, instead of being answered with an "unsupported request" error
