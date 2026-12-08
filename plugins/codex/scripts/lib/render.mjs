@@ -640,6 +640,31 @@ function withNewline(text) {
   return text.endsWith("\n") ? text : `${text}\n`;
 }
 
+function formatBackgroundProcess(entry) {
+  return `- ${entry?.command ?? "(unknown command)"}${entry?.processId ? ` (process ${entry.processId})` : ""}`;
+}
+
+/**
+ * The footer on the commands Codex left running in the background: stopped when the run ended, or
+ * still running with --keep-processes.
+ */
+export function renderBackgroundProcesses(backgroundProcesses) {
+  const stopped = backgroundProcesses?.stopped ?? [];
+  const running = backgroundProcesses?.running ?? [];
+  const lines = [];
+  if (stopped.length > 0) {
+    lines.push("", "Stopped the background processes Codex left running:", ...stopped.map(formatBackgroundProcess));
+  }
+  if (running.length > 0) {
+    lines.push(
+      "",
+      "Still running in the background (they stop when this Claude Code session ends, or with /codex:cancel while a job runs on the thread):",
+      ...running.map(formatBackgroundProcess)
+    );
+  }
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
 /** After a proposed plan: how to have Codex carry it out on the same thread. */
 export function renderPlanNextStep(hasPlan) {
   return hasPlan ? "\nTo carry out this plan: /codex:rescue --resume --write <go ahead, or what to change>.\n" : "";
@@ -648,7 +673,7 @@ export function renderPlanNextStep(hasPlan) {
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
-  const footer = `${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -787,7 +812,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 
@@ -828,7 +853,7 @@ function pickDefined(source, keys) {
   return picked;
 }
 
-export function renderCancelReport(job) {
+export function renderCancelReport(job, options = {}) {
   const lines = [
     "# Codex Cancel",
     "",
@@ -841,6 +866,9 @@ export function renderCancelReport(job) {
   }
   if (job.summary) {
     lines.push(`- Summary: ${job.summary}`);
+  }
+  if (options.backgroundStopped) {
+    lines.push("- Stopped the commands it started in the background.");
   }
   lines.push("- Check `/codex:status` for the updated queue.");
 
