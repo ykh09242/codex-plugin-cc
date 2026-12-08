@@ -21,9 +21,22 @@ function connectToEndpoint(endpoint) {
   return net.createConnection({ path: target.path });
 }
 
-export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
+// How long a command waits for the session's shared runtime to start listening. Starting Node
+// takes well over the old 2 seconds on a busy Windows machine, and a command that gave up ran on
+// a one-off app-server instead, without the shared runtime's follow-ups, steering and cleanup. A
+// broker that crashes ends the wait at once.
+const BROKER_STARTUP_TIMEOUT_MS = 15000;
+
+/**
+ * Waits for a broker to accept connections. `isAlive`, when given, ends the wait early once the
+ * broker process is known to have exited.
+ */
+export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000, { isAlive = null } = {}) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (isAlive && !isAlive()) {
+      return false;
+    }
     const remainingMs = timeoutMs - (Date.now() - start);
     if (remainingMs <= 0) {
       break;
@@ -176,16 +189,23 @@ export async function ensureBrokerSession(cwd, options = {}) {
     logFile,
     env: options.env ?? process.env
   });
+  let exited = false;
+  child.once("exit", () => {
+    exited = true;
+  });
 
-  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
+  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? BROKER_STARTUP_TIMEOUT_MS, {
+    isAlive: () => !exited
+  });
   if (!ready) {
+    // A broker that is still starting would otherwise come up later with no session pointing at it.
     teardownBrokerSession({
       endpoint,
       pidFile,
       logFile,
       sessionDir,
-      pid: child.pid ?? null,
-      killProcess: options.killProcess ?? null
+      pid: exited ? null : (child.pid ?? null),
+      killProcess: options.killProcess ?? ((pid) => process.kill(pid))
     });
     return null;
   }

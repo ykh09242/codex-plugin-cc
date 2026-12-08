@@ -29,3 +29,11 @@ test("waitForBrokerEndpoint returns false when connect hangs past the timeout", 
   assert.equal(ready, false);
   assert.equal(Date.now() - started < 1000, true);
 });
+
+test("waitForBrokerEndpoint stops waiting once the broker process has exited", async () => {
+  const started = Date.now();
+  const ready = await waitForBrokerEndpoint("unix:/tmp/codex-exited-broker.sock", 10000, { isAlive: () => false });
+
+  assert.equal(ready, false);
+  assert.equal(Date.now() - started < 1000, true);
+});
