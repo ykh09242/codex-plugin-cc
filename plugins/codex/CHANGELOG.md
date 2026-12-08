@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:rescue --goal` makes the task a Codex goal: Codex keeps starting turns until it marks the goal complete (or blocked), and `--goal-budget <tokens>` caps the tokens it may spend. Results end with a `Goal:` line on how it ended, `/codex:status` shows the goal's status and tokens, and `/codex:cancel` pauses the goal before it stops the turn so no further turns start. The shared broker keeps a goal's stream open across its turns
 - `/codex:steer [job-id] <message>` sends new instructions to a background rescue job while it runs: Codex reads the message at its next step instead of starting over, and the job log records it
 - A rescue run that can write files in a Git repository compares the working tree before and after the run, so `Files changed by Codex:` now also lists the files Codex changed with shell commands (formatters, `sed`, code generators), and `/codex:result <job> --diff` prints the patch of those changes (`diffFile` in `--json`). The snapshots are built in a temporary index and leave your index, stash and branches alone
 - `/codex:status` shows how far a rescue job got through Codex's plan: `plan 2/5` in the active jobs table, `Plan: 2 of 5 steps done, now: <step>` in the job details, and the whole checklist for one job (`plan` in `--json`). Rescue runs turn on Codex's `update_plan` tool for this, which Codex leaves off by default, unless your config sets `tools.update_plan.enabled = false`

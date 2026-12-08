@@ -36,9 +36,16 @@
  *   autoReviews: AutoReviewDecision[],
  *   guardianMessages: string[],
  *   plan: Array<{ step: string, status: string }> | null,
+ *   goalMode: boolean,
+ *   goal: CodexGoal | null,
+ *   goalTurnActive: boolean,
+ *   goalTurnCount: number,
+ *   goalIdleTimer: ReturnType<typeof setTimeout> | null,
+ *   lastGoalTurn: Turn | null,
  *   onProgress: ProgressReporter | null
  * }} TurnCaptureState
  * @typedef {{ status: string, riskLevel: string | null, action: string, rationale: string | null }} AutoReviewDecision
+ * @typedef {{ objective: string, status: string, tokenBudget: number | null, tokensUsed: number, timeUsedSeconds: number }} CodexGoal
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -478,8 +485,79 @@ function createTurnCaptureState(threadId, options = {}) {
     autoReviews: [],
     guardianMessages: [],
     plan: null,
+    goalMode: Boolean(options.goalMode),
+    goal: null,
+    goalTurnActive: Boolean(options.goalMode),
+    goalTurnCount: options.goalMode ? 1 : 0,
+    goalIdleTimer: null,
+    lastGoalTurn: null,
     onProgress: options.onProgress ?? null
   };
+}
+
+// After a goal turn ends with the goal still active, Codex starts the next one at once; this long
+// without one, the run stops waiting.
+const GOAL_CONTINUE_TIMEOUT_MS = 30_000;
+
+function normalizeGoal(goal) {
+  if (!goal || typeof goal !== "object") {
+    return null;
+  }
+  return {
+    objective: String(goal.objective ?? ""),
+    status: String(goal.status ?? "active"),
+    tokenBudget: Number.isFinite(goal.tokenBudget) ? goal.tokenBudget : null,
+    tokensUsed: Number(goal.tokensUsed) || 0,
+    timeUsedSeconds: Number(goal.timeUsedSeconds) || 0
+  };
+}
+
+function recordGoal(state, goal) {
+  const next = normalizeGoal(goal);
+  if (!next) {
+    return;
+  }
+  const statusChanged = state.goal?.status !== next.status;
+  state.goal = next;
+  if (statusChanged && next.status !== "active") {
+    emitProgress(state.onProgress, `Goal ${next.status}.`, null, { goal: next });
+  } else {
+    // Token counts move with every model request: update the job without a log line.
+    state.onProgress?.({ message: "", phase: null, goal: next });
+  }
+  if (state.goalMode && next.status !== "active" && !state.goalTurnActive) {
+    completeTurn(state, state.lastGoalTurn);
+  }
+}
+
+function startGoalTurn(state) {
+  if (state.goalIdleTimer) {
+    clearTimeout(state.goalIdleTimer);
+    state.goalIdleTimer = null;
+  }
+  if (!state.goalTurnActive) {
+    state.goalTurnActive = true;
+    state.goalTurnCount += 1;
+    // A later turn's answer replaces an earlier one, and an earlier turn's error no longer counts.
+    state.finalAnswerSeen = false;
+    state.error = null;
+  }
+}
+
+function finishGoalTurn(state, turn) {
+  state.goalTurnActive = false;
+  state.lastGoalTurn = turn ?? null;
+  if (!state.goal || state.goal.status !== "active") {
+    completeTurn(state, turn);
+    return;
+  }
+  state.goalIdleTimer = setTimeout(() => {
+    state.goalIdleTimer = null;
+    if (!state.goalTurnActive) {
+      completeTurn(state, state.lastGoalTurn);
+    }
+  }, GOAL_CONTINUE_TIMEOUT_MS);
+  state.goalIdleTimer.unref?.();
 }
 
 function recordPlan(state, params) {
@@ -626,7 +704,7 @@ function completeTurn(state, turn = null, options = {}) {
 }
 
 function scheduleInferredCompletion(state) {
-  if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+  if (state.goalMode || state.completed || state.finalTurn || !state.finalAnswerSeen) {
     return;
   }
 
@@ -652,6 +730,10 @@ function belongsToTurn(state, message) {
   const messageThreadId = extractThreadId(message);
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
+  }
+  // A goal run is every turn Codex starts on the thread until the goal stops.
+  if (state.goalMode && messageThreadId === state.threadId) {
+    return true;
   }
   const trackedTurnId = state.threadTurnIds.get(messageThreadId) ?? null;
   const messageTurnId = extractTurnId(message);
@@ -760,6 +842,9 @@ function applyTurnNotification(state, message) {
     case "turn/started":
       registerThread(state, message.params.threadId);
       state.threadTurnIds.set(message.params.threadId, message.params.turn.id);
+      if (state.goalMode && (message.params.threadId ?? null) === state.threadId) {
+        startGoalTurn(state);
+      }
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.add(message.params.threadId);
       }
@@ -844,9 +929,23 @@ function applyTurnNotification(state, message) {
       emitProgress(
         state.onProgress,
         `Turn ${message.params.turn.status === "completed" ? "completed" : message.params.turn.status}.`,
-        "finalizing"
+        state.goalMode ? null : "finalizing"
       );
+      if (state.goalMode) {
+        finishGoalTurn(state, message.params.turn);
+        break;
+      }
       completeTurn(state, message.params.turn);
+      break;
+    case "thread/goal/updated":
+      if ((message.params.threadId ?? null) === state.threadId) {
+        recordGoal(state, message.params.goal);
+      }
+      break;
+    case "thread/goal/cleared":
+      if ((message.params.threadId ?? null) === state.threadId && state.goal) {
+        recordGoal(state, { ...state.goal, status: "cleared" });
+      }
       break;
     default:
       break;
@@ -907,6 +1006,9 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     return await state.completion;
   } finally {
     clearCompletionTimer(state);
+    if (state.goalIdleTimer) {
+      clearTimeout(state.goalIdleTimer);
+    }
     client.setNotificationHandler(previousHandler ?? null);
   }
 }
@@ -1540,7 +1642,7 @@ export async function readCodexModelCatalog(cwd) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -1563,6 +1665,10 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
   let client = null;
   try {
     client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    if (pauseGoal) {
+      // Otherwise Codex would start the goal's next turn as soon as this one stops.
+      await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
+    }
     await client.request("turn/interrupt", { threadId, turnId });
     return {
       attempted: true,
@@ -1780,20 +1886,51 @@ export async function runAppServerTurn(cwd, options = {}) {
       writableRoots: options.writableRoots ?? []
     });
 
+    const goal = options.goal ?? null;
     const turnState = await captureTurn(
       client,
       threadId,
-      () =>
-        client.request("turn/start", {
+      async () => {
+        // The first turn carries the run's overrides (model, effort, sandbox), which later turns
+        // keep. A goal set while that turn runs takes it over, and Codex keeps starting turns
+        // until it marks the goal complete or blocked, or the token budget runs out.
+        const response = await client.request("turn/start", {
           threadId,
           input: buildTurnInput(prompt),
           model: options.model ?? null,
           effort: options.effort ?? null,
           ...(sandboxPolicy ? { sandboxPolicy } : {}),
           outputSchema: options.outputSchema ?? null
-        }),
-      { onProgress: options.onProgress }
+        });
+        if (goal) {
+          await client.request("thread/goal/set", {
+            threadId,
+            objective: prompt,
+            status: "active",
+            ...(goal.tokenBudget ? { tokenBudget: goal.tokenBudget } : {}),
+            origin: "user"
+          });
+          emitProgress(
+            options.onProgress,
+            `Goal set${goal.tokenBudget ? ` with a budget of ${goal.tokenBudget} tokens` : ""}.`,
+            null,
+            { goal: { objective: prompt, status: "active", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0, timeUsedSeconds: 0 } }
+          );
+        }
+        return response;
+      },
+      { onProgress: options.onProgress, goalMode: Boolean(goal) }
     );
+    if (goal) {
+      try {
+        const latest = await client.request("thread/goal/get", { threadId });
+        if (latest?.goal) {
+          turnState.goal = normalizeGoal(latest.goal);
+        }
+      } catch {
+        // The last goal update is enough.
+      }
+    }
 
     return {
       status: buildResultStatus(turnState),
@@ -1804,6 +1941,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       tokenUsage: summarizeTokenUsage(turnState),
       warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
       autoReviews: turnState.autoReviews,
+      goal: turnState.goal,
+      goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,

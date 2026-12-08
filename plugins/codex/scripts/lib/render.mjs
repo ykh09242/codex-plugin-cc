@@ -205,6 +205,10 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
   }
+  const goalLine = formatGoalLine(job.goal);
+  if (goalLine) {
+    lines.push(`  Goal: ${goalLine}`);
+  }
   const planSummary = summarizePlan(job.plan);
   if (planSummary) {
     lines.push(`  Plan: ${planSummary}`);
@@ -516,6 +520,44 @@ export function renderFileChanges(fileChanges, options = {}) {
   return `${lines.join("\n")}\n`;
 }
 
+const GOAL_OUTCOMES = {
+  complete: "Codex marked the goal complete",
+  blocked: "Codex marked the goal blocked: it could not make progress without help or a change outside its reach",
+  budgetLimited: "the goal stopped at its token budget",
+  usageLimited: "the goal stopped at the Codex usage limit",
+  paused: "the goal was paused",
+  cleared: "the goal was cleared",
+  active: "Codex stopped starting turns while the goal was still active"
+};
+
+/** "12.3k tokens of 200k" for a goal, or "12.3k tokens" without a budget. */
+function formatGoalTokens(goal) {
+  const used = `${formatTokenCount(goal.tokensUsed ?? 0)} tokens`;
+  return goal.tokenBudget ? `${used} of ${formatTokenCount(goal.tokenBudget)}` : used;
+}
+
+/** One line for a job's goal in status: "active, 12.3k tokens of 200k". */
+export function formatGoalLine(goal) {
+  if (!goal || typeof goal !== "object") {
+    return null;
+  }
+  return `${goal.status ?? "pending"}, ${formatGoalTokens(goal)}`;
+}
+
+/** The "Goal:" footer of a goal run: how it ended, after how many turns, and what it spent. */
+export function renderGoalOutcome(goal, goalTurns) {
+  if (!goal || typeof goal !== "object") {
+    return "";
+  }
+  const outcome = GOAL_OUTCOMES[goal.status] ?? `the goal ended as ${goal.status}`;
+  const turns = Number.isFinite(goalTurns) && goalTurns > 0 ? ` after ${goalTurns} turn${goalTurns === 1 ? "" : "s"}` : "";
+  const lines = ["", `Goal: ${outcome}${turns} (${formatGoalTokens(goal)}).`];
+  if (goal.status !== "complete") {
+    lines.push("Continue it with /codex:rescue --resume --goal <what is left>.");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 /** The "Auto-review decisions" footer: what Codex asked to do past its sandbox and the verdicts. */
 export function renderAutoReviews(autoReviews) {
   if (!Array.isArray(autoReviews) || autoReviews.length === 0) {
@@ -571,7 +613,7 @@ function withNewline(text) {
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
-  const footer = `${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -710,7 +752,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 

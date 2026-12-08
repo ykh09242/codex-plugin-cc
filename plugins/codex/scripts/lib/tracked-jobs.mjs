@@ -24,6 +24,7 @@ function normalizeProgressEvent(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return {
       plan: normalizePlan(value.plan),
+      goal: value.goal && typeof value.goal === "object" ? value.goal : null,
       message: String(value.message ?? "").trim(),
       phase: typeof value.phase === "string" && value.phase.trim() ? value.phase.trim() : null,
       threadId: typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null,
@@ -38,6 +39,7 @@ function normalizeProgressEvent(value) {
 
   return {
     plan: null,
+    goal: null,
     message: String(value ?? "").trim(),
     phase: null,
     threadId: null,
@@ -106,6 +108,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastModel = null;
   let lastEffort = null;
   let lastPlan = null;
+  let lastGoal = null;
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
@@ -147,6 +150,15 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       if (planKey !== lastPlan) {
         lastPlan = planKey;
         patch.plan = normalized.plan;
+        changed = true;
+      }
+    }
+
+    if (normalized.goal) {
+      const goalKey = JSON.stringify(normalized.goal);
+      if (goalKey !== lastGoal) {
+        lastGoal = goalKey;
+        patch.goal = normalized.goal;
         changed = true;
       }
     }

@@ -42,11 +42,19 @@ function send(socket, message) {
   socket.write(`${JSON.stringify(message)}\n`);
 }
 
-// Requests that act on another client's running turn: stopping it, or adding to it.
-const TURN_CONTROL_METHODS = new Set(["turn/interrupt", "turn/steer"]);
+// Requests that act on another client's running turn: stopping it, adding to it, or pausing the
+// goal that keeps starting new turns.
+const TURN_CONTROL_METHODS = new Set(["turn/interrupt", "turn/steer", "thread/goal/clear"]);
 
 function isTurnControlRequest(message) {
+  if (message?.method === "thread/goal/set") {
+    return message.params?.status === "paused";
+  }
   return TURN_CONTROL_METHODS.has(message?.method);
+}
+
+function isGoalStart(message) {
+  return message?.method === "thread/goal/set" && Boolean(message.params?.threadId) && (message.params.status ?? "active") === "active";
 }
 
 function writePidFile(pidFile) {
@@ -81,6 +89,9 @@ async function main() {
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  // While a thread has an active goal, Codex starts turn after turn on its own; the client that set
+  // the goal keeps the stream until the goal stops and its last turn ends.
+  let activeGoal = null;
   const sockets = new Set();
   const rememberedWarnings = [];
   let lastRequestSocket = null;
@@ -114,7 +125,35 @@ async function main() {
     if (activeStreamSocket === socket) {
       activeStreamSocket = null;
       activeStreamThreadIds = null;
+      activeGoal = null;
     }
+  }
+
+  function endStream(target) {
+    activeStreamSocket = null;
+    activeStreamThreadIds = null;
+    activeGoal = null;
+    if (activeRequestSocket === target) {
+      activeRequestSocket = null;
+    }
+  }
+
+  // Follows the goal's turns; returns true once the goal has stopped and no turn is running.
+  function goalStreamEnded(message) {
+    const threadId = message.params?.threadId ?? null;
+    if (!activeGoal || threadId !== activeGoal.threadId) {
+      return false;
+    }
+    if (message.method === "thread/goal/updated") {
+      activeGoal.settled = message.params?.goal?.status !== "active";
+    } else if (message.method === "thread/goal/cleared") {
+      activeGoal.settled = true;
+    } else if (message.method === "turn/started") {
+      activeGoal.turnRunning = true;
+    } else if (message.method === "turn/completed") {
+      activeGoal.turnRunning = false;
+    }
+    return activeGoal.settled && !activeGoal.turnRunning;
   }
 
   function routeNotification(message) {
@@ -128,6 +167,12 @@ async function main() {
       return;
     }
     send(target, message);
+    if (activeGoal && activeStreamSocket === target) {
+      if (goalStreamEnded(message)) {
+        endStream(target);
+      }
+      return;
+    }
     if (message.method === "turn/completed" && activeStreamSocket === target) {
       const threadId = message.params?.threadId ?? null;
       if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
@@ -248,6 +293,14 @@ async function main() {
           if (isStreaming) {
             activeStreamSocket = socket;
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+          } else if (isGoalStart(message) && (!activeStreamSocket || activeStreamSocket === socket)) {
+            // Set during the client's own turn, the goal takes over that turn; set on an idle
+            // thread, it starts one.
+            const turnRunning = activeStreamSocket === socket;
+            activeStreamSocket = socket;
+            activeStreamThreadIds = activeStreamThreadIds ?? new Set();
+            activeStreamThreadIds.add(message.params.threadId);
+            activeGoal = { threadId: message.params.threadId, settled: false, turnRunning };
           }
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;
