@@ -151,6 +151,7 @@ Examples:
 /codex:rescue fix the failing test with the smallest safe patch
 /codex:rescue --resume apply the top fix from the last run
 /codex:rescue --fork try the fix in the parser instead of the caller
+/codex:rescue --resume task-abc123 also cover the empty-input case
 /codex:rescue --model gpt-6.2-astra --effort high trace the flaky integration test across services
 /codex:rescue --model gpt-6-luna fix the typo in the error message
 /codex:rescue --background investigate the regression
@@ -177,6 +178,7 @@ Ask Codex to redesign the database connection to be more resilient.
 - when Codex is retiring the model a run uses, or reports a deprecated or broken setting, the result ends with a `Codex warnings:` list.
 - the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo
+- `--resume <job-id>` continues a particular rescue job instead of the latest one, and `--fork <job-id>` copies that job's thread; put the id right after the flag. It can be a job from another Claude Code session in this repository, a unique prefix of the id works, and `/codex:status` shows which job a run continues. A job that is still running cannot be resumed (steer it instead), but it can be forked. A mistyped id stops before the run starts, also in the background.
 - `--fork` copies the latest rescue thread, with everything Codex has read and done there, into a new thread and runs your prompt in the copy, so you can try a different approach while the original thread stays as it was. It keeps the original run's model unless you pass `--model`. It also works while that job is still running: the copy gets the work so far, and the job keeps going. A later `--resume` continues the copy, the newest rescue thread.
 - rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off. Instead of dropping every protection with `danger-full-access`, you can open just what the task needs:
   - `--network` turns the network on and keeps the rest of the sandbox, for a task that has to install packages or fetch something.

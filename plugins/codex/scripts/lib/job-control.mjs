@@ -405,6 +405,36 @@ export function resolveResultJob(cwd, reference) {
 }
 
 /**
+ * The rescue job that `--resume <job-id>` continues or `--fork <job-id>` copies, by id or unique
+ * prefix, from any session in this repository. It must have a Codex thread; `--resume` also needs
+ * it to have finished, since its thread is busy while it runs.
+ */
+export function resolveTaskSourceJob(cwd, reference, { action, excludeJobId = null } = {}) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== excludeJobId);
+  const review = allJobs.find((job) => job.jobClass !== "task" && job.id === reference);
+  if (review) {
+    throw new Error(`Job ${review.id} is a review; --${action} continues rescue jobs.`);
+  }
+  let job;
+  try {
+    job = matchJobReference(allJobs.filter((entry) => entry.jobClass === "task"), reference);
+  } catch (error) {
+    if (/ambiguous/.test(error.message)) {
+      throw error;
+    }
+    throw new Error(`No rescue job found for "${reference}" in this repository. Run /codex:status to list them.`);
+  }
+  if (!job.threadId) {
+    throw new Error(`Job ${job.id} has no Codex thread to ${action === "fork" ? "copy" : "continue"}.`);
+  }
+  if (action === "resume" && isActiveStatus(job.status)) {
+    throw new Error(`Job ${job.id} is still ${job.status}. Steer it with /codex:steer, or wait for it to finish before you resume it.`);
+  }
+  return job;
+}
+
+/**
  * The rescue job `/codex:ask` asks: the one named (running or finished), else the session's only
  * running rescue job, else its latest finished one.
  */

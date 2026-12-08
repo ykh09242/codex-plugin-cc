@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:rescue --resume <job-id>` continues a particular rescue job's thread and `--fork <job-id>` copies it, instead of the latest one: any session's job in the repository, by id or unique prefix. The run's status shows `Continues: <job>`; a running job cannot be resumed but can be forked, and a mistyped id stops before a background run starts
 - `/codex:cancel` and `/codex:steer` now act on the turn Codex is running, which they ask Codex for, instead of the job's recorded turn: for a goal or a queued follow-up Codex starts turns on its own, and the record could still name the previous one, so cancel let the current turn run to its end and steer was refused
 - `/codex:ask [job-id] <question>` asks a running or finished rescue job a side question (`thread/sample`): Codex answers from the job's thread, including a turn still running, and neither the question nor the answer is added to the thread, so a running job keeps going. It defaults to the session's running rescue job, else its latest finished one, works with a job id from another repository, and records the question in the job's log. The shared broker lets the question through while a job streams
 
