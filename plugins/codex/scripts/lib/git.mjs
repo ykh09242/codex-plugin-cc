@@ -27,6 +27,28 @@ function gitChecked(cwd, args, options = {}) {
   return runCommandChecked("git", [...GIT_CONFIG_ARGS, ...args], { cwd, ...options, shell: false });
 }
 
+// Each state read and write needs the repository root, so one command asked git for it dozens of
+// times: slow on Windows, where starting a process costs far more. A folder's repository root
+// does not change while a command runs, so each process asks git once per folder. Lookups git
+// could not run for (not installed, say) are not kept.
+const topLevelLookups = new Map();
+
+/** `git rev-parse --show-toplevel` for the folder: `root` is null outside a repository. */
+function lookUpTopLevel(cwd) {
+  const key = path.resolve(cwd ?? process.cwd());
+  const cached = topLevelLookups.get(key);
+  if (cached) {
+    return cached;
+  }
+  const result = git(cwd, ["rev-parse", "--show-toplevel"]);
+  const errorCode = result.error && "code" in result.error ? result.error.code : null;
+  const lookup = { root: !result.error && result.status === 0 ? result.stdout.trim() : null, errorCode };
+  if (!result.error) {
+    topLevelLookups.set(key, lookup);
+  }
+  return lookup;
+}
+
 // NUL-separated output keeps every file name intact, whatever characters it contains.
 function listFilesZ(cwd, args) {
   return String(gitChecked(cwd, [...args, "-z"]).stdout).split("\0").filter(Boolean);
@@ -91,15 +113,14 @@ function buildBranchComparison(cwd, baseRef) {
 }
 
 export function ensureGitRepository(cwd) {
-  const result = git(cwd, ["rev-parse", "--show-toplevel"]);
-  const errorCode = result.error && "code" in result.error ? result.error.code : null;
+  const { root, errorCode } = lookUpTopLevel(cwd);
   if (errorCode === "ENOENT") {
     throw new Error("git is not installed. Install Git and retry.");
   }
-  if (result.status !== 0) {
+  if (root === null) {
     throw new Error("This command must run inside a Git repository.");
   }
-  return result.stdout.trim();
+  return root;
 }
 
 /**
@@ -131,11 +152,10 @@ const SNAPSHOT_CHANGE_KINDS = { A: "added", D: "deleted", M: "modified", T: "mod
  * they are. Returns `{ root, tree }`, or null outside a repository or when git fails.
  */
 export function snapshotWorkingTree(cwd) {
-  const top = git(cwd, ["rev-parse", "--show-toplevel"]);
-  if (top.status !== 0 || top.error) {
+  const { root } = lookUpTopLevel(cwd);
+  if (root === null) {
     return null;
   }
-  const root = top.stdout.trim();
   const indexPath = git(root, ["rev-parse", "--git-path", "index"]);
   if (indexPath.status !== 0 || indexPath.error) {
     return null;
@@ -203,7 +223,9 @@ export function snapshotPatch(before, after) {
 }
 
 export function getRepoRoot(cwd) {
-  return gitChecked(cwd, ["rev-parse", "--show-toplevel"]).stdout.trim();
+  const { root } = lookUpTopLevel(cwd);
+  // Outside a repository, git's own failure says why.
+  return root ?? gitChecked(cwd, ["rev-parse", "--show-toplevel"]).stdout.trim();
 }
 
 export function detectDefaultBranch(cwd) {
@@ -578,11 +600,10 @@ function describePathForFingerprint(root, relativePath) {
  * happened since its last review. Returns null outside a Git repository or when Git fails.
  */
 export function getWorkingTreeFingerprint(cwd) {
-  const top = git(cwd, ["rev-parse", "--show-toplevel"]);
-  if (top.error || top.status !== 0) {
+  const { root } = lookUpTopLevel(cwd);
+  if (root === null) {
     return null;
   }
-  const root = top.stdout.trim();
   const head = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   const index = git(root, ["diff", "--cached", "--raw", "-z", "--no-ext-diff"], { maxBuffer: FINGERPRINT_MAX_BUFFER });
   const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
