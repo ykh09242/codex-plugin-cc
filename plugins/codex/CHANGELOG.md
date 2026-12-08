@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `/codex:ask [job-id] <question>` asks a running or finished rescue job a side question (`thread/sample`): Codex answers from the job's thread, including a turn still running, and neither the question nor the answer is added to the thread, so a running job keeps going. It defaults to the session's running rescue job, else its latest finished one, works with a job id from another repository, and records the question in the job's log. The shared broker lets the question through while a job streams
+
 ## 1.3.0
 
 - Rescue runs that can write outside a Git repository now keep a diff too: with no working tree to compare, the plugin saves the diff Codex reports for the edits it made with its patch tool (`turn/diff/updated`, the latest per turn), so `Full diff: /codex:result <job> --diff` works there. The diff notes that shell edits are not in it, and `--json` marks it `diffSource: "codex"`

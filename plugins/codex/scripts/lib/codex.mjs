@@ -2054,6 +2054,73 @@ export async function queueAppServerFollowUp(cwd, { threadId, message }) {
   }
 }
 
+/**
+ * Asks a job's Codex thread a side question (`thread/sample`): the model answers from everything
+ * the thread holds, including a turn still running, and neither the question nor the answer is
+ * added to the thread. A running job is reached in the shared runtime; a finished one is loaded
+ * first. Returns `{ answered, text, turnId, detail }`; text is null when Codex tried to use a tool
+ * instead of answering.
+ */
+export async function askAppServerThread(cwd, { threadId, question, running }) {
+  if (!threadId) {
+    return { answered: false, text: null, turnId: null, detail: "the job has not started its Codex thread yet; try again in a moment" };
+  }
+  const ask = async (client, { load }) => {
+    if (load) {
+      await client.request("thread/resume", { threadId, cwd, excludeTurns: true });
+    }
+    const turns = await client.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
+    const turn = turns?.data?.[0] ?? null;
+    if (!turn?.id) {
+      return { answered: false, text: null, turnId: null, detail: "the job's thread has no turn to ask about yet" };
+    }
+    const response = await client.request("thread/sample", {
+      threadId,
+      expectedTurnId: turn.id,
+      allowInProgressTurn: true,
+      prompt: question
+    });
+    const text = typeof response?.text === "string" && response.text.trim() ? response.text.trim() : null;
+    return { answered: true, text, turnId: turn.id, detail: null };
+  };
+
+  if (!running) {
+    try {
+      return await withAppServer(cwd, (client) => ask(client, { load: true }));
+    } catch (error) {
+      return { answered: false, text: null, turnId: null, detail: readableCodexErrorMessage(error) };
+    }
+  }
+
+  // A running job's thread lives in the shared runtime of the repository that started it.
+  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+    return {
+      answered: false,
+      text: null,
+      turnId: null,
+      detail: "no shared Codex runtime is running for this repository, so the job's thread cannot be reached"
+    };
+  }
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    return await ask(client, { load: false });
+  } catch (error) {
+    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+      return {
+        answered: false,
+        text: null,
+        turnId: null,
+        detail:
+          "the shared Codex runtime is busy with another request; try again in a moment. A runtime started before the plugin was updated only answers after a new Claude Code session starts."
+      };
+    }
+    return { answered: false, text: null, turnId: null, detail: readableCodexErrorMessage(error) };
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 export async function steerAppServerTurn(cwd, { threadId, turnId, message }) {
   if (!threadId || !turnId) {
     return { sent: false, detail: "the job has not started its Codex turn yet; try again in a moment" };

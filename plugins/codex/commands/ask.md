@@ -1,0 +1,9 @@
+---
+description: Ask a running or finished rescue job a side question (what it is doing, why it chose something) without interrupting it or adding to its thread; a job id from another repository works too
+argument-hint: '[job-id] <question>'
+allowed-tools: Bash(node:*)
+---
+
+!`node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" ask "$ARGUMENTS"`
+
+Present the command output to the user as-is. If it failed, show the error and do not retry on your own.

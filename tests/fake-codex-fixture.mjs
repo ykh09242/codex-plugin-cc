@@ -666,6 +666,38 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/turns/list": {
+        const thread = ensureThread(state, message.params.threadId);
+        const data = thread.lastTurnId
+          ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : "completed", items: [] }]
+          : [];
+        send({ id: message.id, result: { data, nextCursor: null } });
+        break;
+      }
+
+      case "thread/sample": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("thread/sample requires experimentalApi capability");
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        if (message.params.expectedTurnId !== thread.lastTurnId) {
+          throw new Error("expected turn " + message.params.expectedTurnId + " is not the latest turn");
+        }
+        if (interruptibleTurns.has(thread.lastTurnId) && !message.params.allowInProgressTurn) {
+          throw new Error("sample source must be idle");
+        }
+        state.samples = (state.samples || []).concat([{
+          threadId: message.params.threadId,
+          turnId: message.params.expectedTurnId,
+          inProgress: interruptibleTurns.has(thread.lastTurnId),
+          prompt: message.params.prompt
+        }]);
+        saveState(state);
+        const text = BEHAVIOR === "sample-tool-call" ? null : "Side answer: " + message.params.prompt;
+        send({ id: message.id, result: { sourceTurnId: thread.lastTurnId, responseId: "resp_sample", text, inputTokens: 10, cachedInputTokens: 8, outputTokens: 4 } });
+        break;
+      }
+
       case "mcpServerStatus/list": {
         if (BEHAVIOR === "mcp-status-unsupported") {
           send({ id: message.id, error: { code: -32601, message: "Unsupported method: mcpServerStatus/list" } });
@@ -827,6 +859,7 @@ rl.on("line", (line) => {
           .join("\\n");
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
+        thread.lastTurnId = turnId;
 	        if (requiresExperimental("collaborationMode", message, state)) {
 	          throw new Error("turn/start.collaborationMode requires experimentalApi capability");
 	        }

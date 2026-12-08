@@ -11,7 +11,7 @@ they already have.
 
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
-- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, `/codex:steer`, `/codex:cancel`, and `/codex:clear` to delegate work, hand off sessions, and manage background jobs
+- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, `/codex:ask`, `/codex:steer`, `/codex:cancel`, and `/codex:clear` to delegate work, hand off sessions, and manage background jobs
 
 ## Requirements
 
@@ -247,7 +247,7 @@ Examples:
 
 For a rescue run that could write files in a Git repository, the plugin compares the working tree before and after the run, so `Files changed by Codex:` also lists the files Codex changed with shell commands (a formatter, `sed`, a code generator), not only the ones it edited with its patch tool. Ignored files only show up when Codex edited them with its patch tool. The comparison covers the whole working tree, so edits someone else makes in the repository during the run show up too. `--diff` prints the patch of those changes. The plugin builds the snapshots in a temporary index, so your index, stash and branches stay as they are. In a folder that is not a Git repository there is nothing to compare with, so the plugin keeps the diff Codex itself reports for the edits it made with its patch tool, and `--diff` says that changes made by shell commands are not in it.
 
-A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status`, `/codex:steer` and `/codex:cancel` look it up in the repository that recorded it.
+A job id works from any repository: when it is not in the current one, `/codex:result`, `/codex:status`, `/codex:ask`, `/codex:steer` and `/codex:cancel` look it up in the repository that recorded it.
 
 ### `/codex:cancel`
 
@@ -272,6 +272,17 @@ Examples:
 /codex:steer also update the README
 /codex:steer task-abc123 leave the public API as it is
 /codex:steer --queue when you are done, add a changelog entry
+```
+
+### `/codex:ask`
+
+Asks a rescue job a side question, such as what it is doing now or why it chose a fix, and shows Codex's answer. Codex answers from everything the job's thread holds, including a turn that is still running, but the question and the answer are not added to the thread: a running job keeps going undisturbed, and a later `--resume` does not see them. Without a job id it asks this session's running rescue job, or its latest finished one. Codex answers in words only; if it tries to run a tool to find out, the answer says so. Each question uses a little of your Codex usage.
+
+Examples:
+
+```bash
+/codex:ask what are you working on right now?
+/codex:ask task-abc123 why did you change the retry logic instead of the timeout?
 ```
 
 ### `/codex:clear`
