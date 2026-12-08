@@ -18,7 +18,7 @@ const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact
 // Warnings about the Codex setup as a whole (a deprecated setting, a config problem). Codex sends
 // them once, often when no client is listening, so the broker keeps them and hands them to every
 // client that connects.
-const SESSION_WARNING_METHODS = new Set(["deprecationNotice", "configWarning"]);
+const SESSION_WARNING_METHODS = new Set(["deprecationNotice", "configWarning", "windows/worldWritableWarning"]);
 const MAX_REMEMBERED_WARNINGS = 20;
 
 function isSessionWarning(message) {

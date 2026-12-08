@@ -320,6 +320,8 @@ It also lists the models Codex offers your account with the reasoning efforts ea
 
 It checks the MCP servers Codex is configured with, its own and its plugins', by starting them the way a run does: each one shows as ready with its tool count, failed to start with the reason, disabled, or needing a login, with the `!codex mcp login <name>` command to run. A broken server otherwise only shows up as a warning in the middle of a run. Last, it lists the permission profiles [`/codex:rescue --permissions`](#codexrescue) can name in this folder.
 
+On Windows it also checks the sandbox Codex runs commands in there, which enforces read-only and workspace-write runs once it is set up: ready, not set up, or needing to be set up again after a Codex update. `/codex:setup --windows-sandbox elevated` has Codex set it up with its own sandbox users and rules; Windows asks you to approve an administrator prompt, and setup waits for it. Where administrator setup is blocked, `--windows-sandbox unelevated` sets up the weaker variant that runs commands with a restricted token of your own user. Runs on Windows also warn when Codex finds folders every Windows user can write, since sandboxed commands can still change them.
+
 You can also use `/codex:setup` to manage the optional review gate.
 
 #### Enabling review gate

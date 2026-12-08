@@ -405,6 +405,23 @@ export function renderPermissionProfileLines(permissionProfiles) {
   return lines;
 }
 
+/** The Checks line for Codex's Windows sandbox, or null off Windows. */
+export function formatWindowsSandbox(windowsSandbox) {
+  if (!windowsSandbox) {
+    return null;
+  }
+  switch (windowsSandbox.status) {
+    case "ready":
+      return "ready";
+    case "notConfigured":
+      return "not set up";
+    case "updateRequired":
+      return "needs to be set up again for this Codex version";
+    default:
+      return `unknown${windowsSandbox.detail ? ` (${windowsSandbox.detail})` : ""}`;
+  }
+}
+
 export function renderSetupReport(report) {
   const lines = [
     "# Codex Setup",
@@ -417,9 +434,13 @@ export function renderSetupReport(report) {
     `- codex: ${report.codex.detail}`,
     `- auth: ${report.auth.detail}`,
     `- session runtime: ${report.sessionRuntime.label}`,
-    `- review gate: ${formatReviewGate(report)}`,
-    ""
+    `- review gate: ${formatReviewGate(report)}`
   ];
+  const windowsSandbox = formatWindowsSandbox(report.windowsSandbox);
+  if (windowsSandbox) {
+    lines.push(`- Windows sandbox: ${windowsSandbox}`);
+  }
+  lines.push("");
 
   const usageLines = renderRateLimitLines(report.rateLimits);
   if (usageLines.length > 0) {

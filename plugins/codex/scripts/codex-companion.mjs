@@ -31,7 +31,8 @@ import {
     readCodexModelCatalog,
     readOutputSchema,
     runAppServerReview,
-    runAppServerTurn
+    runAppServerTurn,
+    setUpWindowsSandbox
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
@@ -461,12 +462,15 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     models = null,
     mcpServers = null,
     permissionProfiles = null,
+    windowsSandbox = null,
     ...authStatus
   } = await getCodexAuthStatus(cwd, {
     includeRateLimits: true,
     includeModels: true,
     includeMcpServers: true,
-    includePermissionProfiles: true
+    includePermissionProfiles: true,
+    // Codex answers the question on every platform, but only Windows has this sandbox to set up.
+    includeWindowsSandbox: process.platform === "win32"
   });
   const config = getConfig(workspaceRoot);
   const modelWarnings = describeConfiguredModelProblems(models, config);
@@ -478,6 +482,11 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   if (codexStatus.available && !authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
     nextSteps.push("Run `!codex login`.");
     nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
+  }
+  if (windowsSandbox?.status === "notConfigured" || windowsSandbox?.status === "updateRequired") {
+    nextSteps.push(
+      "Run `/codex:setup --windows-sandbox elevated` to set up the sandbox Codex runs commands in on Windows (approve the administrator prompt), or `--windows-sandbox unelevated` where administrator setup is blocked."
+    );
   }
   for (const server of mcpServers?.servers ?? []) {
     if (server.state === "needsLogin") {
@@ -499,6 +508,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     modelWarnings,
     mcpServers,
     permissionProfiles,
+    windowsSandbox,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     reviewGate: {
@@ -516,6 +526,21 @@ function isDefaultKeyword(value) {
   return ["default", "none", "unset"].includes(String(value ?? "").trim().toLowerCase());
 }
 
+/**
+ * `--windows-sandbox elevated|unelevated` has Codex set up its Windows sandbox; elsewhere there is
+ * nothing to set up.
+ */
+function parseWindowsSandboxMode(value) {
+  const mode = String(value ?? "").trim().toLowerCase();
+  if (mode !== "elevated" && mode !== "unelevated") {
+    throw new Error(`Invalid --windows-sandbox "${value}". Use elevated (asks for administrator approval) or unelevated.`);
+  }
+  if (process.platform !== "win32") {
+    throw new Error(`--windows-sandbox sets up the sandbox Codex uses on Windows; this machine runs ${process.platform}.`);
+  }
+  return mode;
+}
+
 function parseMaxBlocks(value) {
   const text = String(value ?? "").trim();
   if (!/^\d+$/.test(text)) {
@@ -526,7 +551,7 @@ function parseMaxBlocks(value) {
 
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "review-gate-model", "review-gate-effort", "review-gate-max-blocks"],
+    valueOptions: ["cwd", "review-gate-model", "review-gate-effort", "review-gate-max-blocks", "windows-sandbox"],
     booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
   });
 
@@ -557,6 +582,7 @@ async function handleSetup(argv) {
         : normalizeReasoningEffort(options["review-gate-effort"]);
   const maxBlocks =
     options["review-gate-max-blocks"] === undefined ? undefined : parseMaxBlocks(options["review-gate-max-blocks"]);
+  const sandboxMode = options["windows-sandbox"] === undefined ? undefined : parseWindowsSandboxMode(options["windows-sandbox"]);
   if (gateModel || gateEffort) {
     // Check the pinned model and effort against what Codex offers, so the gate does not fail later.
     const catalog = await readCodexModelCatalog(cwd);
@@ -592,6 +618,15 @@ async function handleSetup(argv) {
         ? `The review gate now lets Claude stop after ${maxBlocks} block(s) in a row.`
         : "The review gate now blocks without a cap."
     );
+  }
+
+  if (sandboxMode) {
+    ensureCodexAvailable(cwd);
+    const setup = await setUpWindowsSandbox(cwd, { mode: sandboxMode });
+    if (!setup.success) {
+      throw new Error(`Codex could not set up its ${sandboxMode} Windows sandbox: ${setup.error ?? "it gave no reason"}`);
+    }
+    actionsTaken.push(`Codex set up its ${sandboxMode} Windows sandbox.`);
   }
 
   const finalReport = await buildSetupReport(cwd, actionsTaken);
