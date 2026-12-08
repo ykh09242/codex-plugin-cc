@@ -1,6 +1,11 @@
 export function parseArgs(argv, config = {}) {
   const valueOptions = new Set(config.valueOptions ?? []);
   const booleanOptions = new Set(config.booleanOptions ?? []);
+  // Value options that may be given more than once; their values collect into an array.
+  const repeatableOptions = new Set(config.repeatableOptions ?? []);
+  const setValue = (key, value) => {
+    options[key] = repeatableOptions.has(key) ? [...(options[key] ?? []), value] : value;
+  };
   const aliasMap = config.aliasMap ?? {};
   const options = {};
   const positionals = [];
@@ -45,7 +50,7 @@ export function parseArgs(argv, config = {}) {
         if (nextValue === undefined) {
           throw new Error(`Missing value for --${rawKey}`);
         }
-        options[key] = nextValue;
+        setValue(key, nextValue);
         if (inlineValue === undefined) {
           index += 1;
         }
@@ -72,7 +77,7 @@ export function parseArgs(argv, config = {}) {
       if (nextValue === undefined) {
         throw new Error(`Missing value for -${shortKey}`);
       }
-      options[key] = nextValue;
+      setValue(key, nextValue);
       index += 1;
       continue;
     }

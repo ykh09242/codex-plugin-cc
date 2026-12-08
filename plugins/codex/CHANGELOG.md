@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `/codex:rescue --image <file>` sends a screenshot, mockup or diagram (PNG, JPEG, GIF or WebP) to Codex with the prompt; it can be repeated, and a missing file or another file type stops before the run starts
 - Commands Codex starts in the background during a rescue run (a dev server, a watcher) no longer keep running in the session's shared Codex runtime after the run: the run stops the ones its threads left and lists them under `Stopped the background processes Codex left running:` (`backgroundProcesses` in `--json`), `--keep-processes` leaves them running and lists them instead, and `/codex:cancel` stops the ones of the job it cancels
 - `/codex:rescue --plan` runs the task in Codex's plan mode: Codex explores without editing (read-only unless you pass `--write`), may ask questions, and answers with a proposed plan, which the result shows with a pointer to `/codex:rescue --resume --write` to carry it out; resuming or forking a planning thread takes Codex out of plan mode. The run keeps its model and reasoning effort, status shows `Mode: plan`, and the plan is stored with the job (`proposedPlan` in `--json`)
 - Questions Codex asks during a run (request_user_input, which plan mode uses) now get a reply that tells Codex to go with the option it recommends and say what it assumed, instead of an empty answer, and results end with a `Questions from Codex:` list of them and their options, along with the questions Codex ends its answer with (`questions` in `--json`); answer them with `/codex:rescue --resume`
