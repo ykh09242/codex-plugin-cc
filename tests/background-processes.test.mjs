@@ -86,3 +86,22 @@ test("cancel stops the background processes of the job it interrupts", async () 
   assert.match(cancelled.stdout, /- Stopped the commands it started in the background\./);
   assert.ok(readFakeState().backgroundCleaned.includes(job.threadId));
 });
+
+test("a shared runtime that takes a few seconds to start is still the one the run uses", () => {
+  const { repo, env } = setUp();
+  // Busy machines (Windows CI runners) can take seconds to start the broker's Node process; a run
+  // that stopped waiting after 2 seconds fell back to a one-off app-server.
+  const slowStart = path.join(makeTempDir(), "slow-broker.cjs");
+  fs.writeFileSync(
+    slowStart,
+    'if (process.argv.some((arg) => arg.endsWith("app-server-broker.mjs"))) {\n  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);\n}\n'
+  );
+  const result = run("node", [SCRIPT, "task", "--write", "--json", "start the dev server and check the page"], {
+    cwd: repo,
+    // NODE_OPTIONS reads backslashes as escapes, so the Windows path goes in with forward slashes.
+    env: { ...env, NODE_OPTIONS: `--require "${slowStart.split(path.sep).join("/")}"` }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  // Only the shared runtime keeps background processes for the run to stop.
+  assert.equal(JSON.parse(result.stdout).backgroundProcesses?.stopped.length, 1, result.stdout);
+});
