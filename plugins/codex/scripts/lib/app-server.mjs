@@ -61,12 +61,25 @@ export function describeCodexWarning(message) {
 }
 
 /**
+ * Codex asks its questions for a person (request_user_input, mostly in plan mode) only as a server
+ * request, which the client answers itself. It passes each one on to its notification handler
+ * under this name, so a run can report what Codex asked; the broker forwards it like any other.
+ */
+export const CODEX_QUESTIONS_NOTIFICATION = "codexCompanion/questionsAsked";
+
+// Codex's own guidance for request_user_input puts the recommended option first; this answer lets
+// it go on with that choice and keep it visible, instead of leaving the question blank.
+export const UNANSWERED_QUESTION_REPLY =
+  "Nobody can answer during this run. Go with the option you recommend and state that choice as an assumption in your answer, so it can be changed later.";
+
+/**
  * The answer that turns down a request Codex sends for a person to answer (an approval, an MCP
  * form, a question). Nobody can answer one in the middle of a plugin run, so the plugin declines
- * it the way a person would, and Codex carries on, instead of failing the request outright.
+ * it the way a person would, and Codex carries on, instead of failing the request outright. A
+ * question gets a reply that tells Codex to take its recommended option and say so.
  * Returns null for requests that are not questions for a person.
  */
-export function declineServerRequest(method) {
+export function declineServerRequest(method, params = null) {
   switch (method) {
     case "item/commandExecution/requestApproval":
     case "item/fileChange/requestApproval":
@@ -75,8 +88,16 @@ export function declineServerRequest(method) {
       return { permissions: {}, scope: "turn" };
     case "mcpServer/elicitation/request":
       return { action: "decline", content: null, _meta: null };
-    case "item/tool/requestUserInput":
-      return { answers: {} };
+    case "item/tool/requestUserInput": {
+      const questions = Array.isArray(params?.questions) ? params.questions : [];
+      const answers = {};
+      for (const question of questions) {
+        if (question?.id) {
+          answers[question.id] = { answers: [UNANSWERED_QUESTION_REPLY] };
+        }
+      }
+      return { answers };
+    }
     case "applyPatchApproval":
     case "execCommandApproval":
       return { decision: { denied: { rejection: "Nobody can approve this during a Codex plugin run." } } };
@@ -227,10 +248,16 @@ class AppServerClientBase {
   }
 
   handleServerRequest(message) {
-    const result = declineServerRequest(message.method);
+    const result = declineServerRequest(message.method, message.params);
     if (result) {
       this.declinedRequests.push(message.method);
       this.sendMessage({ id: message.id, result });
+      if (message.method === "item/tool/requestUserInput" && this.notificationHandler) {
+        const { threadId = null, turnId = null, questions = [] } = message.params ?? {};
+        this.notificationHandler(
+          /** @type {any} */ ({ method: CODEX_QUESTIONS_NOTIFICATION, params: { threadId, turnId, questions } })
+        );
+      }
       return;
     }
     this.sendMessage({

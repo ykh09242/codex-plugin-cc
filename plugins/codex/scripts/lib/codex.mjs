@@ -36,6 +36,7 @@
  *   autoReviews: AutoReviewDecision[],
  *   guardianMessages: string[],
  *   plan: Array<{ step: string, status: string }> | null,
+ *   questions: Array<{ header: string | null, question: string, options: string[], assumed: boolean }>,
  *   goalMode: boolean,
  *   goal: CodexGoal | null,
  *   goalTurnActive: boolean,
@@ -53,7 +54,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
-import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
+import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CODEX_QUESTIONS_NOTIFICATION, CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
@@ -485,6 +486,7 @@ function createTurnCaptureState(threadId, options = {}) {
     autoReviews: [],
     guardianMessages: [],
     plan: null,
+    questions: [],
     goalMode: Boolean(options.goalMode),
     goal: null,
     goalTurnActive: Boolean(options.goalMode),
@@ -740,6 +742,38 @@ function belongsToTurn(state, message) {
   return trackedTurnId === null || messageTurnId === null || messageTurnId === trackedTurnId;
 }
 
+function normalizeQuestion(question, { assumed }) {
+  const text = String(question?.question ?? question?.title ?? "").trim();
+  if (!text) {
+    return null;
+  }
+  const options = (Array.isArray(question?.options) ? question.options : [])
+    .map((option) => String(typeof option === "string" ? option : option?.label ?? "").trim())
+    .filter(Boolean);
+  const header = String(question?.header ?? "").trim();
+  return { header: header || null, question: text, options, assumed };
+}
+
+/**
+ * Keeps the questions Codex asked on the main thread: the ones it asked mid-turn (`assumed`, since
+ * the plugin told it to take its recommended option) and the ones its last message ends with.
+ */
+function recordQuestions(state, questions, { assumed }) {
+  for (const entry of questions ?? []) {
+    const question = normalizeQuestion(entry, { assumed });
+    if (!question) {
+      continue;
+    }
+    state.questions.push(question);
+    emitLogEvent(state.onProgress, {
+      message: `Codex asked: ${shorten(question.question, 96)}`,
+      stderrMessage: null,
+      logTitle: "Codex question",
+      logBody: [question.question, ...question.options.map((option) => `- ${option}`)].join("\n")
+    });
+  }
+}
+
 function recordItem(state, item, lifecycle, threadId = null) {
   if (item.type === "collabAgentToolCall") {
     if (!threadId || threadId === state.threadId) {
@@ -761,6 +795,9 @@ function recordItem(state, item, lifecycle, threadId = null) {
       phase: item.phase ?? null,
       text: item.text ?? ""
     });
+    if (lifecycle === "completed" && Array.isArray(item.questions) && item.questions.length > 0 && (!threadId || threadId === state.threadId)) {
+      recordQuestions(state, item.questions, { assumed: false });
+    }
     if (item.text) {
       if (!threadId || threadId === state.threadId) {
         state.lastAgentMessage = item.text;
@@ -896,6 +933,12 @@ function applyTurnNotification(state, message) {
       // Only the main thread's plan: subagents plan their own parts.
       if ((message.params.threadId ?? null) === state.threadId) {
         recordPlan(state, message.params);
+      }
+      break;
+    case CODEX_QUESTIONS_NOTIFICATION:
+      // Subagents may ask too, but their questions are theirs to settle.
+      if ((message.params.threadId ?? null) === state.threadId) {
+        recordQuestions(state, message.params.questions, { assumed: true });
       }
       break;
     case "guardianWarning":
@@ -2015,6 +2058,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       tokenUsage: summarizeTokenUsage(turnState),
       warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
       autoReviews: turnState.autoReviews,
+      questions: turnState.questions,
       goal: turnState.goal,
       goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
       finalMessage: turnState.lastAgentMessage,

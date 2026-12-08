@@ -562,6 +562,28 @@ export function renderGoalOutcome(goal, goalTurns) {
   return `${lines.join("\n")}\n`;
 }
 
+/**
+ * The "Questions from Codex" footer: what Codex asked during the run or ended its answer with, and
+ * how to answer. Questions it asked mid-run were answered with "take the option you recommend".
+ */
+export function renderCodexQuestions(questions) {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return "";
+  }
+  const lines = ["", "Questions from Codex:"];
+  for (const entry of questions) {
+    lines.push(`- ${entry?.header ? `${entry.header}: ` : ""}${entry?.question ?? ""}`);
+    if (Array.isArray(entry?.options) && entry.options.length > 0) {
+      lines.push(`  Options: ${entry.options.join("; ")}`);
+    }
+  }
+  if (questions.some((entry) => entry?.assumed)) {
+    lines.push("Nobody could answer during the run, so Codex was told to go with the option it recommends and say what it assumed.");
+  }
+  lines.push("Answer them with /codex:rescue --resume <your answers>.");
+  return `${lines.join("\n")}\n`;
+}
+
 /** The "Auto-review decisions" footer: what Codex asked to do past its sandbox and the verdicts. */
 export function renderAutoReviews(autoReviews) {
   if (!Array.isArray(autoReviews) || autoReviews.length === 0) {
@@ -618,7 +640,7 @@ function withNewline(text) {
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   const fileChangeOptions = { diffFile: parsedResult?.diffFile ?? null, jobId: meta?.jobId ?? null };
-  const footer = `${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCodexWarnings(parsedResult?.warnings)}`;
   if (rawOutput) {
     return `${withNewline(rawOutput)}${footer}`;
   }
@@ -757,7 +779,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     return withTrailer(
-      `${withNewline(rawOutput)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${withNewline(rawOutput)}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, jobId: job.id })}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 
