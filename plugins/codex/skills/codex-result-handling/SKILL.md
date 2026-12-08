@@ -14,6 +14,7 @@ When the helper returns Codex output:
 - Preserve output sections when the prompt asked for them, such as observed facts, inferences, open questions, touched files, or next steps.
 - If there are no findings, say that explicitly and keep the residual-risk note brief.
 - If Codex made edits, say so explicitly and list the touched files when the helper provides them.
+- If the run used `--output-schema`, the output is JSON: return it exactly as the helper printed it, without rewording or reformatting, unless the user asked for something else. If it says the answer is not the JSON the schema asked for, say so and show the answer as it is.
 - If the output ends with `Questions from Codex:`, show those questions and their options to the user, with the note on what Codex assumed. They are the user's to answer: do not answer them yourself. Offer to send the answers with `/codex:rescue --resume <answers>`.
 - For `codex:codex-rescue`, do not turn a failed or incomplete Codex run into a Claude-side implementation attempt. Report the failure and stop.
 - For `codex:codex-rescue`, if Codex was never successfully invoked, do not generate a substitute answer at all.

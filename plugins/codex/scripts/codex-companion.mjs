@@ -114,7 +114,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--output-schema <file>] [--resume-last|--resume|--fresh|--fork] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -234,6 +234,48 @@ function resolveTaskPermissions(options) {
 
 function isReadOnlyProfile(profile) {
   return profile === ":read-only" || profile === "read-only";
+}
+
+/**
+ * `--output-schema <file>` reads a JSON Schema that Codex's final answer must follow. Returns
+ * `{ file, schema }` (the path as given, for status) or null.
+ */
+function resolveTaskOutputSchema(cwd, value) {
+  if (value == null) {
+    return null;
+  }
+  const file = String(value);
+  let text;
+  try {
+    text = fs.readFileSync(path.resolve(cwd, file), "utf8");
+  } catch {
+    throw new Error(`--output-schema: no such file "${file}".`);
+  }
+  let schema;
+  try {
+    schema = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`--output-schema: "${file}" is not valid JSON (${error.message}).`);
+  }
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    throw new Error(`--output-schema: "${file}" must hold a JSON Schema object.`);
+  }
+  return { file, schema };
+}
+
+/**
+ * Codex's final answer under `--output-schema`, parsed. `error` is set only when a completed run
+ * answered with something that is not JSON.
+ */
+function readStructuredOutput(result) {
+  const text = typeof result.finalMessage === "string" ? result.finalMessage.trim() : "";
+  // Tolerate an answer wrapped in a ```json fence.
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/.exec(text);
+  const parsed = parseStructuredOutput(fenced ? fenced[1].trim() : text);
+  if (parsed.parsed !== null) {
+    return { value: parsed.parsed, error: null };
+  }
+  return { value: null, error: result.status === 0 && parsed.rawOutput ? parsed.parseError : null };
 }
 
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
@@ -955,6 +997,7 @@ async function executeTaskRun(request) {
     keepProcesses: Boolean(request.keepProcesses),
     images: request.images ?? [],
     permissions,
+    outputSchema: request.outputSchema?.schema ?? null,
     // A fork starts outside plan mode; a fork of a planning job says so, since the copied history
     // still carries plan mode's instructions.
     leavePlanMode: Boolean(forkSource?.planMode && !request.plan),
@@ -971,7 +1014,9 @@ async function executeTaskRun(request) {
     ? [...new Set([...result.touchedFiles, ...snapshot.changes.flatMap((entry) => [entry.path, entry.movedTo].filter(Boolean).map((file) => path.join(snapshot.root, file)))])]
     : result.touchedFiles;
 
-  const rawOutput = composeTaskOutput(result);
+  const structured = request.outputSchema ? readStructuredOutput(result) : null;
+  // Under --output-schema the answer is JSON; show it indented.
+  const rawOutput = structured?.value != null ? JSON.stringify(structured.value, null, 2) : composeTaskOutput(result);
   const errorMessage = describeRunFailure(result, taskMetadata.title);
   const failureMessage = errorMessage ?? result.stderr ?? "";
   const rendered = renderTaskResult(
@@ -985,6 +1030,7 @@ async function executeTaskRun(request) {
       questions: result.questions ?? [],
       proposedPlan: Boolean(result.proposedPlan),
       backgroundProcesses: result.backgroundProcesses ?? null,
+      structuredOutputError: structured?.error ?? null,
       goal: result.goal ?? null,
       goalTurns: result.goalTurns ?? null,
       warnings: result.warnings
@@ -1007,6 +1053,7 @@ async function executeTaskRun(request) {
     questions: result.questions ?? [],
     ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
     ...(result.backgroundProcesses ? { backgroundProcesses: result.backgroundProcesses } : {}),
+    ...(structured ? { structuredOutput: structured.value, ...(structured.error ? { structuredOutputError: structured.error } : {}) } : {}),
     ...(result.goal ? { goal: result.goal, goalTurns: result.goalTurns } : {}),
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary
@@ -1094,7 +1141,7 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, goal = null, plan = false, permissions = null) {
+function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, { goal = null, plan = false, permissions = null, outputSchema = null } = {}) {
   const job = createCompanionJob({
     prefix: "task",
     kind: "task",
@@ -1106,13 +1153,14 @@ function buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access = {}, 
     sandbox,
     access
   });
-  const withProfile = permissions ? { ...job, permissions } : job;
+  const withSchema = outputSchema ? { ...job, outputSchema: outputSchema.file } : job;
+  const withProfile = permissions ? { ...withSchema, permissions } : withSchema;
   const withMode = plan ? { ...withProfile, planMode: true } : withProfile;
   // The objective is the prompt; Codex's own goal updates fill in the status and token counts.
   return goal ? { ...withMode, goal: { status: "pending", tokenBudget: goal.tokenBudget ?? null, tokensUsed: 0 } } : withMode;
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, permissions, resumeLast, fork, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, goal, speed, plan, keepProcesses, images, permissions, outputSchema, resumeLast, fork, jobId }) {
   return {
     cwd,
     model,
@@ -1127,6 +1175,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
     ...(keepProcesses ? { keepProcesses: true } : {}),
     ...(images?.length ? { images } : {}),
     ...(permissions ? { permissions } : {}),
+    ...(outputSchema ? { outputSchema } : {}),
     resumeLast,
     ...(fork ? { fork: true } : {}),
     jobId
@@ -1296,7 +1345,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image", "permissions"],
+    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image", "permissions", "output-schema"],
     repeatableOptions: ["image"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
   });
@@ -1333,6 +1382,10 @@ async function handleTask(argv) {
   if (plan && goal) {
     throw new Error("--plan only plans, so it cannot work toward a --goal. Plan first, then resume with --goal.");
   }
+  const outputSchema = resolveTaskOutputSchema(cwd, options["output-schema"]);
+  if (outputSchema && (plan || goal)) {
+    throw new Error(`--output-schema shapes the answer of one turn, so it cannot be combined with ${plan ? "--plan" : "--goal"}.`);
+  }
   const taskMetadata = buildTaskRunMetadata({
     prompt,
     resumeLast
@@ -1342,7 +1395,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan, permissions);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, { goal, plan, permissions, outputSchema });
     const request = buildTaskRequest({
       cwd,
       model,
@@ -1357,6 +1410,7 @@ async function handleTask(argv) {
       keepProcesses,
       images,
       permissions,
+      outputSchema,
       resumeLast,
       fork,
       jobId: job.id
@@ -1366,7 +1420,7 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, goal, plan, permissions);
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, { goal, plan, permissions, outputSchema });
   await runForegroundCommand(
     job,
     (progress) =>
@@ -1384,6 +1438,7 @@ async function handleTask(argv) {
         keepProcesses,
         images,
         permissions,
+        outputSchema,
         resumeLast,
         fork,
         jobId: job.id,

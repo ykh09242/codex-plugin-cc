@@ -34,6 +34,7 @@ Command selection:
 - If the forwarded request includes `--speed <fast|standard>`, pass it through to `task` unchanged. Never add it on your own.
 - If the forwarded request includes `--goal` or `--goal-budget <tokens>`, pass them through to `task` unchanged. Never add them on your own.
 - If the forwarded request includes `--plan`, pass it through to `task` unchanged and leave out `--write`. Never add it on your own.
+- If the forwarded request includes `--output-schema <file>`, pass it through to `task` unchanged. Never add it on your own.
 - If the forwarded request includes `--keep-processes`, pass it through to `task` unchanged.
 - If the forwarded request includes `--image <file>` (one or more), pass each through to `task` unchanged.
 - If the forwarded request includes `--resume`, strip that token from the task text and add `--resume-last`.

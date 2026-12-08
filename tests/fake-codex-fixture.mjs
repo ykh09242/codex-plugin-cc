@@ -179,6 +179,18 @@ const PERMISSION_PROFILES = [
   { id: "locked", description: "Blocked by requirements", allowed: false }
 ];
 
+function schemaPayload(schema) {
+  if (BEHAVIOR === "schema-not-json") {
+    return "Here is what I found: two files.";
+  }
+  const sample = { string: "value", number: 1, integer: 1, boolean: true, array: [], object: {} };
+  const answer = {};
+  for (const [name, property] of Object.entries(schema.properties || {})) {
+    answer[name] = name === "summary" ? "Structured answer." : sample[property.type] ?? null;
+  }
+  return JSON.stringify(answer);
+}
+
 function checkPermissions(message, state) {
   if (message.params.permissions == null) {
     return;
@@ -838,6 +850,7 @@ rl.on("line", (line) => {
 	          sandboxPolicy: message.params.sandboxPolicy ?? null,
 	          serviceTier: message.params.serviceTier ?? null,
 	          serviceTierForTurn: message.params.serviceTierForTurn ?? null,
+	          outputSchema: message.params.outputSchema ?? null,
 	          prompt
 	        };
 	        saveState(state);
@@ -853,7 +866,9 @@ rl.on("line", (line) => {
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
-          : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
+          : message.params.outputSchema
+            ? schemaPayload(message.params.outputSchema)
+            : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
 
         if (
           BEHAVIOR === "with-subagent" ||
