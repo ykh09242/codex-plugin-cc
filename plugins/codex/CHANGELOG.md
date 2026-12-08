@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 - `/codex:clear --delete-threads` deletes the Codex threads of cleared rescue jobs for good, history included, instead of archiving them; like `--archive-threads` it leaves threads a kept job still uses. Archiving and deleting now go through the repository's shared Codex runtime first, which has the threads of recent runs open, so they no longer fail with "already has an active writer"
 - `/codex:rescue --fork <prompt>` copies the latest rescue thread into a new Codex thread and runs the prompt there, so another approach can start from the same context while the original thread stays as it was; it keeps the original run's model, works while that job is still running, and status shows `Forked from:`
