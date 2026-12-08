@@ -734,6 +734,7 @@ async function executeTaskRun(request) {
     autoReview: Boolean(access.autoReview),
     sandbox: request.sandbox ?? resolveTaskSandbox({ write: request.write }),
     onProgress: request.onProgress,
+    planTool: true,
     persistThread: true,
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });

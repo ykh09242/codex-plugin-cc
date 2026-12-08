@@ -9,9 +9,21 @@ export function nowIso() {
   return new Date().toISOString();
 }
 
+// Codex's plan for a turn, as `[{ step, status }]`, or null when the event carries none.
+function normalizePlan(plan) {
+  if (!Array.isArray(plan)) {
+    return null;
+  }
+  const steps = plan
+    .filter((entry) => typeof entry?.step === "string" && entry.step.trim())
+    .map((entry) => ({ step: entry.step.trim(), status: typeof entry.status === "string" ? entry.status : "pending" }));
+  return steps.length > 0 ? steps : null;
+}
+
 function normalizeProgressEvent(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return {
+      plan: normalizePlan(value.plan),
       message: String(value.message ?? "").trim(),
       phase: typeof value.phase === "string" && value.phase.trim() ? value.phase.trim() : null,
       threadId: typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null,
@@ -25,6 +37,7 @@ function normalizeProgressEvent(value) {
   }
 
   return {
+    plan: null,
     message: String(value ?? "").trim(),
     phase: null,
     threadId: null,
@@ -92,6 +105,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastTurnId = null;
   let lastModel = null;
   let lastEffort = null;
+  let lastPlan = null;
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
@@ -126,6 +140,15 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       lastEffort = normalized.effort;
       patch.effort = normalized.effort;
       changed = true;
+    }
+
+    if (normalized.plan) {
+      const planKey = JSON.stringify(normalized.plan);
+      if (planKey !== lastPlan) {
+        lastPlan = planKey;
+        patch.plan = normalized.plan;
+        changed = true;
+      }
     }
 
     if (!changed) {

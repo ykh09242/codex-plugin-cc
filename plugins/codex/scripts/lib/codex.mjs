@@ -35,6 +35,7 @@
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
  *   autoReviews: AutoReviewDecision[],
  *   guardianMessages: string[],
+ *   plan: Array<{ step: string, status: string }> | null,
  *   onProgress: ProgressReporter | null
  * }} TurnCaptureState
  * @typedef {{ status: string, riskLevel: string | null, action: string, rationale: string | null }} AutoReviewDecision
@@ -48,6 +49,7 @@ import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
+import { formatPlanStep, summarizePlan } from "./render.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -86,7 +88,8 @@ function buildResumeParams(threadId, cwd, options = {}) {
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
     ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
-    sandbox: options.sandbox ?? "read-only"
+    sandbox: options.sandbox ?? "read-only",
+    ...(options.config ? { config: options.config } : {})
   };
 }
 
@@ -474,8 +477,27 @@ function createTurnCaptureState(threadId, options = {}) {
     modelReroute: null,
     autoReviews: [],
     guardianMessages: [],
+    plan: null,
     onProgress: options.onProgress ?? null
   };
+}
+
+function recordPlan(state, params) {
+  const plan = (params?.plan ?? []).filter((entry) => typeof entry?.step === "string" && entry.step.trim());
+  if (plan.length === 0) {
+    return;
+  }
+  state.plan = plan.map((entry) => ({ step: entry.step.trim(), status: entry.status ?? "pending" }));
+  emitProgress(state.onProgress, `Plan: ${summarizePlan(state.plan)}.`, null, { plan: state.plan });
+  emitLogEvent(state.onProgress, {
+    message: "",
+    stderrMessage: null,
+    logTitle: "Codex plan",
+    logBody: [
+      ...(params.explanation ? [params.explanation] : []),
+      ...state.plan.map((entry) => `- ${formatPlanStep(entry)}`)
+    ].join("\n")
+  });
 }
 
 function describeAutoReviewAction(action) {
@@ -783,6 +805,12 @@ function applyTurnNotification(state, message) {
           null,
           { model: message.params.toModel ?? null }
         );
+      }
+      break;
+    case "turn/plan/updated":
+      // Only the main thread's plan: subagents plan their own parts.
+      if ((message.params.threadId ?? null) === state.threadId) {
+        recordPlan(state, message.params);
       }
       break;
     case "guardianWarning":
@@ -1166,10 +1194,11 @@ async function readConfiguredModels(client, cwd) {
     return {
       model: pick(response?.config?.model),
       reviewModel: pick(response?.config?.review_model),
-      provider: pick(response?.config?.model_provider)
+      provider: pick(response?.config?.model_provider),
+      planTool: typeof response?.config?.tools?.update_plan?.enabled === "boolean" ? response.config.tools.update_plan.enabled : null
     };
   } catch {
-    return { model: null, reviewModel: null, provider: null };
+    return { model: null, reviewModel: null, provider: null, planTool: null };
   }
 }
 
@@ -1196,12 +1225,12 @@ async function readModelCatalogForConfig(client, cwd) {
 /** Reads the catalog and the configured models, then checks the request (see checkModelRequest). */
 async function checkModelRequestWithClient(client, cwd, request) {
   const catalog = await readModelCatalogForConfig(client, cwd);
-  if (!catalog.available) {
-    return { warnings: [] };
-  }
   const configured = catalog.configured;
+  if (!catalog.available) {
+    return { warnings: [], configured };
+  }
   const fallbackModel = request.review ? configured.reviewModel ?? configured.model : configured.model;
-  return checkModelRequest(catalog, { model: request.model ?? null, effort: request.effort ?? null, fallbackModel });
+  return { ...checkModelRequest(catalog, { model: request.model ?? null, effort: request.effort ?? null, fallbackModel }), configured };
 }
 
 function collectRunWarnings(...lists) {
@@ -1674,6 +1703,9 @@ export async function runAppServerTurn(cwd, options = {}) {
     // Auto-review lets Codex ask to go past its sandbox (network, .git, outside the workspace); a
     // reviewer agent approves or denies each request, since nobody can answer one mid-run here.
     const approvalOptions = options.autoReview ? { approvalPolicy: "on-request", approvalsReviewer: "auto_review" } : {};
+    // Codex keeps its update_plan tool off unless the config turns it on. A task run turns it on,
+    // so status can show how far Codex got, unless the user's config turns it off on purpose.
+    const config = options.planTool && modelCheck.configured?.planTool !== false ? { "tools.update_plan.enabled": true } : null;
 
     if (options.resumeThreadId) {
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
@@ -1681,6 +1713,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         model: options.model,
         sandbox: options.sandbox,
         ...approvalOptions,
+        config,
         ephemeral: false
       });
     } else {
@@ -1689,6 +1722,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         model: options.model,
         sandbox: options.sandbox,
         ...approvalOptions,
+        config,
         ephemeral: options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null
       });

@@ -199,6 +199,7 @@ The plugin's existing `SessionStart` hook supplies the current transcript path a
 
 Shows running and recent Codex jobs for the current repository.
 Job records are kept per repository (per worktree). Below this repository's jobs, an `Also running:` table lists the jobs running in other repositories and the ones another Claude session started in this repository, and a line counts the other repositories' jobs. `--all-workspaces` lists the jobs of every repository the plugin has run in, including folders that no longer exist.
+For a rescue job, status also shows how far Codex got through its plan: `plan 2/5` in the table, `Plan: 2 of 5 steps done, now: <step>` in the details, and the whole checklist when you ask for one job. Rescue runs turn on Codex's `update_plan` tool for this (Codex leaves it off by default); set `tools.update_plan.enabled = false` in your Codex config to keep it off.
 
 Examples:
 
