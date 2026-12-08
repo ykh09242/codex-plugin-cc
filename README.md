@@ -268,7 +268,7 @@ Examples:
 
 Sends new instructions to a background rescue job while it runs, without starting over. Codex reads the message at its next step, keeps what it has done so far, and the job's log records the message. Without a job id it steers this session's only active job; a message to a job that already finished is refused.
 
-With `--queue` the message waits instead: Codex finishes the turn it is on, then starts a new turn with your message on the same thread, and the job keeps running until that turn ends; its result is that turn's answer. Use it for a next step ("then also update the docs") rather than a change of course. It does not apply to `--goal` jobs, which start their own turns.
+With `--queue` the message waits instead: Codex finishes the turn it is on, then starts a new turn with your message on the same thread, and the job keeps running until that turn ends; its result is that turn's answer. Use it for a next step ("then also update the docs") rather than a change of course. It does not apply to `--goal` jobs, which start their own turns. `/codex:steer --queued` lists the messages waiting on the job, numbered in the order Codex starts them, and `/codex:steer --unqueue <number>` takes one off before Codex starts it (`--unqueue all` takes them all); the job then ends after the messages that are left, and its log records what was removed.
 
 `--model <model>`, `--effort <effort>` and `--speed <fast|standard>` change how the job's Codex works from here on, with or without a message: raise the effort when it struggles, or switch to a faster model or speed for routine work. The plugin checks the change against the models your account offers first, as `/codex:rescue` does. Codex uses the new settings for the turns it starts next (a `--goal` job's next turn, a `--queue` follow-up). It changes the turn that is already running only when Codex's `step_model_switching` feature (under development, off by default) is on; otherwise the output says that the running turn keeps its settings. A one-turn job then needs a follow-up to use them, such as `/codex:steer --effort high --queue now fix the failing test`. The job's status and result show the settings it ends with, and its log records the change.
 
@@ -278,6 +278,8 @@ Examples:
 /codex:steer also update the README
 /codex:steer task-abc123 leave the public API as it is
 /codex:steer --queue when you are done, add a changelog entry
+/codex:steer --queued
+/codex:steer --unqueue 2
 /codex:steer --effort high
 /codex:steer task-abc123 --model gpt-6.2-astra --speed fast --queue now write the tests
 ```

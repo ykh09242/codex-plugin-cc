@@ -9,6 +9,7 @@ import { parseArgs } from "./lib/args.mjs";
 import {
   BROKER_BUSY_RPC_CODE,
   CodexAppServerClient,
+  FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION
 } from "./lib/app-server.mjs";
@@ -48,13 +49,15 @@ function send(socket, message) {
 }
 
 // Requests that act on another client's running turn: stopping it, adding to it, queueing a
-// message for after it, pausing the goal that keeps starting new turns, stopping the background
+// message for after it (and listing or removing those messages), pausing the goal that keeps starting new turns, stopping the background
 // processes it started, asking it a side question that stays out of its thread, or changing its
 // model, effort or speed (with the model catalog and config reads that check such a change).
 const TURN_CONTROL_METHODS = new Set([
   "turn/interrupt",
   "turn/steer",
   "thread/queue/add",
+  "thread/queue/list",
+  "thread/queue/delete",
   "thread/goal/clear",
   "thread/backgroundTerminals/clean",
   "thread/turns/list",
@@ -311,6 +314,16 @@ async function main() {
             if (message.method === "thread/queue/add" && activeStreamSocket && !activeGoal && activeStreamThreadIds?.has(threadId)) {
               queuedFollowUps += 1;
               send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId } });
+            }
+            if (
+              message.method === "thread/queue/delete" &&
+              result?.deleted &&
+              activeStreamSocket &&
+              !activeGoal &&
+              activeStreamThreadIds?.has(threadId)
+            ) {
+              queuedFollowUps = Math.max(0, queuedFollowUps - 1);
+              send(activeStreamSocket, { method: FOLLOW_UP_DROPPED_NOTIFICATION, params: { threadId } });
             }
             if (message.method === "thread/settings/update" && activeStreamSocket && activeStreamThreadIds?.has(threadId)) {
               // The running job reports the model, effort and speed it ends with.

@@ -397,6 +397,9 @@ function finishTurnThenQueued(threadId, turnId, items) {
   const state = loadState();
   const thread = state.threads.find((candidate) => candidate.id === threadId);
   const next = thread && thread.queued && thread.queued.shift();
+  if (thread && thread.queuedIds) {
+    thread.queuedIds.shift();
+  }
   if (!next) {
     return;
   }
@@ -699,11 +702,47 @@ rl.on("line", (line) => {
         }
         const thread = ensureThread(state, message.params.threadId);
         const text = (message.params.input || []).filter((item) => item.type === "text").map((item) => item.text).join("\\n");
-        thread.queued = (thread.queued || []).concat([text]);
         state.queueAdds = (state.queueAdds || []).concat([{ threadId: thread.id, text, clientUserMessageId: message.params.clientUserMessageId }]);
+        const queuedId = "queued_" + state.queueAdds.length;
+        thread.queued = (thread.queued || []).concat([text]);
+        thread.queuedIds = (thread.queuedIds || []).concat([queuedId]);
         saveState(state);
-        send({ id: message.id, result: { queuedSubmission: { id: "queued_" + state.queueAdds.length, clientUserMessageId: message.params.clientUserMessageId, input: message.params.input, responsesapiClientMetadata: null } } });
+        send({ id: message.id, result: { queuedSubmission: { id: queuedId, clientUserMessageId: message.params.clientUserMessageId, input: message.params.input, responsesapiClientMetadata: null } } });
         send({ method: "thread/queue/changed", params: { threadId: thread.id } });
+        break;
+      }
+
+      case "thread/queue/list": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("thread/queue/list requires experimentalApi capability");
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        const data = (thread.queued || []).map((text, index) => ({
+          id: (thread.queuedIds || [])[index] || "queued_unknown_" + index,
+          clientUserMessageId: "client_" + index,
+          input: [{ type: "text", text, text_elements: [] }],
+          responsesapiClientMetadata: null
+        }));
+        send({ id: message.id, result: { data, nextCursor: null } });
+        break;
+      }
+
+      case "thread/queue/delete": {
+        if (!state.capabilities || state.capabilities.experimentalApi !== true) {
+          throw new Error("thread/queue/delete requires experimentalApi capability");
+        }
+        const thread = ensureThread(state, message.params.threadId);
+        const index = (thread.queuedIds || []).indexOf(message.params.queuedSubmissionId);
+        if (index >= 0) {
+          thread.queued.splice(index, 1);
+          thread.queuedIds.splice(index, 1);
+        }
+        state.queueDeletes = (state.queueDeletes || []).concat([message.params.queuedSubmissionId]);
+        saveState(state);
+        send({ id: message.id, result: { deleted: index >= 0 } });
+        if (index >= 0) {
+          send({ method: "thread/queue/changed", params: { threadId: thread.id } });
+        }
         break;
       }
 
@@ -1191,9 +1230,9 @@ rl.on("line", (line) => {
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
 	          }, BEHAVIOR === "interruptible-long-task" ? 30000 : 5000);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
-	        } else if (BEHAVIOR === "queue-task") {
+	        } else if (BEHAVIOR === "queue-task" || BEHAVIOR === "queue-task-slow") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
-	          setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), 2500);
+	          setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), BEHAVIOR === "queue-task-slow" ? 7000 : 2500);
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
 	        } else if (BEHAVIOR === "patch-diff") {

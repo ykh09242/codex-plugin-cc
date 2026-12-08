@@ -25,6 +25,7 @@ import {
     queueAppServerFollowUp,
     steerAppServerTurn,
     changeAppServerSettings,
+    manageQueuedFollowUps,
     askAppServerThread,
     parseStructuredOutput,
     readableCodexErrorMessage,
@@ -92,6 +93,7 @@ import {
   renderStoredJobResult,
   renderCancelReport,
   renderSteerReport,
+  renderQueueReport,
   renderAskReport,
   renderJobStatusReport,
   renderSetupReport,
@@ -127,6 +129,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "  node scripts/codex-companion.mjs steer [job-id] [--queue] [--model <model>] [--effort <effort>] [--speed <fast|standard>] [message] [--json]",
+      "  node scripts/codex-companion.mjs steer [job-id] --queued|--unqueue <number|all> [--json]",
       "  node scripts/codex-companion.mjs ask [job-id] <question> [--json]",
       "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
     ].join("\n")
@@ -1893,19 +1896,27 @@ async function handleAsk(argv) {
 
 async function handleSteer(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "model", "effort", "speed"],
-    booleanOptions: ["json", "queue"]
+    valueOptions: ["cwd", "model", "effort", "speed", "unqueue"],
+    booleanOptions: ["json", "queue", "queued"]
   });
   const queue = Boolean(options.queue);
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
   const speed = normalizeSpeed(options.speed);
   const changesSettings = Boolean(model || effort || speed);
+  const unqueue = options.unqueue === undefined ? null : String(options.unqueue).trim();
+  const managesQueue = Boolean(options.queued) || unqueue !== null;
 
   const cwd = resolveCommandCwd(options);
   const reference = TASK_JOB_REFERENCE.test(positionals[0] ?? "") ? positionals[0] : "";
   const message = (reference ? positionals.slice(1) : positionals).join(" ").trim();
-  if (!message && !changesSettings) {
+  if (managesQueue && (message || queue || changesSettings)) {
+    throw new Error("--queued and --unqueue only list or remove queued messages; send new instructions with a /codex:steer of their own.");
+  }
+  if (unqueue === "") {
+    throw new Error("--unqueue takes the number /codex:steer --queued shows for a message, or all.");
+  }
+  if (!message && !changesSettings && !managesQueue) {
     throw new Error(
       "Say what Codex should do differently: /codex:steer [job-id] <message>, or change its model, effort or speed with --model, --effort or --speed."
     );
@@ -1929,6 +1940,24 @@ async function handleSteer(argv) {
   const steerCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
   if (queue && goal) {
     throw new Error(`Job ${job.id} is working toward a goal, which starts its own turns; steer it without --queue.`);
+  }
+
+  if (managesQueue) {
+    const outcome = await manageQueuedFollowUps(steerCwd, { threadId, drop: unqueue });
+    if (!outcome.ok) {
+      throw new Error(`Could not ${unqueue !== null ? "remove" : "list"} the queued messages of ${job.id}: ${outcome.detail}`);
+    }
+    for (const entry of outcome.dropped) {
+      appendLogLine(job.logFile, `Follow-up removed by user: ${entry.text}`);
+    }
+    const payload = {
+      jobId: job.id,
+      threadId,
+      queued: outcome.queued,
+      ...(unqueue !== null ? { dropped: outcome.dropped } : {})
+    };
+    outputCommandResult(payload, renderQueueReport(job, outcome, { dropping: unqueue !== null }), options.json);
+    return;
   }
 
   // Settings change first, so a message sent with them already runs on them.
