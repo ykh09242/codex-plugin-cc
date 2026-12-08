@@ -35,6 +35,8 @@
  *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
  *   settingsChange: { model?: string, effort?: string, serviceTier?: string | null } | null,
+ *   hookRuns: Array<{ event: string, status: string, message: string | null, source: string | null }>,
+ *   compactions: number,
  *   autoReviews: AutoReviewDecision[],
  *   guardianMessages: string[],
  *   plan: Array<{ step: string, status: string }> | null,
@@ -458,6 +460,8 @@ function describeCompletedItem(state, item) {
     }
     case "fileChange":
       return { message: `File changes ${item.status}.`, phase: "editing" };
+    case "contextCompaction":
+      return { message: "Codex compacted the conversation to stay within its context window.", phase: null };
     case "mcpToolCall":
       return { message: `Tool ${item.server}/${item.tool} ${item.status}.`, phase: "investigating" };
     case "dynamicToolCall":
@@ -514,6 +518,8 @@ function createTurnCaptureState(threadId, options = {}) {
     tokenUsageByThread: new Map(),
     modelReroute: null,
     settingsChange: null,
+    hookRuns: [],
+    compactions: 0,
     autoReviews: [],
     guardianMessages: [],
     plan: null,
@@ -956,8 +962,36 @@ function joinTurnDiffs(turnDiffs) {
     .join("");
 }
 
+// Hook runs worth reporting: a hook that blocked what Codex was about to do, stopped it, or failed.
+const NOTABLE_HOOK_STATUSES = new Set(["blocked", "stopped", "failed"]);
+
+/**
+ * A Codex hook run (`hook/completed`) as `{ event, status, message, source }`: the event in the
+ * spelling hook configs use (PreToolUse), and what the hook said, such as why it blocked a command.
+ */
+function describeHookRun(run) {
+  const eventName = String(run?.eventName ?? "hook");
+  const message = (Array.isArray(run?.entries) ? run.entries : [])
+    .map((entry) => String(entry?.text ?? "").trim())
+    .filter(Boolean)
+    .join("; ");
+  return {
+    event: eventName.charAt(0).toUpperCase() + eventName.slice(1),
+    status: String(run?.status ?? "failed"),
+    message: message ? shorten(message, 240) : null,
+    source: typeof run?.sourcePath === "string" && run.sourcePath ? run.sourcePath : null
+  };
+}
+
 function applyTurnNotification(state, message) {
   switch (message.method) {
+    case "hook/completed":
+      if (NOTABLE_HOOK_STATUSES.has(message.params.run?.status)) {
+        const hookRun = describeHookRun(message.params.run);
+        state.hookRuns.push(hookRun);
+        emitProgress(state.onProgress, `Codex ${hookRun.event} hook ${hookRun.status}${hookRun.message ? `: ${hookRun.message}` : "."}`);
+      }
+      break;
     case "thread/started":
       registerThread(state, message.params.thread.id, {
         threadName: message.params.thread.name,
@@ -1003,6 +1037,9 @@ function applyTurnNotification(state, message) {
       break;
     case "item/completed":
       recordItem(state, message.params.item, "completed", message.params.threadId ?? null);
+      if (message.params.item?.type === "contextCompaction") {
+        state.compactions += 1;
+      }
       {
         const update = describeCompletedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
@@ -2718,6 +2755,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       goal: turnState.goal,
       goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
       followUpTurns: turnState.followUpTurns,
+      hookRuns: turnState.hookRuns,
+      compactions: turnState.compactions,
       permissions,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
