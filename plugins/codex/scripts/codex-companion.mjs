@@ -21,6 +21,7 @@ import {
     getSessionRuntimeStatus,
     importExternalAgentSession,
     interruptAppServerTurn,
+    queueAppServerFollowUp,
     steerAppServerTurn,
     parseStructuredOutput,
     readableCodexErrorMessage,
@@ -118,7 +119,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
-      "  node scripts/codex-companion.mjs steer [job-id] <message> [--json]",
+      "  node scripts/codex-companion.mjs steer [job-id] [--queue] <message> [--json]",
       "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
     ].join("\n")
   );
@@ -1665,8 +1666,9 @@ const TASK_JOB_REFERENCE = /^task-[a-z0-9-]+$/i;
 async function handleSteer(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json"]
+    booleanOptions: ["json", "queue"]
   });
+  const queue = Boolean(options.queue);
 
   const cwd = resolveCommandCwd(options);
   const reference = TASK_JOB_REFERENCE.test(positionals[0] ?? "") ? positionals[0] : "";
@@ -1687,14 +1689,21 @@ async function handleSteer(argv) {
 
   // The job's Codex runs in the broker of the repository that started it.
   const steerCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
-  const steer = await steerAppServerTurn(steerCwd, { threadId, turnId, message });
-  if (!steer.sent) {
-    throw new Error(`Could not send the message to ${job.id}: ${steer.detail}`);
+  if (queue && (job.goal ?? existing.goal ?? existing.request?.goal)) {
+    throw new Error(`Job ${job.id} is working toward a goal, which starts its own turns; steer it without --queue.`);
   }
-  appendLogLine(job.logFile, `Steered by user: ${message}`);
+  // --queue waits for the current turn to end and has Codex start a new one with the message;
+  // without it, Codex reads the message at its next step in the turn that is running.
+  const steer = queue
+    ? await queueAppServerFollowUp(steerCwd, { threadId, message })
+    : await steerAppServerTurn(steerCwd, { threadId, turnId, message });
+  if (!steer.sent) {
+    throw new Error(`Could not ${queue ? "queue" : "send"} the message to ${job.id}: ${steer.detail}`);
+  }
+  appendLogLine(job.logFile, queue ? `Follow-up queued by user: ${message}` : `Steered by user: ${message}`);
 
-  const payload = { jobId: job.id, threadId, turnId, message, sent: true };
-  outputCommandResult(payload, renderSteerReport(job, message), options.json);
+  const payload = { jobId: job.id, threadId, turnId, message, sent: true, ...(queue ? { queued: true } : {}) };
+  outputCommandResult(payload, renderSteerReport(job, message, { queued: queue }), options.json);
 }
 
 async function main() {

@@ -17,6 +17,8 @@ import type {
   ThreadBackgroundTerminalsListParams,
   ThreadBackgroundTerminalsListResponse,
   ThreadItem,
+  ThreadQueueAddParams,
+  ThreadQueueAddResponse,
   ThreadForkParams,
   ThreadForkResponse,
   ThreadGoalGetParams,
@@ -78,6 +80,7 @@ export interface AppServerMethodMap {
   "thread/fork": { params: ThreadForkParams; result: ThreadForkResponse };
   "thread/goal/set": { params: ThreadGoalSetParams; result: ThreadGoalSetResponse };
   "thread/goal/get": { params: ThreadGoalGetParams; result: ThreadGoalGetResponse };
+  "thread/queue/add": { params: ThreadQueueAddParams; result: ThreadQueueAddResponse };
   "thread/backgroundTerminals/list": { params: ThreadBackgroundTerminalsListParams; result: ThreadBackgroundTerminalsListResponse };
   "thread/backgroundTerminals/clean": { params: ThreadBackgroundTerminalsCleanParams; result: ThreadBackgroundTerminalsCleanResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };

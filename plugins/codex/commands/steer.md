@@ -1,6 +1,6 @@
 ---
-description: Send new instructions to a running background rescue job without restarting it; a job id from another repository works too
-argument-hint: '[job-id] <message>'
+description: Send new instructions to a running background rescue job without restarting it, or queue them for after its current turn with --queue; a job id from another repository works too
+argument-hint: '[--queue] [job-id] <message>'
 disable-model-invocation: true
 allowed-tools: Bash(node:*)
 ---

@@ -6,7 +6,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { parseArgs } from "./lib/args.mjs";
-import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
+import { BROKER_BUSY_RPC_CODE, CodexAppServerClient, FOLLOW_UP_QUEUED_NOTIFICATION } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
@@ -42,9 +42,16 @@ function send(socket, message) {
   socket.write(`${JSON.stringify(message)}\n`);
 }
 
-// Requests that act on another client's running turn: stopping it, adding to it, pausing the goal
-// that keeps starting new turns, or stopping the background processes it started.
-const TURN_CONTROL_METHODS = new Set(["turn/interrupt", "turn/steer", "thread/goal/clear", "thread/backgroundTerminals/clean"]);
+// Requests that act on another client's running turn: stopping it, adding to it, queueing a
+// message for after it, pausing the goal that keeps starting new turns, or stopping the background
+// processes it started.
+const TURN_CONTROL_METHODS = new Set([
+  "turn/interrupt",
+  "turn/steer",
+  "thread/queue/add",
+  "thread/goal/clear",
+  "thread/backgroundTerminals/clean"
+]);
 
 function isTurnControlRequest(message) {
   if (message?.method === "thread/goal/set") {
@@ -115,6 +122,10 @@ async function main() {
     rememberWarning({ method: "warning", params: { threadId: null, message: text } });
   }
 
+  // Follow-up messages queued for the stream's thread: Codex starts a turn for each when the
+  // current one ends, so the stream stays open for them.
+  let queuedFollowUps = 0;
+
   function clearSocketOwnership(socket) {
     if (lastRequestSocket === socket) {
       lastRequestSocket = null;
@@ -126,6 +137,7 @@ async function main() {
       activeStreamSocket = null;
       activeStreamThreadIds = null;
       activeGoal = null;
+      queuedFollowUps = 0;
     }
   }
 
@@ -133,6 +145,7 @@ async function main() {
     activeStreamSocket = null;
     activeStreamThreadIds = null;
     activeGoal = null;
+    queuedFollowUps = 0;
     if (activeRequestSocket === target) {
       activeRequestSocket = null;
     }
@@ -175,7 +188,13 @@ async function main() {
     }
     if (message.method === "turn/completed" && activeStreamSocket === target) {
       const threadId = message.params?.threadId ?? null;
+      if (queuedFollowUps > 0 && threadId && activeStreamThreadIds?.has(threadId) && message.params?.turn?.status !== "interrupted") {
+        // Codex starts the queued message's turn next; it belongs to this stream too.
+        queuedFollowUps -= 1;
+        return;
+      }
       if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
+        queuedFollowUps = 0;
         activeStreamSocket = null;
         activeStreamThreadIds = null;
         if (activeRequestSocket === target) {
@@ -274,6 +293,11 @@ async function main() {
           try {
             const result = await appClient.request(message.method, message.params ?? {});
             send(socket, { id: message.id, result });
+            const threadId = message.params?.threadId ?? null;
+            if (message.method === "thread/queue/add" && activeStreamSocket && !activeGoal && activeStreamThreadIds?.has(threadId)) {
+              queuedFollowUps += 1;
+              send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId } });
+            }
           } catch (error) {
             send(socket, {
               id: message.id,

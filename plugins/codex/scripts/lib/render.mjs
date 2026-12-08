@@ -875,13 +875,15 @@ export function renderCancelReport(job, options = {}) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderSteerReport(job, message) {
+export function renderSteerReport(job, message, options = {}) {
   return [
     "# Codex Steer",
     "",
-    `Sent to ${job.id}: ${message}`,
+    options.queued ? `Queued for ${job.id}: ${message}` : `Sent to ${job.id}: ${message}`,
     "",
-    "Codex reads it at its next step and keeps going from there.",
+    options.queued
+      ? "Codex starts a new turn with it when the current one ends; the job keeps running until that turn ends, and its result is that turn's answer."
+      : "Codex reads it at its next step and keeps going from there.",
     `- Check progress: /codex:status ${job.id}`,
     ""
   ].join("\n");

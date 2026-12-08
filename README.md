@@ -262,11 +262,14 @@ Examples:
 
 Sends new instructions to a background rescue job while it runs, without starting over. Codex reads the message at its next step, keeps what it has done so far, and the job's log records the message. Without a job id it steers this session's only active job; a message to a job that already finished is refused.
 
+With `--queue` the message waits instead: Codex finishes the turn it is on, then starts a new turn with your message on the same thread, and the job keeps running until that turn ends; its result is that turn's answer. Use it for a next step ("then also update the docs") rather than a change of course. It does not apply to `--goal` jobs, which start their own turns.
+
 Examples:
 
 ```bash
 /codex:steer also update the README
 /codex:steer task-abc123 leave the public API as it is
+/codex:steer --queue when you are done, add a changelog entry
 ```
 
 ### `/codex:clear`
