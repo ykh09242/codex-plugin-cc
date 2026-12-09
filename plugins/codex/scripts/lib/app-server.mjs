@@ -105,6 +105,12 @@ export const FOLLOW_UP_DROPPED_NOTIFICATION = "codexCompanion/followUpDropped";
  */
 export const SETTINGS_CHANGED_NOTIFICATION = "codexCompanion/settingsChanged";
 
+/**
+ * The broker tells every client why it is stopping when its Codex exits, so a run cut off mid-turn
+ * can say what happened instead of only that the connection closed.
+ */
+export const RUNTIME_STOPPED_NOTIFICATION = "codexCompanion/runtimeStopped";
+
 // Codex's own guidance for request_user_input puts the recommended option first; this answer lets
 // it go on with that choice and keep it visible, instead of leaving the question blank.
 export const UNANSWERED_QUESTION_REPLY =
@@ -211,6 +217,10 @@ class AppServerClientBase {
     if (this.closed) {
       throw new Error("codex app-server client is closed.");
     }
+    // Nothing answers once the connection is gone: a request sent then would wait forever.
+    if (this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error(this.describeLostConnection()));
+    }
 
     const id = this.nextId;
     this.nextId += 1;
@@ -273,6 +283,11 @@ class AppServerClientBase {
       return;
     }
 
+    if (message.method === RUNTIME_STOPPED_NOTIFICATION) {
+      this.runtimeStopReason = String(message.params?.message ?? "").trim() || null;
+      return;
+    }
+
     if (message.method && WARNING_NOTIFICATIONS.has(message.method)) {
       const warning = describeCodexWarning(message);
       if (warning && !this.warnings.includes(warning)) {
@@ -313,10 +328,15 @@ class AppServerClientBase {
     this.exitError = error ?? null;
 
     for (const pending of this.pending.values()) {
-      pending.reject(this.exitError ?? new Error("codex app-server connection closed."));
+      pending.reject(this.exitError ?? new Error(this.describeLostConnection()));
     }
     this.pending.clear();
     this.resolveExit(undefined);
+  }
+
+  /** Why requests and a running turn stop getting answers once the connection is gone. */
+  describeLostConnection() {
+    return "codex app-server connection closed.";
   }
 
   sendMessage(_message) {
@@ -352,7 +372,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleExit(error);
     });
 
-    this.proc.on("exit", (code, signal) => {
+    // Writing to a Codex that already exited fails with EPIPE on stdin; without a listener that
+    // error would crash the companion instead of being reported as the exit it is.
+    this.proc.stdin.on("error", () => {});
+
+    const reportExit = (code, signal) => {
       const stderr = this.stderr.trim();
       const detail =
         code === 0
@@ -361,6 +385,17 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
               `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
             );
       this.handleExit(detail);
+    };
+    // 'exit' can come before the last lines Codex wrote (a response, its error on stderr) are
+    // read; 'close' comes after them. A process that left its pipes to a child never closes them,
+    // so 'exit' still reports it shortly after.
+    let exitTimer = null;
+    this.proc.on("exit", (code, signal) => {
+      exitTimer = setTimeout(() => reportExit(code, signal), 250);
+    });
+    this.proc.on("close", (code, signal) => {
+      clearTimeout(exitTimer);
+      reportExit(code, signal);
     });
 
     this.readline = readline.createInterface({ input: this.proc.stdout });
@@ -411,6 +446,10 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     await this.exitPromise;
   }
 
+  describeLostConnection() {
+    return "codex app-server exited before it answered.";
+  }
+
   sendMessage(message) {
     const line = `${JSON.stringify(message)}\n`;
     const stdin = this.proc?.stdin;
@@ -430,6 +469,12 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 
   explainRequestError(text) {
     return explainStaleRuntimeError(text);
+  }
+
+  describeLostConnection() {
+    return this.runtimeStopReason
+      ? `The shared Codex runtime stopped: ${this.runtimeStopReason}`
+      : "The connection to the shared Codex runtime closed before it answered; it stopped or Codex in it exited.";
   }
 
   async initialize() {

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A `/codex:cancel` that came just as the job was wrapping up its turn in the shared Codex runtime no longer leaves the commands the job started in the background running: the runtime turned the cancel's request away as busy, and the cancel then stopped the job without them. It now tries again for a few seconds, and does the same for the turn's interrupt.
+- A run whose Codex exits in the middle of a turn (a crash, or the shared runtime stopping) now fails with Codex's reason, such as `codex app-server exited unexpectedly (exit 3)` and what Codex printed, and its job is recorded as failed with it. A run on its own app-server used to exit without a word or a result once the pipes closed, a run in the shared runtime waited forever, and a background job only showed up later as a process that exited before recording a result. The shared runtime now stops when its Codex exits, telling its clients why, instead of failing every later request, so the next command starts a new one; requests sent after the connection closed fail at once instead of waiting, and a write to a Codex that already exited no longer crashes the companion
+
 ## 1.5.0
 
 - `/codex:steer --edit <number> <message>` rewrites a message queued on a running rescue job before Codex starts it (`thread/queue/update`), and `/codex:steer --send-now <number|all>` sends queued messages into the turn that is running, the way `/codex:steer` sends a message, and takes them off the queue, since Codex starts a queued message as a turn of its own only on an idle thread. The job's log records both, the shared broker lets the edit through while the job streams, and the job no longer waits for a turn a sent message will not start

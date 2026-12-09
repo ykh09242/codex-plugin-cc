@@ -940,7 +940,13 @@ rl.on("line", (line) => {
           throw new Error("thread/backgroundTerminals/list requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
-        send({ id: message.id, result: { data: thread.backgroundTerminals || [], nextCursor: null } });
+        const listed = { id: message.id, result: { data: thread.backgroundTerminals || [], nextCursor: null } };
+        // A slow answer keeps the shared runtime busy with the run's own request as its turn ends.
+        if (process.env.FAKE_CODEX_SLOW_SETTLE) {
+          setTimeout(() => send(listed), 1000);
+        } else {
+          send(listed);
+        }
         break;
       }
 
@@ -1102,6 +1108,16 @@ rl.on("line", (line) => {
           send({ id: message.id, result: { turn: { status: "inProgress", items: [] } } });
         } else {
           send({ id: message.id, result: { turn: buildTurn(turnId) } });
+        }
+
+        if (prompt.includes("crash the app server")) {
+          // Codex dying in the middle of a turn: the turn never completes.
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          setTimeout(() => {
+            process.stderr.write("fatal: the model stream panicked\\n");
+            process.exit(3);
+          }, 50);
+          break;
         }
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
@@ -1516,7 +1532,12 @@ rl.on("line", (line) => {
 	            }
 	          });
 	        }
-	        send({ id: message.id, result: {} });
+	        if (process.env.FAKE_CODEX_SLOW_SETTLE) {
+	          // The run hears its turn ended, and asks about its background commands, before this answer.
+	          setTimeout(() => send({ id: message.id, result: {} }), 300);
+	        } else {
+	          send({ id: message.id, result: {} });
+	        }
 	        break;
 	      }
 

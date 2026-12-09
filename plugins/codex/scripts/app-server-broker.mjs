@@ -11,6 +11,7 @@ import {
   CodexAppServerClient,
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
+  RUNTIME_STOPPED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION
 } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
@@ -222,17 +223,30 @@ async function main() {
     }
   }
 
+  let shuttingDown = false;
   async function shutdown(server) {
+    shuttingDown = true;
     for (const socket of sockets) {
       socket.end();
     }
     await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
-    }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
+    // A client that never closes its end would hold the broker open forever.
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 2000);
+      server.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    try {
+      if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
+        fs.unlinkSync(listenTarget.path);
+      }
+      if (pidFile && fs.existsSync(pidFile)) {
+        fs.unlinkSync(pidFile);
+      }
+    } catch {
+      // Already removed by the session's teardown.
     }
   }
 
@@ -388,6 +402,21 @@ async function main() {
       sockets.delete(socket);
       clearSocketOwnership(socket);
     });
+  });
+
+  // Without its Codex the broker can only fail requests, and the turns it streamed never end:
+  // stop, so clients see the connection close and the next command starts a new runtime.
+  void appClient.exitPromise.then(async () => {
+    if (shuttingDown) {
+      return;
+    }
+    const reason = appClient.exitError?.message ?? "codex app-server exited.";
+    process.stderr.write(`${reason}\n`);
+    for (const socket of sockets) {
+      send(socket, { method: RUNTIME_STOPPED_NOTIFICATION, params: { message: reason } });
+    }
+    await shutdown(server);
+    process.exit(1);
   });
 
   process.on("SIGTERM", async () => {
