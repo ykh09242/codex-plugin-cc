@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -6,8 +7,8 @@ import process from "node:process";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { isProcessAlive } from "./process.mjs";
-import { resolveStateDir } from "./state.mjs";
+import { isJobWorkerAlive, isProcessAlive } from "./process.mjs";
+import { loadState, resolveStateDir, resolveStateFile } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
@@ -33,6 +34,11 @@ const BROKER_STARTUP_TIMEOUT_MS = 15000;
 const BROKER_LOCK_STALE_MS = BROKER_STARTUP_TIMEOUT_MS + 15000;
 // How long a session's end waits for its broker to confirm it is stopping.
 const BROKER_SHUTDOWN_TIMEOUT_MS = 2000;
+// How long a command waits for a runtime that runs other plugin scripts to say whether it makes way.
+const BROKER_RETIRE_TIMEOUT_MS = 1000;
+const DEFAULT_BROKER_SCRIPT = fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
+// The scripts a script loads from beside it: `from "./x.mjs"`, `import "./x.mjs"`, `import("./x.mjs")`.
+const RELATIVE_IMPORT = /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"'\n]+?\.mjs)["']/g;
 
 // Claude Code gives the SessionEnd hooks of a session 1.5 seconds together. The user can raise
 // that with CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS, which the hook reads from its environment, or
@@ -344,9 +350,178 @@ async function withBrokerStartLock(cwd, fn) {
   }
 }
 
+/**
+ * Names the code a runtime started from `scriptPath` runs: the plugin's version, and a digest of
+ * the broker script with every script it loads. A runtime keeps the code it started with for as
+ * long as it runs, while each command reads the plugin's scripts anew, so after an update, or an
+ * edit where the plugin is loaded from a folder, the two are no longer the same code. Null when
+ * the script cannot be read.
+ */
+export function readBrokerCode(scriptPath = DEFAULT_BROKER_SCRIPT) {
+  const root = path.dirname(scriptPath);
+  const sources = new Map();
+  const pending = [scriptPath];
+  while (pending.length > 0) {
+    const file = pending.pop();
+    if (sources.has(file)) {
+      continue;
+    }
+    let source;
+    try {
+      source = fs.readFileSync(file, "utf8");
+    } catch {
+      if (file === scriptPath) {
+        return null;
+      }
+      continue;
+    }
+    // A checkout can hand the same script out with other line endings.
+    sources.set(file, source.replace(/\r\n/g, "\n"));
+    for (const match of source.matchAll(RELATIVE_IMPORT)) {
+      pending.push(path.resolve(path.dirname(file), match[1]));
+    }
+  }
+  const hash = createHash("sha256");
+  for (const file of [...sources.keys()].sort()) {
+    // By the path below the scripts folder: the same scripts in another folder are the same code.
+    hash.update(`${path.relative(root, file).split(path.sep).join("/")}\0${sources.get(file)}\0`);
+  }
+  let version = null;
+  try {
+    version = JSON.parse(fs.readFileSync(path.join(root, "..", ".claude-plugin", "plugin.json"), "utf8")).version;
+  } catch {
+    // A broker script outside a plugin folder has no version; its digest still tells it apart.
+  }
+  return { version: typeof version === "string" ? version : null, digest: hash.digest("hex").slice(0, 16) };
+}
+
+let ownBrokerCode;
+
+/** The code this process would start a runtime with, read once: early, so it is what the process itself loaded. */
+function brokerCodeFor(scriptPath) {
+  if (scriptPath !== DEFAULT_BROKER_SCRIPT) {
+    return readBrokerCode(scriptPath);
+  }
+  if (ownBrokerCode === undefined) {
+    ownBrokerCode = readBrokerCode(scriptPath);
+  }
+  return ownBrokerCode;
+}
+
+/** -1, 0 or 1 for two dotted versions; 0 when either is not one. */
+function compareVersions(left, right) {
+  const parse = (value) => (typeof value === "string" && /^\d+(\.\d+)*$/.test(value) ? value.split(".").map(Number) : null);
+  const a = parse(left);
+  const b = parse(right);
+  if (!a || !b) {
+    return 0;
+  }
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference !== 0) {
+      return difference < 0 ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Whether a runtime that runs `theirs` should make way for one that runs `mine`: other code, from
+ * the same plugin version or an older one. A runtime of a newer version stays, so two sessions
+ * that have different versions loaded do not take the runtime from each other in turns. A runtime
+ * whose record does not say what it runs was started before runtimes could make way.
+ */
+export function runsOutdatedCode(theirs, mine) {
+  if (!theirs?.digest || !mine?.digest || theirs.digest === mine.digest) {
+    return false;
+  }
+  return compareVersions(theirs.version, mine.version) <= 0;
+}
+
+/**
+ * Whether the repository's jobs still count on the runtime it has: a job of another process that
+ * is under way, or commands a finished job left running in it with --keep-processes. A job list
+ * that cannot be read counts as in use.
+ */
+function runtimeIsInUse(cwd) {
+  let jobs;
+  try {
+    jobs = fs.existsSync(resolveStateFile(cwd)) ? loadState(cwd).jobs : [];
+  } catch {
+    return true;
+  }
+  return jobs.some((job) => {
+    const active = job?.status === "queued" || job?.status === "running";
+    if (active) {
+      return job.pid !== process.pid && isJobWorkerAlive(job);
+    }
+    return Array.isArray(job?.keptProcessThreads) && job.keptProcessThreads.some(Boolean);
+  });
+}
+
+/**
+ * Asks a runtime to stop because the asking command runs other plugin scripts than it does.
+ * It stops only when nothing else is connected to it, and answers either way. Resolves with
+ * whether it is stopping; a runtime that does not know the request, cannot be reached or does
+ * not answer in time is not.
+ */
+export async function sendBrokerRetire(endpoint, { timeoutMs = BROKER_RETIRE_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    const socket = connectToEndpoint(endpoint);
+    let settled = false;
+    let buffer = "";
+    const finish = (retired) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(retired);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      socket.write(`${JSON.stringify({ id: 1, method: "broker/retire", params: {} })}\n`);
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      for (let newline = buffer.indexOf("\n"); newline !== -1; newline = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        let answer = null;
+        try {
+          answer = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (answer?.id === 1) {
+          finish(answer.result?.retired === true);
+          return;
+        }
+      }
+    });
+    socket.on("error", () => finish(false));
+    socket.on("close", () => finish(false));
+  });
+}
+
+/**
+ * Stops the repository's runtime when it runs other plugin scripts than this command and nothing
+ * counts on it, so the command goes on with a runtime that runs its own. Without this the runtime
+ * a session started before an update kept answering with the old code until that session ended.
+ */
+async function retireOutdatedBroker(cwd, session, options) {
+  const scriptPath = options.scriptPath ?? DEFAULT_BROKER_SCRIPT;
+  if (!runsOutdatedCode(session.code, brokerCodeFor(scriptPath)) || runtimeIsInUse(cwd)) {
+    return false;
+  }
+  return sendBrokerRetire(session.endpoint);
+}
+
 export async function ensureBrokerSession(cwd, options = {}) {
   const existing = loadBrokerSession(cwd);
-  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
+  if (existing && (await isBrokerEndpointReady(existing.endpoint)) && !(await retireOutdatedBroker(cwd, existing, options))) {
     return existing;
   }
   return withBrokerStartLock(cwd, () => startBrokerSession(cwd, options));
@@ -376,9 +551,9 @@ async function startBrokerSession(cwd, options) {
   const endpoint = endpointFactory(sessionDir, options.platform);
   const pidFile = path.join(sessionDir, "broker.pid");
   const logFile = path.join(sessionDir, "broker.log");
-  const scriptPath =
-    options.scriptPath ??
-    fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
+  const scriptPath = options.scriptPath ?? DEFAULT_BROKER_SCRIPT;
+  // Read before the start: what the runtime is about to load.
+  const code = brokerCodeFor(scriptPath);
 
   const child = spawnBrokerProcess({
     scriptPath,
@@ -414,7 +589,8 @@ async function startBrokerSession(cwd, options) {
     pidFile,
     logFile,
     sessionDir,
-    pid: child.pid ?? null
+    pid: child.pid ?? null,
+    code
   };
   saveBrokerSession(cwd, session);
   return session;

@@ -462,6 +462,8 @@ That means:
 - it uses the same local authentication state
 - it uses the same repository checkout and machine-local environment
 
+Between commands the plugin keeps one Codex app server running per repository, which is what lets a run be followed, steered and stopped. That runtime keeps the plugin scripts it was started with. After the plugin is updated, the next command that needs the runtime replaces it with one that runs the new scripts, once nothing counts on the old one: no job is under way, no other command is connected, and no `--keep-processes` task has commands left running in it. Until then the old runtime goes on serving.
+
 ### What happens to my Codex jobs when I close Claude Code?
 
 When a Claude Code session ends (you exit, run `/clear`, or switch to another session with `/resume`), the plugin stops the jobs that session still has running and records them as cancelled, stops the background commands its `--keep-processes` tasks left, and stops the shared Codex runtime unless another session in the repository still has a job or a kept command in it. The job records stay, so a session you resume still has its jobs to show, undo and continue.

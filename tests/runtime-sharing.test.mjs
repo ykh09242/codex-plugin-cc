@@ -13,13 +13,17 @@ import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, initTaskRepo, readFakeState, resolve
 import { CLAUDE_PROCESS_NOTIFICATION, CodexAppServerClient, isBrokerBusyError, isCodexOverloadError } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
+  ensureBrokerSession,
   isBrokerProcess,
   loadBrokerSession,
+  readBrokerCode,
+  runsOutdatedCode,
   saveBrokerSession,
   sendBrokerShutdown,
   waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
+import { upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 
 const BROKER_SCRIPT = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
 const BUSY = -32001;
@@ -655,4 +659,133 @@ test("a command whose runtime stopped between the look at its record and the han
       await sendBrokerShutdown(started.endpoint);
     }
   }
+});
+
+/** Records the repository's runtime as one that was started from other plugin scripts, as after an update or an edit. */
+function recordOtherCode(repo, change = {}) {
+  const session = loadBrokerSession(repo);
+  saveBrokerSession(repo, { ...session, code: { ...session.code, digest: "0".repeat(16), ...change } });
+}
+
+async function stopRuntimes(endpoints) {
+  for (const endpoint of endpoints) {
+    await sendBrokerShutdown(endpoint);
+  }
+}
+
+test("an idle shared runtime that was started from other plugin scripts makes way for the next command", async () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  const env = buildEnv(binDir);
+  const endpoints = new Set();
+  try {
+    const first = await ensureBrokerSession(repo, { env });
+    endpoints.add(first.endpoint);
+    assert.deepEqual(first.code, readBrokerCode());
+    // Started from the scripts this command runs: it is the runtime to use.
+    assert.equal((await ensureBrokerSession(repo, { env })).endpoint, first.endpoint);
+
+    recordOtherCode(repo);
+    const client = await CodexAppServerClient.connect(repo, { env });
+    endpoints.add(client.endpoint);
+    try {
+      assert.notEqual(client.endpoint, first.endpoint);
+      assert.equal(await waitForBrokerEndpoint(first.endpoint, 150), false);
+      assert.deepEqual(loadBrokerSession(repo).code, readBrokerCode());
+      assert.ok((await client.request("thread/start", { cwd: repo })).thread?.id);
+    } finally {
+      await client.close();
+    }
+  } finally {
+    await stopRuntimes(endpoints);
+  }
+});
+
+test("a shared runtime that was started from other plugin scripts stays while anything counts on it", async () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  const env = buildEnv(binDir);
+  const worker = startStandIn();
+  const endpoints = new Set();
+  let first = null;
+  const sameRuntime = async (why) => {
+    const session = await ensureBrokerSession(repo, { env });
+    endpoints.add(session.endpoint);
+    assert.equal(session.endpoint, first, why);
+  };
+  try {
+    first = (await ensureBrokerSession(repo, { env })).endpoint;
+    endpoints.add(first);
+    recordOtherCode(repo);
+
+    // Another command is connected: a status question, or a job's worker in the middle of its turn.
+    const other = await openClient(first);
+    await sameRuntime("the runtime stopped under a client that was connected to it");
+    other.socket.destroy();
+
+    // A job of another process is under way, between two connections.
+    upsertJob(repo, { id: "task-running", status: "running", pid: worker.pid, startedAt: new Date().toISOString() });
+    await sameRuntime("the runtime stopped under a job that was running");
+    upsertJob(repo, { id: "task-running", status: "completed", pid: null });
+
+    // A finished job left a dev server running in it with --keep-processes.
+    upsertJob(repo, { id: "task-kept", status: "completed", pid: null, keptProcessThreads: ["thr_kept"] });
+    await sameRuntime("the runtime stopped with the commands a job kept running in it");
+    upsertJob(repo, { id: "task-kept", status: "completed", pid: null, keptProcessThreads: [] });
+
+    // A session that still has an older plugin version loaded does not take a newer runtime down.
+    recordOtherCode(repo, { version: "999.0.0" });
+    await sameRuntime("an older plugin version stopped a newer runtime");
+
+    // The command's own job does not count: it is the one asking.
+    recordOtherCode(repo, { version: readBrokerCode().version });
+    upsertJob(repo, { id: "task-own", status: "running", pid: process.pid, startedAt: new Date().toISOString() });
+    await waitFor(async () => {
+      const session = await ensureBrokerSession(repo, { env });
+      endpoints.add(session.endpoint);
+      return session.endpoint !== first;
+    });
+    assert.equal(await waitForBrokerEndpoint(first, 150), false);
+  } finally {
+    await worker.stop();
+    await stopRuntimes(endpoints);
+  }
+});
+
+test("a runtime's code is named by the broker script and what it loads, not by where it is or its line endings", () => {
+  const write = (root, files) => {
+    for (const [name, source] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.writeFileSync(path.join(root, name), source);
+    }
+    return path.join(root, "scripts", "app-server-broker.mjs");
+  };
+  const files = {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "codex", version: "1.2.3" }),
+    "scripts/app-server-broker.mjs": 'import { a } from "./lib/a.mjs";\nconsole.log(a);\n',
+    "scripts/lib/a.mjs": 'export { b as a } from "./b.mjs";\n',
+    "scripts/lib/b.mjs": "export const b = 1;\n",
+    "scripts/lib/unrelated.mjs": "export const c = 1;\n"
+  };
+  const code = readBrokerCode(write(makeTempDir(), files));
+  assert.equal(code.version, "1.2.3");
+  assert.match(code.digest, /^[0-9a-f]{16}$/);
+
+  const crlf = Object.fromEntries(Object.entries(files).map(([name, source]) => [name, source.replace(/\n/g, "\r\n")]));
+  assert.deepEqual(readBrokerCode(write(makeTempDir(), crlf)), code);
+  assert.deepEqual(readBrokerCode(write(makeTempDir(), { ...files, "scripts/lib/unrelated.mjs": "export const c = 2;\n" })), code);
+
+  // A script the broker loads through another one counts.
+  const changed = readBrokerCode(write(makeTempDir(), { ...files, "scripts/lib/b.mjs": "export const b = 2;\n" }));
+  assert.notEqual(changed.digest, code.digest);
+  assert.equal(readBrokerCode(path.join(makeTempDir(), "missing.mjs")), null);
+
+  assert.equal(runsOutdatedCode(code, changed), true);
+  assert.equal(runsOutdatedCode({ ...code, version: "1.2.2" }, changed), true);
+  assert.equal(runsOutdatedCode({ ...code, version: "1.10.0" }, changed), false);
+  assert.equal(runsOutdatedCode(code, code), false);
+  // A runtime from before runtimes recorded their code cannot be asked to make way.
+  assert.equal(runsOutdatedCode(undefined, changed), false);
 });

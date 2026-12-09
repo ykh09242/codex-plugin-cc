@@ -128,6 +128,10 @@ async function main() {
   // the goal keeps the stream until the goal stops and its last turn ends.
   let activeGoal = null;
   const sockets = new Set();
+  // The connections that have sent anything. One that has not is a command looking whether the
+  // runtime is there: it connects, says nothing and leaves, and can still be on its way out when
+  // the same command's next connection arrives.
+  const spoken = new WeakSet();
   const rememberedWarnings = [];
   let lastRequestSocket = null;
   // The Claude Code processes this runtime has worked for. Claude Code names itself to every
@@ -371,6 +375,7 @@ async function main() {
     let buffer = "";
 
     socket.on("data", async (chunk) => {
+      spoken.add(socket);
       buffer += chunk;
       // Each pass takes the next whole line as the buffer stands then: a request is awaited below,
       // and more data, or the client's disconnect, can arrive in the meantime.
@@ -431,6 +436,22 @@ async function main() {
           send(socket, { id: message.id, result: {} });
           await shutdown(server);
           process.exit(0);
+        }
+
+        if (message.id !== undefined && message.method === "broker/retire") {
+          // From a command whose plugin scripts are not the ones this runtime was started from
+          // (the plugin was updated or edited since): it wants a runtime that runs its own. The
+          // command has looked at the repository's jobs; only the runtime knows who is connected
+          // to it right now, and it stays for them.
+          const alone =
+            !shuttingDown && !activeRequestSocket && !activeStreamSocket && [...sockets].every((other) => other === socket || !spoken.has(other));
+          send(socket, { id: message.id, result: { retired: alone } });
+          if (alone) {
+            process.stderr.write("A command that runs other plugin scripts asked for a new runtime; stopping.\n");
+            await shutdown(server);
+            process.exit(0);
+          }
+          continue;
         }
 
         if (message.id === undefined) {
