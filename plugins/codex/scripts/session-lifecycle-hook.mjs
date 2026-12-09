@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { terminateProcessTree } from "./lib/process.mjs";
+import { isProcessAlive, terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -57,7 +57,26 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(envFile, `${separator}${line}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+function isActiveJob(job) {
+  return job.status === "queued" || job.status === "running";
+}
+
+/**
+ * Whether a job another Claude session started in this repository is still running. The shared
+ * Codex runtime belongs to the repository, not to one session, and such a job's turn runs in it:
+ * stopping the runtime when this session ends would cut that job off mid-turn.
+ */
+function otherSessionHasActiveJobs(cwd, sessionId) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  if (!fs.existsSync(resolveStateFile(workspaceRoot))) {
+    return false;
+  }
+  return loadState(workspaceRoot).jobs.some(
+    (job) => isActiveJob(job) && (!sessionId || job.sessionId !== sessionId) && isProcessAlive(job.pid)
+  );
+}
+
+function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) {
   if (!cwd || !sessionId) {
     return;
   }
@@ -79,7 +98,9 @@ function cleanupSessionJobs(cwd, sessionId) {
         continue;
       }
       try {
-        terminateProcessTree(job.pid ?? Number.NaN);
+        // On Windows a tree kill also ends the shared runtime when this job's worker started it;
+        // another session's jobs still run there.
+        terminateProcessTree(job.pid ?? Number.NaN, { tree: !keepSharedRuntime });
       } catch {
         // Ignore teardown failures during session shutdown.
       }
@@ -96,6 +117,18 @@ function handleSessionStart(input) {
 
 async function handleSessionEnd(input) {
   const cwd = input.cwd || process.cwd();
+  const sessionId = input.session_id || process.env[SESSION_ID_ENV];
+  if (otherSessionHasActiveJobs(cwd, sessionId)) {
+    // The session that ends last stops the runtime. This one's jobs still stop: their workers
+    // here, and what Codex runs for them in the runtime that stays.
+    const ownJobs = sessionId ? loadState(resolveWorkspaceRoot(cwd)).jobs.filter((job) => isActiveJob(job) && job.sessionId === sessionId) : [];
+    cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime: true });
+    // Loaded only here: every session start runs this hook too.
+    const { stopJobsInSharedRuntime } = await import("./lib/codex.mjs");
+    await stopJobsInSharedRuntime(cwd, process.env[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null, ownJobs);
+    return;
+  }
+
   const brokerSession =
     loadBrokerSession(cwd) ??
     (process.env[BROKER_ENDPOINT_ENV]
@@ -115,7 +148,7 @@ async function handleSessionEnd(input) {
     await sendBrokerShutdown(brokerEndpoint);
   }
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
+  cleanupSessionJobs(cwd, sessionId);
   teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,

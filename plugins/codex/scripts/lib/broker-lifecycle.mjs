@@ -6,11 +6,14 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { isProcessAlive } from "./process.mjs";
 import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
 const BROKER_STATE_FILE = "broker.json";
+const BROKER_LOCK_FILE = "broker.lock";
+const LOCK_BUSY_CODES = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
 
 export function createBrokerSessionDir(prefix = "cxc-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -26,6 +29,10 @@ function connectToEndpoint(endpoint) {
 // a one-off app-server instead, without the shared runtime's follow-ups, steering and cleanup. A
 // broker that crashes ends the wait at once.
 const BROKER_STARTUP_TIMEOUT_MS = 15000;
+// Longer than a start can take, so a start still under way is never taken for an abandoned one.
+const BROKER_LOCK_STALE_MS = BROKER_STARTUP_TIMEOUT_MS + 15000;
+// How long a session's end waits for its broker to confirm it is stopping.
+const BROKER_SHUTDOWN_TIMEOUT_MS = 2000;
 
 /**
  * Waits for a broker to accept connections. `isAlive`, when given, ends the wait early once the
@@ -84,19 +91,32 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000, { isAliv
   return false;
 }
 
-export async function sendBrokerShutdown(endpoint) {
+/**
+ * Asks a broker to stop. A broker that takes the connection but never answers (hung) would
+ * otherwise use up the whole time Claude Code gives the session-end hook, leaving the rest of the
+ * cleanup undone; after `timeoutMs` the caller goes on and stops its process instead.
+ */
+export async function sendBrokerShutdown(endpoint, { timeoutMs = BROKER_SHUTDOWN_TIMEOUT_MS } = {}) {
   await new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve();
+    }, timeoutMs);
+    const finish = () => {
+      clearTimeout(timer);
+      resolve();
+    };
     socket.setEncoding("utf8");
     socket.on("connect", () => {
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
     });
     socket.on("data", () => {
       socket.end();
-      resolve();
+      finish();
     });
-    socket.on("error", resolve);
-    socket.on("close", resolve);
+    socket.on("error", finish);
+    socket.on("close", finish);
   });
 }
 
@@ -136,11 +156,19 @@ export function saveBrokerSession(cwd, session) {
   fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
 }
 
-export function clearBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
-  if (fs.existsSync(stateFile)) {
-    fs.unlinkSync(stateFile);
+function removeQuietly(filePath) {
+  if (!filePath) {
+    return;
   }
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    // See teardownBrokerSession.
+  }
+}
+
+export function clearBrokerSession(cwd) {
+  removeQuietly(resolveBrokerStateFile(cwd));
 }
 
 async function isBrokerEndpointReady(endpoint) {
@@ -154,7 +182,70 @@ async function isBrokerEndpointReady(endpoint) {
   }
 }
 
+function brokerLockIsStale(lockPath) {
+  try {
+    if (Date.now() - fs.statSync(lockPath).mtimeMs > BROKER_LOCK_STALE_MS) {
+      return true;
+    }
+    const owner = Number.parseInt(fs.readFileSync(lockPath, "utf8"), 10);
+    return Number.isInteger(owner) && owner !== process.pid && !isProcessAlive(owner);
+  } catch {
+    // Released between the failed create and this look, or Windows is still deleting it.
+    return false;
+  }
+}
+
+/**
+ * Lets one process at a time start the repository's broker. Commands that start together (two
+ * background rescue jobs, a review beside a task) each found no broker and started their own; the
+ * last one saved hid the others, which kept running for good, unreachable by the session's end,
+ * with their jobs' threads out of reach of /codex:steer, /codex:ask and /codex:cancel. A start that
+ * cannot get the lock in time goes ahead without it rather than fail the command.
+ */
+async function withBrokerStartLock(cwd, fn) {
+  const stateDir = resolveStateDir(cwd);
+  fs.mkdirSync(stateDir, { recursive: true });
+  const lockPath = path.join(stateDir, BROKER_LOCK_FILE);
+  const deadline = Date.now() + BROKER_LOCK_STALE_MS;
+  let acquired = false;
+  for (;;) {
+    try {
+      fs.writeFileSync(lockPath, String(process.pid), { encoding: "utf8", flag: "wx" });
+      acquired = true;
+      break;
+    } catch (error) {
+      if (!LOCK_BUSY_CODES.has(error?.code)) {
+        break;
+      }
+    }
+    if (brokerLockIsStale(lockPath)) {
+      fs.rmSync(lockPath, { force: true });
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+}
+
 export async function ensureBrokerSession(cwd, options = {}) {
+  const existing = loadBrokerSession(cwd);
+  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
+    return existing;
+  }
+  return withBrokerStartLock(cwd, () => startBrokerSession(cwd, options));
+}
+
+async function startBrokerSession(cwd, options) {
+  // Another command may have started one while this one waited for the lock.
   const existing = loadBrokerSession(cwd);
   if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
     return existing;
@@ -230,19 +321,16 @@ export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessi
     }
   }
 
-  if (pidFile && fs.existsSync(pidFile)) {
-    fs.unlinkSync(pidFile);
-  }
-
-  if (logFile && fs.existsSync(logFile)) {
-    fs.unlinkSync(logFile);
-  }
+  // The broker removes some of these itself as it stops, and Windows can refuse to delete a file
+  // the exiting process still holds: neither may fail the command or the hook doing the teardown.
+  removeQuietly(pidFile);
+  removeQuietly(logFile);
 
   if (endpoint) {
     try {
       const target = parseBrokerEndpoint(endpoint);
-      if (target.kind === "unix" && fs.existsSync(target.path)) {
-        fs.unlinkSync(target.path);
+      if (target.kind === "unix") {
+        removeQuietly(target.path);
       }
     } catch {
       // Ignore malformed or already-removed broker endpoints during teardown.
