@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.1
 
 - `/codex:review` and `/codex:adversarial-review` start about a third fewer git processes: the command no longer works out its target twice, and a diff small enough to put in the prompt is read once instead of once to size it and again to include it (an adversarial review of the working tree went from 16 git runs to 11). `/codex:status` reads the end of each job log for its progress lines instead of the whole log, which grows to megabytes in a long job and was read for every running and failed job, every two seconds under `--wait`
 - Commands start Codex far less often just to check that it is installed: a rescue run checked twice (four Codex starts) and a background one three times, before Codex did any work. A command now checks at most once, and not at all while the repository's shared Codex runtime is up, since that is Codex already running; `/codex:setup`, `/codex:transfer` and archiving threads, which start Codex on their own, still check. On Windows, where each check goes through the `.cmd` shim and a shell, that took about a second or more from every run, cancel and review
