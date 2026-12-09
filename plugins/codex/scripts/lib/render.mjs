@@ -382,6 +382,8 @@ export function renderMcpServerLines(mcpServers) {
         return `- ${name}: needs login (\`!codex mcp login ${server.name}\`)`;
       case "failed":
         return `- ${name}: failed to start: ${server.error}`;
+      case "project":
+        return `- ${name}: set by this folder's Codex config; Codex starts it with a run here, so it is not checked now`;
       default:
         return `- ${name}: ready, ${server.tools} ${server.tools === 1 ? "tool" : "tools"}`;
     }
@@ -481,7 +483,8 @@ export function renderFeatureLines(features) {
   const lines = features.plugin.map((feature) => {
     const stage = FEATURE_STAGES[feature.stage] ? `, ${FEATURE_STAGES[feature.stage]}` : "";
     const note = PLUGIN_FEATURE_NOTES[feature.name]?.[feature.enabled ? "on" : "off"];
-    return `- ${feature.name}: ${feature.enabled ? "on" : "off"}${stage}${note ? ` (${note})` : ""}`;
+    const where = feature.setByFolder ? ", set by this folder's Codex config" : "";
+    return `- ${feature.name}: ${feature.enabled ? "on" : "off"}${stage}${where}${note ? ` (${note})` : ""}`;
   });
   if (features.changed.length > 0) {
     const changed = features.changed.map((feature) => `${feature.name} ${feature.enabled ? "on" : "off"}`).join(", ");
@@ -1172,12 +1175,18 @@ export function renderAskReport(job, question, answer, options = {}) {
   if (answer) {
     lines.push(answer, "");
   } else {
-    lines.push("Codex did not answer in words: it tried to use a tool, which a side question cannot. Ask about what it has already seen or done.", "");
+    // Codex reports no text for both, and does not say which it was.
+    lines.push(
+      "Codex returned no text for this question: it either tried to use a tool, which a side question cannot, or ended without writing an answer. Ask about what it has already seen or done.",
+      ""
+    );
   }
+  // By id: a bare --resume continues the latest job, which need not be the one that was asked.
+  const elsewhere = options.workspaceRoot ? `, run in ${options.workspaceRoot}` : "";
   lines.push(
     options.running
       ? "The question and answer stay out of the job's thread, and the job keeps running."
-      : "The question and answer stay out of the job's thread; continue it with /codex:rescue --resume.",
+      : `The question and answer stay out of the job's thread; continue it with /codex:rescue --resume ${job.id}${elsewhere}.`,
     ""
   );
   return lines.join("\n");

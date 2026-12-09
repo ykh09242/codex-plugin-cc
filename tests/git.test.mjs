@@ -277,3 +277,126 @@ test("getWorkingTreeFingerprint changes with edits, staging and commits, and is 
 
   assert.equal(getWorkingTreeFingerprint(makeTempDir()), null);
 });
+
+test("resolveReviewTarget picks the same scope from a subfolder as from the root", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.mkdirSync(path.join(cwd, "docs"));
+  fs.mkdirSync(path.join(cwd, "src"));
+  fs.writeFileSync(path.join(cwd, "docs", "guide.md"), "guide\n");
+  fs.writeFileSync(path.join(cwd, "src", "app.js"), "console.log('v1');\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  // The only change is a new file in a folder beside the one the review starts in.
+  fs.writeFileSync(path.join(cwd, "src", "new-risk.js"), "export const value = 'SIBLING_MARKER';\n");
+
+  const fromRoot = resolveReviewTarget(cwd, {});
+  const fromSubfolder = resolveReviewTarget(path.join(cwd, "docs"), {});
+
+  assert.equal(fromRoot.mode, "working-tree");
+  assert.deepEqual(fromSubfolder, fromRoot);
+  const context = collectReviewContext(path.join(cwd, "docs"), fromSubfolder);
+  assert.deepEqual(context.changedFiles, ["src/new-risk.js"]);
+  assert.match(context.content, /SIBLING_MARKER/);
+});
+
+test("collectReviewContext inlines a new file larger than the old per-file limit", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const body = `export const value = "NEW_FILE_MARKER";\n${"// filler line of the new module\n".repeat(940)}`;
+  assert.ok(body.length > 30 * 1024);
+  fs.writeFileSync(path.join(cwd, "new-module.js"), body);
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}));
+
+  assert.equal(context.inputMode, "inline-diff");
+  assert.equal(context.diffBytes, 0);
+  assert.equal(context.untrackedBytes, body.length);
+  assert.deepEqual(context.omittedUntrackedFiles, []);
+  assert.match(context.content, /NEW_FILE_MARKER/);
+  assert.doesNotMatch(context.collectionGuidance, /untracked/);
+});
+
+test("collectReviewContext keeps new files within the input budget and names the ones left out", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const fileBytes = 20 * 1024;
+  for (let index = 0; index < 100; index += 1) {
+    const name = `new-${String(index).padStart(3, "0")}.js`;
+    fs.writeFileSync(path.join(cwd, name), `// ${name}\n`.padEnd(fileBytes, "x"));
+  }
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}));
+
+  assert.equal(context.inputMode, "self-collect");
+  assert.equal(context.fileCount, 100);
+  // Twelve 20 KiB files fit in the 256 KiB budget; the prompt used to carry all 2 MB.
+  assert.equal(context.untrackedBytes, 12 * fileBytes);
+  assert.equal(context.omittedUntrackedFiles.length, 88);
+  assert.ok(Buffer.byteLength(context.content) < 320 * 1024, `content is ${Buffer.byteLength(context.content)} bytes`);
+  assert.match(context.content, /### new-000\.js\n```\n\/\/ new-000\.js/);
+  assert.match(context.content, /### new-099\.js\n\(not included: 20480 bytes\. Read this file directly\.\)/);
+  assert.match(
+    context.collectionGuidance,
+    /88 new \(untracked\) file\(s\) are listed under "Untracked Files" without their content because of their size, and no git diff shows a new file: read each of them directly/
+  );
+});
+
+test("collectReviewContext gives a new file only what the inlined diff left of the budget", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v2');\n");
+  fs.writeFileSync(path.join(cwd, "big-new.js"), "x".repeat(600));
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}), { maxInlineDiffBytes: 512 });
+
+  assert.equal(context.inputMode, "inline-diff");
+  assert.deepEqual(context.omittedUntrackedFiles, ["big-new.js"]);
+  assert.match(context.content, /### big-new\.js\n\(not included: 600 bytes\. Read this file directly\.\)/);
+  assert.match(context.collectionGuidance, /primary evidence\. 1 new \(untracked\) file\(s\) are listed/);
+});
+
+test("getWorkingTreeFingerprint still changes when a path past the hashing limit is edited again", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "seed\n");
+  run("git", ["add", "seed.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  // One more changed path than the fingerprint hashes.
+  fs.mkdirSync(path.join(repo, "many"));
+  for (let index = 0; index <= 5000; index += 1) {
+    fs.writeFileSync(path.join(repo, "many", `f${String(index).padStart(5, "0")}.txt`), "one\n");
+  }
+  const last = path.join(repo, "many", "f05000.txt");
+
+  const before = getWorkingTreeFingerprint(repo);
+  assert.equal(getWorkingTreeFingerprint(repo), before);
+  // The same path edited again: the status is the same, so only the path's own description tells.
+  fs.writeFileSync(last, "two, and longer\n");
+  const after = getWorkingTreeFingerprint(repo);
+
+  assert.ok(before);
+  assert.ok(after);
+  assert.notEqual(after, before);
+});
+
+test("getWorkingTreeFingerprint gives none when more paths changed than it can describe", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  for (const name of ["a.txt", "b.txt", "c.txt"]) {
+    fs.writeFileSync(path.join(repo, name), "one\n");
+  }
+
+  assert.ok(getWorkingTreeFingerprint(repo, { maxHashedPaths: 1, maxPaths: 3 }));
+  // Null makes the stop gate review again instead of trusting an identity that left paths out.
+  assert.equal(getWorkingTreeFingerprint(repo, { maxHashedPaths: 1, maxPaths: 2 }), null);
+});

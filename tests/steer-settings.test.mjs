@@ -103,7 +103,7 @@ test("steer checks a settings change against the model catalog before making it"
 
   const badEffort = run("node", [SCRIPT, "steer", jobId, "--effort", "huge"], { cwd: repo, env });
   assert.notEqual(badEffort.status, 0);
-  assert.match(badEffort.stderr, /Unsupported reasoning effort "huge"/);
+  assert.match(badEffort.stderr, /gpt-6\.2-sol does not take the "huge" reasoning effort\. It takes: low, medium, high, xhigh, max, ultra\./);
 
   const queueAlone = run("node", [SCRIPT, "steer", jobId, "--queue", "--effort", "high"], { cwd: repo, env });
   assert.notEqual(queueAlone.status, 0);

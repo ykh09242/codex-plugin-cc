@@ -111,6 +111,8 @@ It can be used to pressure-test assumptions, tradeoffs, failure modes, and wheth
 It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review and `--commit <ref>` for one commit.
 It also supports `--wait`, `--background`, `--model` and `--effort`. Unlike `/codex:review`, it can take extra focus text after the flags.
 
+A small change is put into the prompt as its diff; a larger one is summarized and Codex reads the diff itself. New files that git does not track yet are in no diff, so their content goes into the prompt either way while it fits the same size limit as the diff, and the ones that do not fit are listed for Codex to read directly.
+
 Use it when you want:
 
 - a review before shipping that challenges the direction, not just the code details
@@ -174,7 +176,7 @@ Ask Codex to redesign the database connection to be more resilient.
 **Notes:**
 
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults (currently `gpt-6.2-sol`). Pass any model your Codex offers, such as `gpt-6.2-astra` for demanding work or `gpt-6-luna` for a fast, inexpensive pass; [`/codex:setup`](#codexsetup) lists what your account can use and the reasoning efforts each model takes.
-- `--model` and `--effort` are checked against Codex's model list before anything starts, so a misspelled model or an effort the model does not take (such as `ultra` on `gpt-6-luna`) stops at once with the valid choices. When Codex cannot list models (an older Codex) or your config selects another `model_provider` (a local server, a gateway, Bedrock), whose models Codex's list does not cover, the values are passed through unchecked.
+- `--model` and `--effort` are checked against Codex's model list before anything starts, so a misspelled model or an effort the model does not take (such as `ultra` on `gpt-6-luna`) stops at once with the valid choices. Beyond the levels Codex names (`none` to `ultra`, and `persistent`), `--effort` takes any level a model lists. When Codex cannot list models (an older Codex) or your config selects another `model_provider` (a local server, a gateway, Bedrock), whose models Codex's list does not cover, the values are passed through unchecked.
 - when Codex is retiring the model a run uses, or reports a deprecated or broken setting, the result ends with a `Codex warnings:` list.
 - the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo
@@ -213,6 +215,8 @@ Examples:
 ```
 
 The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.
+
+The thread comes from the result of the import itself. Transferring a session Codex already has gives you the thread of the earlier transfer and says that nothing new was imported, and an import Codex refuses reports its stage and reason.
 
 ### `/codex:status`
 
@@ -338,13 +342,14 @@ Examples:
 
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
+Run it from anywhere in the repository: it asks Codex about the repository's root, where rescue runs start, so the profiles, hooks, features and MCP servers it lists are the ones a run gets.
 When you are logged in, it also shows how much of your Codex usage limits you have used and when each window resets. Accounts or Codex versions that do not report limits show them as not available.
 
 It also lists the models Codex offers your account with the reasoning efforts each one takes (`*` marks the model's default) and the speeds it runs at, and warns when the `model` or `review_model` in your Codex config, or the review gate's pinned model, is one Codex no longer offers or is retiring.
 
-It checks the MCP servers Codex is configured with, its own and its plugins', by starting them the way a run does: each one shows as ready with its tool count, failed to start with the reason, disabled, or needing a login, with the `!codex mcp login <name>` command to run. A broken server otherwise only shows up as a warning in the middle of a run. Last, it lists the permission profiles [`/codex:rescue --permissions`](#codexrescue) can name in this folder.
+It checks the MCP servers Codex is configured with, its own and its plugins', by starting them the way a run does: each one shows as ready with its tool count, failed to start with the reason, disabled, or needing a login, with the `!codex mcp login <name>` command to run. A broken server otherwise only shows up as a warning in the middle of a run. A server that only the repository's own `.codex/config.toml` adds is listed as set by the folder: Codex starts it with a run there, so setup does not check it. Last, it lists the permission profiles [`/codex:rescue --permissions`](#codexrescue) can name in this folder.
 
-It also lists the hooks Codex loads for the folder (from your `hooks.json` files, `config.toml`, the project's `.codex/` and Codex plugins) with what each one runs and whether Codex runs it. Codex skips a hook until you have reviewed and trusted it, and again after it changes; a rescue run has nobody to ask, so such a hook silently does nothing there. Setup marks those hooks and tells you to review them with `/hooks` in `codex`. Problems Codex found in a hooks file show up too. Last, it shows the Codex features the plugin's commands depend on: `goals` for `/codex:rescue --goal`, `hooks`, and `step_model_switching`, which decides whether `/codex:steer --model`, `--effort` and `--speed` change the running turn, along with any other feature your config turns on or off against Codex's default.
+It also lists the hooks Codex loads for the folder (from your `hooks.json` files, `config.toml`, the project's `.codex/` and Codex plugins) with what each one runs and whether Codex runs it. Codex skips a hook until you have reviewed and trusted it, and again after it changes; a rescue run has nobody to ask, so such a hook silently does nothing there. Setup marks those hooks and tells you to review them with `/hooks` in `codex`. Problems Codex found in a hooks file show up too. Last, it shows the Codex features the plugin's commands depend on: `goals` for `/codex:rescue --goal`, `hooks`, and `step_model_switching`, which decides whether `/codex:steer --model`, `--effort` and `--speed` change the running turn, along with any other feature your config turns on or off against Codex's default. A feature the repository's own Codex config sets differently from yours is shown as the run gets it, and marked.
 
 On Windows it also checks the sandbox Codex runs commands in there, which enforces read-only and workspace-write runs once it is set up: ready, not set up, or needing to be set up again after a Codex update. `/codex:setup --windows-sandbox elevated` has Codex set it up with its own sandbox users and rules; Windows asks you to approve an administrator prompt, and setup waits for it. Where administrator setup is blocked, `--windows-sandbox unelevated` sets up the weaker variant that runs commands with a restricted token of your own user. Runs on Windows also warn when Codex finds folders every Windows user can write, since sandboxed commands can still change them.
 

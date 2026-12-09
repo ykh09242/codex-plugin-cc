@@ -43,7 +43,7 @@ Command selection:
 - If the forwarded request includes `--fork`, pass `--fork` to `task` with the task text, and do not add `--resume-last`. If a job id follows it, keep it right after the flag: `task --fork <job-id>`.
 - `--resume`: always use `task --resume-last`, even if the request text is ambiguous.
 - `--fresh`: always use a fresh `task` run, even if the request sounds like a follow-up.
-- `--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
+- `--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, and any other level the model lists in `/codex:setup` (such as `persistent`). Pass the value as the user gave it.
 - `task --resume-last`: internal helper for "keep going", "resume", "apply the top fix", or "dig deeper" after a previous rescue run.
 
 Safety rules:
