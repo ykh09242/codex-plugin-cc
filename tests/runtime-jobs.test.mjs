@@ -1126,7 +1126,7 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   assert.match(status.stdout, /Codex Stop Gate Review/);
 });
 
-test("stop hook logs running tasks to stderr without blocking when the review gate is disabled", () => {
+test("stop hook tells the user once about a running task, without blocking, when the review gate is disabled", () => {
   const repo = makeTempDir();
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -1140,47 +1140,53 @@ test("stop hook logs running tasks to stderr without blocking when the review ga
   const runningLog = path.join(jobsDir, "task-running.log");
   fs.writeFileSync(runningLog, "running\n", "utf8");
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
-      {
-        version: 1,
-        config: {
-          stopReviewGate: false
-        },
-        jobs: [
-          {
-            id: "task-live",
-            status: "running",
-            title: "Codex Task",
-            jobClass: "task",
-            sessionId: "sess-current",
-            logFile: runningLog,
-            createdAt: "2026-03-18T15:32:00.000Z",
-            updatedAt: "2026-03-18T15:33:00.000Z"
-          }
-        ]
-      },
-      null,
-      2
-    )}\n`,
-    "utf8"
-  );
-
-  const blocked = run("node", [STOP_HOOK], {
-    cwd: repo,
-    env: {
-      ...process.env,
-      CODEX_COMPANION_SESSION_ID: "sess-current"
-    },
-    input: JSON.stringify({ cwd: repo })
+  const runningJob = (id, updatedAt) => ({
+    id,
+    status: "running",
+    title: "Codex Task",
+    jobClass: "task",
+    sessionId: "sess-current",
+    logFile: runningLog,
+    createdAt: "2026-03-18T15:32:00.000Z",
+    updatedAt
   });
+  const writeJobs = (jobs) =>
+    fs.writeFileSync(
+      path.join(stateDir, "state.json"),
+      `${JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs }, null, 2)}\n`,
+      "utf8"
+    );
+  const stop = () =>
+    run("node", [STOP_HOOK], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        CODEX_COMPANION_SESSION_ID: "sess-current"
+      },
+      input: JSON.stringify({ cwd: repo })
+    });
 
-  assert.equal(blocked.status, 0, blocked.stderr);
-  assert.equal(blocked.stdout.trim(), "");
-  assert.match(blocked.stderr, /Codex task task-live is still running/i);
-  assert.match(blocked.stderr, /\/codex:status/i);
-  assert.match(blocked.stderr, /\/codex:cancel task-live/i);
+  writeJobs([runningJob("task-live", "2026-03-18T15:33:00.000Z")]);
+  const first = stop();
+  assert.equal(first.status, 0, first.stderr);
+  // The user sees a hook's systemMessage; what a hook that exits 0 writes to stderr reaches nobody.
+  const note = JSON.parse(first.stdout);
+  assert.equal(note.decision, undefined);
+  assert.match(note.systemMessage, /Codex task task-live is still running/i);
+  assert.match(note.systemMessage, /\/codex:status/i);
+  assert.match(note.systemMessage, /\/codex:cancel task-live/i);
+
+  // Once per job: the same note at every stop of a long run would be noise.
+  const second = stop();
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.stdout.trim(), "");
+
+  // Another task of the session is news again, once.
+  writeJobs([runningJob("task-live", "2026-03-18T15:33:00.000Z"), runningJob("task-next", "2026-03-18T15:40:00.000Z")]);
+  const third = stop();
+  assert.equal(third.status, 0, third.stderr);
+  assert.match(JSON.parse(third.stdout).systemMessage, /Codex task task-next is still running/i);
+  assert.equal(stop().stdout.trim(), "");
 });
 
 test("stop hook allows the stop when the review gate is enabled and the stop-time review task is clean", () => {
@@ -1208,7 +1214,7 @@ test("stop hook allows the stop when the review gate is enabled and the stop-tim
   assert.equal(allowed.stdout.trim(), "");
 });
 
-test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {
+test("stop hook does not block when Codex is unavailable even if the review gate is enabled, and says so once", () => {
   const repo = makeTempDir();
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -1220,19 +1226,29 @@ test("stop hook does not block when Codex is unavailable even if the review gate
   });
   assert.equal(setup.status, 0, setup.stderr);
 
-  const allowed = run(process.execPath, [STOP_HOOK], {
-    cwd: repo,
-    env: {
-      ...process.env,
-      PATH: ""
-    },
-    input: JSON.stringify({ cwd: repo })
-  });
+  const stop = () =>
+    run(process.execPath, [STOP_HOOK], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: ""
+      },
+      input: JSON.stringify({ cwd: repo })
+    });
 
+  const allowed = stop();
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
-  assert.match(allowed.stderr, /Codex is not set up for the review gate/i);
-  assert.match(allowed.stderr, /Run \/codex:setup/i);
+  // The gate lets every stop through unreviewed, so the user has to see why: a hook's
+  // systemMessage reaches them, and what it writes to stderr on exit 0 does not.
+  const note = JSON.parse(allowed.stdout);
+  assert.equal(note.decision, undefined);
+  assert.match(note.systemMessage, /Codex is not set up for the review gate/i);
+  assert.match(note.systemMessage, /Run \/codex:setup/i);
+
+  // Not again at every stop of the session.
+  const again = stop();
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout.trim(), "");
 });
 
 test("stop hook runs the actual task when auth status looks stale", () => {

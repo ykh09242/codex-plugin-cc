@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, initCommittedRepo, runStopHook, countGateTurns, repoWithTwoCommits } from "./runtime-helpers.mjs";
+import { SCRIPT, STOP_HOOK, SESSION_HOOK, initCommittedRepo, runStopHook, countGateTurns, repoWithTwoCommits } from "./runtime-helpers.mjs";
 
 test("stop hook reviews with the configured model and effort through a prompt file", () => {
   const repo = initCommittedRepo();
@@ -127,6 +127,45 @@ test("stop hook stops blocking after the configured number of blocks in a row", 
   // A new user turn starts counting again.
   edit("four");
   assert.equal(JSON.parse(runStopHook(repo, binDir, {}).stdout).decision, "block");
+});
+
+test("stop hook says again that the gate cannot run when Codex stops working a second time", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "adversarial-clean");
+  run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env: buildEnv(binDir) });
+
+  const stopWithoutCodex = () =>
+    run(process.execPath, [STOP_HOOK], {
+      cwd: repo,
+      env: { ...buildEnv(binDir), PATH: "" },
+      input: JSON.stringify({ cwd: repo, session_id: "sess-gate" })
+    });
+
+  const first = stopWithoutCodex();
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(JSON.parse(first.stdout).systemMessage, /Codex is not set up for the review gate/);
+  assert.equal(stopWithoutCodex().stdout.trim(), "");
+
+  // Codex is back and the gate reviews: the earlier note is settled.
+  fs.writeFileSync(path.join(repo, "README.md"), "changed\n");
+  const reviewed = runStopHook(repo, binDir, {});
+  assert.equal(reviewed.status, 0, reviewed.stderr);
+  assert.equal(reviewed.stdout.trim(), "");
+  assert.equal(countGateTurns(binDir), 1);
+
+  // The review left a shared runtime up, which is Codex working; without it, Codex is gone again.
+  const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env: buildEnv(binDir),
+    input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo, session_id: "sess-gate" })
+  });
+  assert.equal(ended.status, 0, ended.stderr);
+
+  // That is news, where a note remembered for the whole session would hide it.
+  const second = stopWithoutCodex();
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(JSON.parse(second.stdout).systemMessage, /Codex is not set up for the review gate/);
 });
 
 test("the review gate setting is shared by every worktree of a repository", () => {
