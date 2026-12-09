@@ -339,6 +339,10 @@ test("transfer, result, and cancel commands are exposed as deterministic runtime
   assert.match(cancel, /codex-companion\.mjs" cancel "\$ARGUMENTS"/);
   assert.match(resultHandling, /do not turn a failed or incomplete Codex run into a Claude-side implementation attempt/i);
   assert.match(resultHandling, /if Codex was never successfully invoked, do not generate a substitute answer at all/i);
+  // It told Claude to put review findings first by severity, which reads as leave to reorder the
+  // output the review commands return verbatim.
+  assert.match(resultHandling, /Where a command says to return the helper's output verbatim .* do that: nothing here is a reason to reorder, shorten or reword it/);
+  assert.doesNotMatch(resultHandling, /present findings first/);
 });
 
 test("commands that take free text hand it to the companion on stdin", () => {
