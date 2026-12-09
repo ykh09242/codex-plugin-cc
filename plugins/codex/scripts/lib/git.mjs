@@ -7,10 +7,12 @@ import process from "node:process";
 import { isProbablyText } from "./fs.mjs";
 import { formatCommandFailure, runCommand, runCommandChecked } from "./process.mjs";
 
-const MAX_UNTRACKED_BYTES = 24 * 1024;
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
-const FINGERPRINT_MAX_STAT_PATHS = 5000;
+// Up to this many changed paths have their content hashed; the ones after it are told apart by
+// size and times alone, and past the second number the tree is too large to describe at all.
+const FINGERPRINT_MAX_HASHED_PATHS = 5000;
+const FINGERPRINT_MAX_PATHS = 100000;
 const FINGERPRINT_MAX_BUFFER = 64 * 1024 * 1024;
 const FINGERPRINT_MAX_HASHED_FILE_BYTES = 2 * 1024 * 1024;
 
@@ -538,7 +540,7 @@ function resolveCommitBase(cwd, sha) {
 }
 
 export function resolveReviewTarget(cwd, options = {}) {
-  ensureGitRepository(cwd);
+  const repoRoot = ensureGitRepository(cwd);
 
   const requestedScope = options.scope ?? "auto";
   const baseRef = options.base ?? null;
@@ -560,8 +562,6 @@ export function resolveReviewTarget(cwd, options = {}) {
       explicit: true
     };
   }
-
-  const state = getWorkingTreeState(cwd);
 
   if (baseRef) {
     return {
@@ -596,7 +596,9 @@ export function resolveReviewTarget(cwd, options = {}) {
     };
   }
 
-  if (state.isDirty) {
+  // From the repository's root: git lists untracked files for the folder it runs in only, so a
+  // review started in a subfolder took a new file beside that folder for a clean tree.
+  if (getWorkingTreeState(repoRoot).isDirty) {
     return {
       mode: "working-tree",
       label: "working tree diff",
@@ -619,66 +621,84 @@ function formatSection(title, body) {
   return [`## ${title}`, "", text.trim() ? text : "(none)", ""].join("\n");
 }
 
-function formatUntrackedFile(cwd, relativePath) {
-  const absolutePath = path.join(cwd, relativePath);
-  let stat;
+/** What an untracked path is, without reading it: `size` is set for a regular file only. */
+function statUntrackedFile(cwd, relativePath) {
   try {
     // lstat: a symlink's target can live outside the repository, so never follow it.
-    stat = fs.lstatSync(absolutePath);
+    const stat = fs.lstatSync(path.join(cwd, relativePath));
+    if (stat.isSymbolicLink()) {
+      return { skipped: "symlink" };
+    }
+    if (stat.isDirectory()) {
+      return { skipped: "directory" };
+    }
+    if (!stat.isFile()) {
+      return { skipped: "not a regular file" };
+    }
+    return { size: stat.size };
   } catch {
-    return `### ${relativePath}\n(skipped: unreadable file)`;
+    return { skipped: "unreadable file" };
   }
-  if (stat.isSymbolicLink()) {
-    return `### ${relativePath}\n(skipped: symlink)`;
-  }
-  if (stat.isDirectory()) {
-    return `### ${relativePath}\n(skipped: directory)`;
-  }
-  if (!stat.isFile()) {
-    return `### ${relativePath}\n(skipped: not a regular file)`;
-  }
-  if (stat.size > MAX_UNTRACKED_BYTES) {
-    return `### ${relativePath}\n(skipped: ${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`;
-  }
+}
 
-  let buffer;
-  try {
-    buffer = fs.readFileSync(absolutePath);
-  } catch {
-    return `### ${relativePath}\n(skipped: unreadable file)`;
-  }
-  if (!isProbablyText(buffer)) {
-    return `### ${relativePath}\n(skipped: binary file)`;
-  }
-
-  return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
+/**
+ * The "Untracked Files" section: each new file's content while `budgetBytes` lasts. No git diff
+ * shows a new file, so one that does not fit is listed with its size for the reviewer to read
+ * itself (`omitted`) instead of being dropped without a word.
+ */
+function formatUntrackedFiles(cwd, files, budgetBytes) {
+  let remaining = Math.max(0, budgetBytes);
+  let bytes = 0;
+  const omitted = [];
+  const sections = files.map((relativePath) => {
+    const described = statUntrackedFile(cwd, relativePath);
+    if (described.skipped) {
+      return `### ${relativePath}\n(skipped: ${described.skipped})`;
+    }
+    if (described.size > remaining) {
+      omitted.push(relativePath);
+      return `### ${relativePath}\n(not included: ${described.size} bytes. Read this file directly.)`;
+    }
+    let buffer;
+    try {
+      buffer = fs.readFileSync(path.join(cwd, relativePath));
+    } catch {
+      return `### ${relativePath}\n(skipped: unreadable file)`;
+    }
+    if (!isProbablyText(buffer)) {
+      return `### ${relativePath}\n(skipped: binary file)`;
+    }
+    remaining -= buffer.length;
+    bytes += buffer.length;
+    return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
+  });
+  return { body: sections.join("\n\n"), bytes, omitted };
 }
 
 function collectWorkingTreeContext(cwd, state, options = {}) {
   const includeDiff = options.includeDiff !== false;
   const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trimEnd();
   const changedFiles = listUniqueFiles(state.staged, state.unstaged, state.untracked);
+  const untracked = formatUntrackedFiles(cwd, state.untracked, options.untrackedBudgetBytes ?? DEFAULT_INLINE_DIFF_MAX_BYTES);
 
   let parts;
   if (includeDiff) {
     const [stagedDiff, unstagedDiff] = options.diffs ?? [gitChecked(cwd, STAGED_DIFF_ARGS).stdout, gitChecked(cwd, UNSTAGED_DIFF_ARGS).stdout];
-    const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
     parts = [
       formatSection("Git Status", status),
       formatSection("Staged Diff", stagedDiff),
       formatSection("Unstaged Diff", unstagedDiff),
-      formatSection("Untracked Files", untrackedBody)
+      formatSection("Untracked Files", untracked.body)
     ];
   } else {
     const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached"]).stdout.trim();
     const unstagedStat = gitChecked(cwd, ["diff", "--shortstat"]).stdout.trim();
-    const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
     parts = [
       formatSection("Git Status", status),
       formatSection("Staged Diff Stat", stagedStat),
       formatSection("Unstaged Diff Stat", unstagedStat),
       formatSection("Changed Files", changedFiles.join("\n")),
-      formatSection("Untracked Files", untrackedBody)
+      formatSection("Untracked Files", untracked.body)
     ];
   }
 
@@ -686,7 +706,9 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
     mode: "working-tree",
     summary: `Reviewing ${state.staged.length} staged, ${state.unstaged.length} unstaged, and ${state.untracked.length} untracked file(s).`,
     content: parts.join("\n"),
-    changedFiles
+    changedFiles,
+    untrackedBytes: untracked.bytes,
+    omittedUntrackedFiles: untracked.omitted
   };
 }
 
@@ -746,15 +768,20 @@ function collectCommitContext(cwd, target, base, options = {}) {
 }
 
 function buildAdversarialCollectionGuidance(options = {}) {
+  const omitted = options.omittedUntrackedFiles?.length ?? 0;
+  // A new file is in no diff, so a reviewer told to read the diff would never open it.
+  const untrackedNote = omitted
+    ? ` ${omitted} new (untracked) file(s) are listed under "Untracked Files" without their content because of their size, and no git diff shows a new file: read each of them directly before finalizing findings.`
+    : "";
   if (options.includeDiff !== false) {
-    return "Use the repository context below as primary evidence.";
+    return `Use the repository context below as primary evidence.${untrackedNote}`;
   }
 
   if (options.target?.mode === "commit") {
     return `The repository context below is a lightweight summary. Inspect the commit yourself with read-only git commands such as \`git show ${options.target.commit}\` before finalizing findings.`;
   }
 
-  return "The repository context below is a lightweight summary. Inspect the target diff yourself with read-only git commands before finalizing findings.";
+  return `The repository context below is a lightweight summary. Inspect the target diff yourself with read-only git commands before finalizing findings.${untrackedNote}`;
 }
 
 export function collectReviewContext(cwd, target, options = {}) {
@@ -775,7 +802,13 @@ export function collectReviewContext(cwd, target, options = {}) {
       options.includeDiff ??
       (listUniqueFiles(state.staged, state.unstaged, state.untracked).length <= maxInlineFiles &&
         diffBytes <= maxInlineDiffBytes);
-    details = collectWorkingTreeContext(repoRoot, state, { includeDiff, diffs: measured.outputs ?? undefined });
+    details = collectWorkingTreeContext(repoRoot, state, {
+      includeDiff,
+      diffs: measured.outputs ?? undefined,
+      // New files are input too, under the same limit as the diff: beside an inlined diff they
+      // get what the diff left of it, and a summary leaves them all of it.
+      untrackedBudgetBytes: includeDiff ? maxInlineDiffBytes - Math.min(diffBytes, maxInlineDiffBytes) : maxInlineDiffBytes
+    });
   } else if (target.mode === "commit") {
     const base = resolveCommitBase(repoRoot, target.commit);
     const changedFiles = listFilesZ(repoRoot, ["diff", "--name-only", base, target.commit]);
@@ -814,23 +847,29 @@ export function collectReviewContext(cwd, target, options = {}) {
     fileCount: details.changedFiles.length,
     diffBytes,
     inputMode: includeDiff ? "inline-diff" : "self-collect",
-    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff, target }),
+    collectionGuidance: buildAdversarialCollectionGuidance({
+      includeDiff,
+      target,
+      omittedUntrackedFiles: details.omittedUntrackedFiles
+    }),
+    untrackedBytes: 0,
+    omittedUntrackedFiles: [],
     ...details
   };
 }
 
-function describePathForFingerprint(root, relativePath) {
+function describePathForFingerprint(root, relativePath, hashContent = true) {
   const absolutePath = path.join(root, relativePath);
   try {
     const stat = fs.lstatSync(absolutePath);
     if (stat.isSymbolicLink()) {
       return `link:${fs.readlinkSync(absolutePath)}`;
     }
-    if (stat.isFile() && stat.size <= FINGERPRINT_MAX_HASHED_FILE_BYTES) {
+    if (hashContent && stat.isFile() && stat.size <= FINGERPRINT_MAX_HASHED_FILE_BYTES) {
       // Hash small files: an mtime alone can miss two same-size edits within the clock's resolution.
       return `file:${createHash("sha256").update(fs.readFileSync(absolutePath)).digest("hex")}`;
     }
-    return `stat:${stat.size}:${stat.mtimeMs}`;
+    return `stat:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch {
     return "missing";
   }
@@ -838,11 +877,16 @@ function describePathForFingerprint(root, relativePath) {
 
 /**
  * A cheap identity for "what the working tree looks like now": HEAD, the index, the status, and
- * the content of every changed or untracked path (size and mtime for files over 2 MB). It changes
- * when a file is edited, staged, committed or created, so the stop gate can tell whether anything
- * happened since its last review. Returns null outside a Git repository or when Git fails.
+ * the content of every changed or untracked path (size and times for files over 2 MB, and for
+ * every path after the first 5,000). It changes when a file is edited, staged, committed or
+ * created, so the stop gate can tell whether anything happened since its last review. Returns
+ * null outside a Git repository, when Git fails, or when more paths changed than it can describe:
+ * the gate reviews again whenever it has no fingerprint, where an identity that left paths out
+ * would have let it skip a review of new edits. `limits` is for tests.
  */
-export function getWorkingTreeFingerprint(cwd) {
+export function getWorkingTreeFingerprint(cwd, limits = {}) {
+  const maxHashedPaths = limits.maxHashedPaths ?? FINGERPRINT_MAX_HASHED_PATHS;
+  const maxPaths = limits.maxPaths ?? FINGERPRINT_MAX_PATHS;
   const { root } = lookUpTopLevel(cwd);
   if (root === null) {
     return null;
@@ -871,10 +915,11 @@ export function getWorkingTreeFingerprint(cwd) {
       position += 1;
     }
   }
-  if (paths.length <= FINGERPRINT_MAX_STAT_PATHS) {
-    for (const relativePath of paths) {
-      hash.update(`${relativePath}\0${describePathForFingerprint(root, relativePath)}\0`);
-    }
+  if (paths.length > maxPaths) {
+    return null;
   }
+  paths.forEach((relativePath, position) => {
+    hash.update(`${relativePath}\0${describePathForFingerprint(root, relativePath, position < maxHashedPaths)}\0`);
+  });
   return hash.digest("hex");
 }

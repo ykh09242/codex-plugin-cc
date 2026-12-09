@@ -35,6 +35,12 @@ async function waitFor(predicate, timeoutMs = 10000) {
   throw new Error("Timed out waiting for condition.");
 }
 
+/** The id of the job started last. */
+function latestJobId(repo, env) {
+  const { latestFinished, recent } = JSON.parse(run("node", [SCRIPT, "status", "--all", "--json"], { cwd: repo, env }).stdout);
+  return (latestFinished ?? recent?.[0]).id;
+}
+
 function readJob(repo, env, jobId) {
   return JSON.parse(run("node", [SCRIPT, "status", jobId, "--json"], { cwd: repo, env }).stdout).job;
 }
@@ -79,10 +85,16 @@ test("ask loads a finished rescue job's thread and asks about its last turn", ()
   const done = run("node", [SCRIPT, "task", "--json", "fix the bug"], { cwd: repo, env });
   assert.equal(done.status, 0, done.stderr);
   const { threadId } = JSON.parse(done.stdout);
+  const jobId = latestJobId(repo, env);
 
   const asked = run("node", [SCRIPT, "ask", "why", "that", "fix?"], { cwd: repo, env });
   assert.equal(asked.status, 0, asked.stderr);
-  assert.match(asked.stdout, /: why that fix\?\n\nSide answer: why that fix\?\n\nThe question and answer stay out of the job's thread; continue it with \/codex:rescue --resume\.\n/);
+  assert.ok(
+    asked.stdout.includes(
+      `: why that fix?\n\nSide answer: why that fix?\n\nThe question and answer stay out of the job's thread; continue it with /codex:rescue --resume ${jobId}.\n`
+    ),
+    asked.stdout
+  );
   const state = readFakeState();
   assert.equal(state.lastThreadResume.threadId, threadId);
   assert.deepEqual(state.samples.map((sample) => [sample.threadId, sample.inProgress]), [[threadId, false]]);
@@ -95,7 +107,26 @@ test("ask says when Codex tried a tool instead of answering", () => {
   assert.equal(asked.status, 0, asked.stderr);
   assert.equal(JSON.parse(asked.stdout).answer, null);
   const rendered = run("node", [SCRIPT, "ask", "run the tests?"], { cwd: repo, env });
-  assert.match(rendered.stdout, /Codex did not answer in words: it tried to use a tool, which a side question cannot\./);
+  // Codex reports no text for a tool call and for an answer that ended without text alike.
+  assert.match(
+    rendered.stdout,
+    /Codex returned no text for this question: it either tried to use a tool, which a side question cannot, or ended without writing an answer\. Ask about what it has already seen or done\./
+  );
+  assert.doesNotMatch(rendered.stdout, /did not answer in words/);
+});
+
+test("ask about an earlier job names that job as the one to continue", () => {
+  const { repo, env } = setUp();
+  assert.equal(run("node", [SCRIPT, "task", "fix the parser"], { cwd: repo, env }).status, 0);
+  const first = latestJobId(repo, env);
+  assert.equal(run("node", [SCRIPT, "task", "--fresh", "fix the lexer"], { cwd: repo, env }).status, 0);
+  const second = latestJobId(repo, env);
+  assert.notEqual(first, second);
+
+  // A bare --resume would continue the second job, not the one that was asked.
+  const asked = run("node", [SCRIPT, "ask", first, "what did you change?"], { cwd: repo, env });
+  assert.equal(asked.status, 0, asked.stderr);
+  assert.ok(asked.stdout.includes(`continue it with /codex:rescue --resume ${first}.\n`), asked.stdout);
 });
 
 test("ask needs a question and a rescue job", () => {

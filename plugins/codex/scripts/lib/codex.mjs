@@ -1430,24 +1430,53 @@ function sourceContentSha256(sourcePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex");
 }
 
-function importedThreadIdForSource(sourcePath) {
+/**
+ * A path in the form two programs can be compared by. Codex canonicalizes with Rust, which on
+ * Windows answers in the verbatim form (`\\?\C:\...`, `\\?\UNC\server\share\...`) where Node's
+ * realpath answers `C:\...`; and Windows paths differ by case without being different files.
+ */
+export function comparableSourcePath(value, platform = process.platform) {
+  let text = String(value ?? "");
+  if (platform !== "win32") {
+    return path.posix.normalize(text);
+  }
+  if (/^\\\\\?\\UNC\\/i.test(text)) {
+    text = `\\\\${text.slice(8)}`;
+  } else if (text.startsWith("\\\\?\\")) {
+    text = text.slice(4);
+  }
+  return path.win32.normalize(text).toLowerCase();
+}
+
+/**
+ * What Codex's record of earlier imports says about the source: the thread it was imported to.
+ * `sourceChanged` tells that the file is no longer the one that import read. Null when Codex
+ * has no import of it; `ambiguous` lists the threads when it has several and none is this file's.
+ */
+function findEarlierImport(sourcePath) {
   const ledgerPath = path.join(resolveCodexHome(), "external_agent_session_imports.json");
   if (!fs.existsSync(ledgerPath)) {
     return null;
   }
   const ledger = readJsonFile(ledgerPath);
   const canonicalSource = fs.realpathSync(sourcePath);
+  const wanted = comparableSourcePath(canonicalSource);
+  const records = (Array.isArray(ledger?.records) ? ledger.records : []).filter(
+    (record) => typeof record?.imported_thread_id === "string" && comparableSourcePath(record?.source_path) === wanted
+  );
+  if (records.length === 0) {
+    return null;
+  }
   const contentSha256 = sourceContentSha256(canonicalSource);
-  const records = Array.isArray(ledger?.records) ? ledger.records : [];
-  const match = records
-    .filter(
-      (record) =>
-        record?.source_path === canonicalSource &&
-        record?.content_sha256 === contentSha256 &&
-        typeof record?.imported_thread_id === "string"
-    )
-    .at(-1);
-  return match?.imported_thread_id ?? null;
+  const sameContent = records.filter((record) => record.content_sha256 === contentSha256).at(-1);
+  if (sameContent) {
+    return { threadId: sameContent.imported_thread_id, sourceChanged: false };
+  }
+  const threadIds = [...new Set(records.map((record) => record.imported_thread_id))];
+  if (threadIds.length > 1) {
+    return { ambiguous: threadIds };
+  }
+  return { threadId: threadIds[0], sourceChanged: true };
 }
 
 function externalAgentSessionMigration(sourcePath, cwd) {
@@ -1470,31 +1499,77 @@ function externalAgentSessionMigration(sourcePath, cwd) {
   };
 }
 
-async function requestExternalAgentSessionImport(client, params) {
+/** The session entries of an import's results, whichever of Codex's two shapes they came in. */
+function sessionImportResults(completed) {
+  const groups = Array.isArray(completed?.itemTypeResults) ? completed.itemTypeResults : [completed ?? {}];
+  const ofSessions = (entries) => (Array.isArray(entries) ? entries : []).filter((entry) => !entry?.itemType || entry.itemType === "SESSIONS");
+  return {
+    successes: groups.flatMap((group) => ofSessions(group?.successes)),
+    failures: groups.flatMap((group) => ofSessions(group?.failures))
+  };
+}
+
+/**
+ * Asks Codex to import and waits for the result of this request: the completion that carries the
+ * request's `importId`. A completion that never arrives is looked up in Codex's import history
+ * before giving up. Returns `{ importId, successes, failures }` for the session entries.
+ */
+async function requestExternalAgentSessionImport(client, params, timeoutMs = EXTERNAL_AGENT_IMPORT_TIMEOUT_MS) {
   const previousHandler = client.notificationHandler;
-  let timeout = null;
+  /** @type {any[]} */
+  const completions = [];
+  let importId = null;
+  let responded = false;
   let resolveCompleted;
-  let rejectCompleted;
-  const completed = new Promise((resolve, reject) => {
+  const completed = new Promise((resolve) => {
     resolveCompleted = resolve;
-    rejectCompleted = reject;
   });
-  void completed.catch(() => {});
+  // A completion can arrive before the answer that names the import, so they are kept until then.
+  const settle = () => {
+    if (!responded) {
+      return;
+    }
+    const match = completions.find((entry) => importId === null || entry?.importId == null || entry.importId === importId);
+    if (match) {
+      resolveCompleted(match);
+    }
+  };
 
   client.setNotificationHandler((message) => {
     if (message.method === EXTERNAL_AGENT_IMPORT_COMPLETED) {
-      resolveCompleted();
+      completions.push(message.params ?? {});
+      settle();
       return;
     }
     previousHandler?.(message);
   });
-  timeout = setTimeout(() => {
-    rejectCompleted(new Error("Timed out waiting for Codex to finish importing the Claude session."));
-  }, EXTERNAL_AGENT_IMPORT_TIMEOUT_MS);
 
+  let timeout = null;
   try {
-    await client.request("externalAgentConfig/import", params);
-    await completed;
+    const response = await client.request("externalAgentConfig/import", params);
+    importId = typeof response?.importId === "string" ? response.importId : null;
+    responded = true;
+    settle();
+    const result = await Promise.race([
+      completed,
+      new Promise((resolve) => {
+        timeout = setTimeout(() => resolve(null), timeoutMs);
+      })
+    ]);
+    if (result) {
+      return { importId, ...sessionImportResults(result) };
+    }
+    // The notification was lost or is late; Codex keeps what each import did.
+    const history = importId
+      ? await client.request("externalAgentConfig/import/readHistories", undefined).then(
+          (answer) => (Array.isArray(answer?.data) ? answer.data : []).find((entry) => entry?.importId === importId) ?? null,
+          () => null
+        )
+      : null;
+    if (!history) {
+      throw new Error("Timed out waiting for Codex to finish importing the Claude session.");
+    }
+    return { importId, ...sessionImportResults(history) };
   } finally {
     clearTimeout(timeout);
     client.setNotificationHandler(previousHandler ?? null);
@@ -1589,6 +1664,8 @@ function normalizeModelEntry(entry) {
   };
 }
 
+const MODEL_LIST_MAX_PAGES = 20;
+
 /**
  * The models Codex offers this account, from `model/list`, hidden ones included so a model the
  * picker hides still counts as valid. `{ available: false }` when the server cannot list them
@@ -1598,7 +1675,7 @@ async function readModelCatalogFromClient(client) {
   try {
     const models = [];
     let cursor = null;
-    for (let page = 0; page < 20; page += 1) {
+    for (let page = 0; page < MODEL_LIST_MAX_PAGES; page += 1) {
       const response = await client.request("model/list", { includeHidden: true, limit: 100, cursor });
       models.push(...(Array.isArray(response?.data) ? response.data : []));
       cursor = typeof response?.nextCursor === "string" && response.nextCursor ? response.nextCursor : null;
@@ -1610,7 +1687,8 @@ async function readModelCatalogFromClient(client) {
     if (normalized.length === 0) {
       return { available: false, detail: "Codex did not list any models.", models: [] };
     }
-    return { available: true, detail: null, models: normalized };
+    // Pages were left unread: a model missing from this list may be on one of them.
+    return { available: true, detail: null, models: normalized, ...(cursor ? { incomplete: true } : {}) };
   } catch (error) {
     return { available: false, detail: readableCodexErrorMessage(error), models: [] };
   }
@@ -1729,7 +1807,8 @@ export function checkModelRequest(catalog, { model = null, effort = null, fallba
   const warnings = [];
   if (model) {
     const entry = findCatalogModel(catalog, model);
-    if (!entry) {
+    // A list that was cut short cannot say a model is not offered; Codex checks the name itself.
+    if (!entry && !catalog.incomplete) {
       const nearMatch = catalog.models.find((candidate) => candidate.model.toLowerCase() === model.toLowerCase());
       const hint = nearMatch ? ` Did you mean ${nearMatch.model}?` : "";
       throw new Error(
@@ -1935,10 +2014,13 @@ function normalizeRateLimitWindow(window) {
   if (!Number.isFinite(usedPercent)) {
     return null;
   }
+  // Codex leaves out what it does not know, and a missing number must not read as zero: a
+  // reset time of null used to be shown as "resets now".
+  const numberOrNull = (value) => (value == null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value));
   return {
     usedPercent,
-    windowMinutes: Number.isFinite(Number(window.windowDurationMins)) ? Number(window.windowDurationMins) : null,
-    resetsAt: Number.isFinite(Number(window.resetsAt)) ? Number(window.resetsAt) : null
+    windowMinutes: numberOrNull(window.windowDurationMins),
+    resetsAt: numberOrNull(window.resetsAt)
   };
 }
 
@@ -1975,14 +2057,12 @@ async function readRateLimitsFromClient(client) {
         : [];
     const limits = byId.length > 0 ? byId : [normalizeRateLimitSnapshot(response?.rateLimits)].filter(Boolean);
     const withWindows = limits.filter((limit) => limit.primary || limit.secondary || limit.credits);
-    if (withWindows.length === 0) {
+    const ordinaryUsageAllowed = typeof response?.ordinaryUsageAllowed === "boolean" ? response.ordinaryUsageAllowed : null;
+    // "Usage is not available right now" stands on its own: Codex can say it without any window.
+    if (withWindows.length === 0 && ordinaryUsageAllowed !== false) {
       return { available: false, detail: "Codex did not report usage limits for this account." };
     }
-    return {
-      available: true,
-      ordinaryUsageAllowed: typeof response?.ordinaryUsageAllowed === "boolean" ? response.ordinaryUsageAllowed : null,
-      limits: withWindows
-    };
+    return { available: true, ordinaryUsageAllowed, limits: withWindows };
   } catch (error) {
     return { available: false, detail: readableCodexErrorMessage(error) };
   }
@@ -2038,6 +2118,11 @@ function shortenMcpError(text) {
   return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
 }
 
+/** A server the folder's config adds that Codex has not started: it lists only the servers of the user's own config until a thread runs in the folder. */
+function describeProjectMcpServer(name, entry) {
+  return { name, plugin: null, tools: 0, state: entry?.enabled === false ? "disabled" : "project", error: null };
+}
+
 function describeMcpServer(server, disabled) {
   const base = { name: server.name, plugin: server.pluginId ?? null, tools: Object.keys(server.tools ?? {}).length };
   if (disabled.has(server.name) || server.runtimeStatus === "disabled") {
@@ -2067,11 +2152,18 @@ async function readMcpServersFromClient(client, cwd) {
   try {
     const servers = await Promise.race([listAllPages(client, "mcpServerStatus/list", { detail: "toolsAndAuthOnly" }), timeout]);
     const disabled = new Set();
+    const projectOnly = [];
     try {
       const configResponse = await client.request("config/read", { includeLayers: false, cwd });
+      const listed = new Set(servers.map((server) => server.name));
       for (const [name, entry] of Object.entries(configResponse?.config?.mcp_servers ?? {})) {
         if (entry && entry.enabled === false) {
           disabled.add(name);
+        }
+        // Without a thread Codex answers from the user's own config, so a server that only the
+        // folder's `.codex/config.toml` adds is missing from its list although runs here get it.
+        if (!listed.has(name)) {
+          projectOnly.push(describeProjectMcpServer(name, entry));
         }
       }
     } catch {
@@ -2079,7 +2171,7 @@ async function readMcpServersFromClient(client, cwd) {
     }
     return {
       available: true,
-      servers: servers.map((server) => describeMcpServer(server, disabled)).sort((a, b) => a.name.localeCompare(b.name))
+      servers: [...servers.map((server) => describeMcpServer(server, disabled)), ...projectOnly].sort((a, b) => a.name.localeCompare(b.name))
     };
   } catch (error) {
     return { available: false, detail: readableCodexErrorMessage(error), servers: [] };
@@ -2137,17 +2229,35 @@ async function readHooksFromClient(client, cwd) {
 const PLUGIN_FEATURES = ["goals", "hooks", "step_model_switching"];
 
 function describeFeature(feature) {
-  return { name: feature.name, stage: feature.stage, enabled: Boolean(feature.enabled), defaultEnabled: Boolean(feature.defaultEnabled) };
+  return {
+    name: feature.name,
+    stage: feature.stage,
+    enabled: Boolean(feature.enabled),
+    defaultEnabled: Boolean(feature.defaultEnabled),
+    // The folder's Codex config sets it differently from the user's own.
+    ...(feature.setByFolder ? { setByFolder: true } : {})
+  };
 }
 
 /**
  * Codex's feature flags (`experimentalFeature/list`): the ones the plugin's commands depend on, and
- * the others the user's config turns on or off against Codex's default. Null when this Codex
- * cannot list them.
+ * the others the config turns on or off against Codex's default. Without a thread Codex lists them
+ * as the user's own config sets them, so what the folder's config (`config/read` for `cwd`) says
+ * about a feature goes over it: that is what a run in the folder gets. Null when this Codex cannot
+ * list them.
  */
-async function readFeaturesFromClient(client) {
+async function readFeaturesFromClient(client, cwd) {
   try {
-    const features = await listAllPages(client, "experimentalFeature/list", {});
+    const listed = await listAllPages(client, "experimentalFeature/list", {});
+    const inFolder = await client.request("config/read", { includeLayers: false, cwd }).then(
+      (response) => (response?.config?.features && typeof response.config.features === "object" ? response.config.features : {}),
+      () => ({})
+    );
+    const features = listed.map((feature) =>
+      typeof inFolder[feature.name] === "boolean" && inFolder[feature.name] !== Boolean(feature.enabled)
+        ? { ...feature, enabled: inFolder[feature.name], setByFolder: true }
+        : feature
+    );
     const byName = new Map(features.map((feature) => [feature.name, feature]));
     return {
       available: true,
@@ -2329,7 +2439,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
       ...(options.includePermissionProfiles ? { permissionProfiles: await readPermissionProfilesFromClient(client, cwd) } : {}),
       ...(options.includeWindowsSandbox ? { windowsSandbox: await readWindowsSandboxFromClient(client) } : {}),
       ...(options.includeHooks ? { hooks: await readHooksFromClient(client, cwd) } : {}),
-      ...(options.includeFeatures ? { features: await readFeaturesFromClient(client) } : {})
+      ...(options.includeFeatures ? { features: await readFeaturesFromClient(client, cwd) } : {})
     };
     if (!status.loggedIn) {
       return { ...status, ...diagnostics };
@@ -3091,8 +3201,13 @@ export async function importExternalAgentSession(cwd, options = {}) {
 
   return withDirectAppServer(cwd, async (client) => {
     emitProgress(options.onProgress, "Importing Claude session into Codex.", "transferring");
+    let outcome;
     try {
-      await requestExternalAgentSessionImport(client, externalAgentSessionMigration(options.sourcePath, cwd));
+      outcome = await requestExternalAgentSessionImport(
+        client,
+        externalAgentSessionMigration(options.sourcePath, cwd),
+        options.completionTimeoutMs
+      );
     } catch (error) {
       if (error?.rpcCode === -32601) {
         throw new Error(
@@ -3102,18 +3217,37 @@ export async function importExternalAgentSession(cwd, options = {}) {
       }
       throw error;
     }
-    const threadId = importedThreadIdForSource(options.sourcePath);
-    if (!threadId) {
-      const stderr = cleanCodexStderr(client.stderr);
+    const stderr = cleanCodexStderr(client.stderr);
+
+    // What this request did comes first: Codex names the thread it imported the session to.
+    const imported = outcome.successes.find((entry) => typeof entry?.target === "string" && entry.target);
+    if (imported) {
+      emitProgress(options.onProgress, `Claude session imported (${imported.target}).`, "completed", { threadId: imported.target });
+      return { threadId: imported.target, imported: true, sourceChanged: false, stderr };
+    }
+    const failure = outcome.failures[0];
+    if (failure) {
+      const stage = [failure.failureStage, failure.subErrorType ?? failure.errorType].filter(Boolean).join(", ");
       throw new Error(
-        `Codex reported that the Claude import completed, but did not record an imported thread.${stderr ? `\n${stderr}` : " Check the Codex app-server logs for the underlying import error."}`
+        `Codex could not import the Claude session${stage ? ` (${stage})` : ""}: ${String(failure.message ?? "").trim() || "it gave no reason"}`
       );
     }
-    emitProgress(options.onProgress, `Claude session imported (${threadId}).`, "completed", { threadId });
-    return {
-      threadId,
-      stderr: cleanCodexStderr(client.stderr)
-    };
+
+    // Neither: Codex imports nothing when it already has the session. Its record of earlier
+    // imports says which thread that was.
+    const earlier = findEarlierImport(options.sourcePath);
+    if (earlier?.ambiguous) {
+      throw new Error(
+        `Codex has imported this Claude session to more than one thread (${earlier.ambiguous.join(", ")}) and added nothing new this time. Continue the one you want with \`codex resume <id>\`.`
+      );
+    }
+    if (!earlier) {
+      throw new Error(
+        `Codex reported that the Claude import completed, but did not record an imported thread. It skips a session it cannot read as a conversation or whose working folder no longer exists.${stderr ? `\n${stderr}` : " Check the Codex app-server logs for the underlying import error."}`
+      );
+    }
+    emitProgress(options.onProgress, `Claude session already imported (${earlier.threadId}).`, "completed", { threadId: earlier.threadId });
+    return { threadId: earlier.threadId, imported: false, sourceChanged: earlier.sourceChanged, stderr };
   });
 }
 
@@ -3696,6 +3830,8 @@ async function requestForEachThread(cwd, threadIds, method) {
   return outcome;
 }
 
+const TASK_THREAD_SEARCH_MAX_PAGES = 25;
+
 export async function findLatestTaskThread(cwd) {
   const availability = getRunAvailability(cwd);
   if (!availability.available) {
@@ -3703,18 +3839,28 @@ export async function findLatestTaskThread(cwd) {
   }
 
   return withAppServer(cwd, async (client) => {
-    const response = await client.request("thread/list", {
-      cwd,
-      limit: 20,
-      sortKey: "updated_at",
-      sourceKinds: ["appServer"],
-      searchTerm: TASK_THREAD_PREFIX
-    });
-
-    return (
-      response.data.find((thread) => typeof thread.name === "string" && thread.name.startsWith(TASK_THREAD_PREFIX)) ??
-      null
-    );
+    // The search finds the words anywhere in a title, so a page can be full of threads that only
+    // mention them while the plugin's own thread is on a later one.
+    let cursor = null;
+    for (let page = 0; page < TASK_THREAD_SEARCH_MAX_PAGES; page += 1) {
+      const response = await client.request("thread/list", {
+        cwd,
+        limit: 20,
+        sortKey: "updated_at",
+        sourceKinds: ["appServer"],
+        searchTerm: TASK_THREAD_PREFIX,
+        ...(cursor ? { cursor } : {})
+      });
+      const match = (response?.data ?? []).find((thread) => typeof thread.name === "string" && thread.name.startsWith(TASK_THREAD_PREFIX));
+      if (match) {
+        return match;
+      }
+      cursor = typeof response?.nextCursor === "string" && response.nextCursor ? response.nextCursor : null;
+      if (!cursor) {
+        return null;
+      }
+    }
+    return null;
   });
 }
 

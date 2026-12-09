@@ -158,6 +158,29 @@ function buildConfigReadResult() {
   }
 }
 
+// What a folder's own Codex config adds: Codex answers with it only when asked for a folder.
+// FAKE_CODEX_FOLDER_CONFIG is JSON such as {"features":{"goals":false},"mcp_servers":{"x":{}}}.
+function withFolderConfig(result, cwd) {
+  if (!process.env.FAKE_CODEX_FOLDER_CONFIG || !cwd) {
+    return result;
+  }
+  const folder = JSON.parse(process.env.FAKE_CODEX_FOLDER_CONFIG);
+  return {
+    ...result,
+    config: {
+      ...result.config,
+      ...(folder.features ? { features: { ...(result.config.features || {}), ...folder.features } } : {}),
+      ...(folder.mcp_servers ? { mcp_servers: { ...(result.config.mcp_servers || {}), ...folder.mcp_servers } } : {})
+    }
+  };
+}
+
+// Which folder each settings question was asked for, for tests of where setup looks.
+function recordCwdRequest(state, method, cwd) {
+  state.cwdRequests = (state.cwdRequests || []).concat([{ method, cwd: cwd ?? null }]);
+  saveState(state);
+}
+
 function catalogModel(model, options = {}) {
   const efforts = options.efforts || ["low", "medium", "high", "xhigh", "max", "ultra"];
   return {
@@ -190,7 +213,9 @@ function modelCatalog() {
     catalogModel("gpt-6-astra", { defaultEffort: "low" }),
     catalogModel("gpt-6.1-sol"),
     catalogModel("gpt-6-luna", { efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high" }),
-    catalogModel("gpt-5.6-sol", { hidden: true, upgrade: "gpt-6.2-sol", retirementAt: 1798070400 })
+    catalogModel("gpt-5.6-sol", { hidden: true, upgrade: "gpt-6.2-sol", retirementAt: 1798070400 }),
+    // A model with efforts beyond the levels Codex names: "persistent", and one of its own.
+    ...(process.env.FAKE_CODEX_PERSISTENT_MODEL ? [catalogModel("gpt-6.2-vigil", { efforts: ["medium", "high", "persistent", "deep-think"] })] : [])
   ];
 }
 
@@ -668,10 +693,19 @@ rl.on("line", (line) => {
           planType: "plus",
           rateLimitReachedType: null
         };
+        if (BEHAVIOR === "rate-limits-no-reset") {
+          // Codex leaves out a reset time it does not know.
+          snapshot.primary = { usedPercent: 23, windowDurationMins: 300, resetsAt: null };
+          snapshot.secondary = null;
+        }
+        if (BEHAVIOR === "rate-limits-usage-off") {
+          snapshot.primary = null;
+          snapshot.secondary = null;
+        }
         send({
           id: message.id,
           result: {
-            ordinaryUsageAllowed: true,
+            ordinaryUsageAllowed: BEHAVIOR !== "rate-limits-usage-off",
             rateLimits: snapshot,
             rateLimitsByLimitId: BEHAVIOR === "rate-limits-multi"
               ? {
@@ -695,6 +729,14 @@ rl.on("line", (line) => {
         state.modelListCalls = (state.modelListCalls || 0) + 1;
         saveState(state);
         const models = modelCatalog().filter((model) => message.params.includeHidden || !model.hidden);
+        if (process.env.FAKE_CODEX_MODEL_PAGES) {
+          // A catalog longer than a client reads: one model a page, and "gpt-rare" on the last.
+          const pages = Number(process.env.FAKE_CODEX_MODEL_PAGES);
+          const page = message.params.cursor ? Number(String(message.params.cursor).replace("page-", "")) : 1;
+          const data = page === 1 ? models : [catalogModel(page === pages ? "gpt-rare" : "gpt-filler-" + page)];
+          send({ id: message.id, result: { data, nextCursor: page < pages ? "page-" + (page + 1) : null } });
+          break;
+        }
         // Two pages, so callers must follow nextCursor.
         const firstPage = !message.params.cursor;
         send({ id: message.id, result: { data: firstPage ? models.slice(0, 3) : models.slice(3), nextCursor: firstPage ? "page-2" : null } });
@@ -705,7 +747,8 @@ rl.on("line", (line) => {
         if (BEHAVIOR === "config-read-fails") {
           throw new Error("config/read failed for cwd");
         }
-        send({ id: message.id, result: buildConfigReadResult() });
+        recordCwdRequest(state, "config/read", message.params.cwd);
+        send({ id: message.id, result: withFolderConfig(buildConfigReadResult(), message.params.cwd) });
         break;
 
       case "thread/start": {
@@ -793,6 +836,16 @@ rl.on("line", (line) => {
           threads = threads.filter((thread) => (thread.name || "").includes(message.params.searchTerm));
         }
         threads.sort((left, right) => right.updatedAt - left.updatedAt);
+        state.threadListCalls = (state.threadListCalls || 0) + 1;
+        saveState(state);
+        if (process.env.FAKE_CODEX_THREAD_PAGES === "1") {
+          // Pages of the size asked for, the way Codex cuts a long list.
+          const offset = message.params.cursor ? Number(String(message.params.cursor).replace("offset-", "")) : 0;
+          const limit = message.params.limit || 25;
+          const page = threads.slice(offset, offset + limit);
+          send({ id: message.id, result: { data: page.map(buildThread), nextCursor: offset + limit < threads.length ? "offset-" + (offset + limit) : null } });
+          break;
+        }
         send({ id: message.id, result: { data: threads.map(buildThread), nextCursor: null } });
         break;
       }
@@ -951,6 +1004,7 @@ rl.on("line", (line) => {
           break;
         }
         const cwd = (message.params.cwds || [])[0] || process.cwd();
+        recordCwdRequest(state, "hooks/list", (message.params.cwds || [])[0]);
         const hook = (fields) => Object.assign({ key: "k", matcher: null, timeoutSec: 600, statusMessage: null, additionalContextLimit: null, sourcePath: "/home/me/.codex/hooks.json", source: "user", pluginId: null, environmentId: null, displayOrder: 0, enabled: true, isManaged: false, currentHash: "sha256:0", trustStatus: "trusted", handlerType: "command", command: "true", async: false }, fields);
         const hooks = BEHAVIOR === "codex-hooks"
           ? [
@@ -1071,7 +1125,13 @@ rl.on("line", (line) => {
         const ownReadOnly = process.env.FAKE_CODEX_USER_READ_ONLY_PROFILE
           ? [{ id: "read-only", description: "Reads everywhere, writes under docs", allowed: true }]
           : [];
-        send({ id: message.id, result: { data: PERMISSION_PROFILES.concat(ownReadOnly), nextCursor: null } });
+        recordCwdRequest(state, "permissionProfile/list", message.params.cwd);
+        // A profile that only a subfolder's own Codex config defines.
+        const subfolderOnly =
+          process.env.FAKE_CODEX_SUBFOLDER_PROFILE && message.params.cwd === process.env.FAKE_CODEX_SUBFOLDER_PROFILE
+            ? [{ id: "subonly", description: "Defined in the subfolder", allowed: true }]
+            : [];
+        send({ id: message.id, result: { data: PERMISSION_PROFILES.concat(ownReadOnly, subfolderOnly), nextCursor: null } });
         break;
       }
 
@@ -1124,6 +1184,7 @@ rl.on("line", (line) => {
           break;
         }
         if (BEHAVIOR === "external-import-fails") {
+          // An older Codex: no import id, no results, and nothing recorded.
           send({ id: message.id, result: {} });
           send({ method: "externalAgentConfig/import/completed", params: {} });
           break;
@@ -1135,39 +1196,91 @@ rl.on("line", (line) => {
           throw new Error("missing external session migration");
         }
         const sourcePath = fs.realpathSync(session.path);
+        // Codex canonicalizes with Rust, which on Windows answers in the verbatim form.
+        const backslash = String.fromCharCode(92);
+        const recordedPath =
+          process.env.FAKE_CODEX_IMPORT_VERBATIM_PATHS === "1" ? backslash + backslash + "?" + backslash + sourcePath : sourcePath;
         const contents = fs.readFileSync(sourcePath, "utf8");
         const contentSha256 = crypto.createHash("sha256").update(contents).digest("hex");
         const ledger = loadImportLedger();
-        let record = ledger.records.find(
-          (candidate) => candidate.source_path === sourcePath && candidate.content_sha256 === contentSha256
-        );
-        let thread;
-        if (record) {
-          thread = ensureThread(state, record.imported_thread_id);
-        } else {
+        const importId = "import_" + ((state.importHistories || []).length + 1);
+        const successes = [];
+        const failures = [];
+        const readMessages = () => {
           const records = contents.split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line));
-          const title = records.find((entry) => entry.type === "custom-title")?.customTitle || null;
-          const messages = records
-            .filter((entry) => entry.type === "user" || entry.type === "assistant")
-            .map((entry) => ({ role: entry.type, text: entry.message?.content || "" }));
-          thread = nextThread(state, session.cwd, false);
+          return {
+            title: records.find((entry) => entry.type === "custom-title")?.customTitle || null,
+            messages: records
+              .filter((entry) => entry.type === "user" || entry.type === "assistant")
+              .map((entry) => ({ role: entry.type, text: entry.message?.content || "" }))
+          };
+        };
+        const earlier = ledger.records.filter((candidate) => candidate.source_path === recordedPath);
+        const earlierThreads = [...new Set(earlier.map((candidate) => candidate.imported_thread_id))];
+        if (BEHAVIOR === "external-import-rejects") {
+          failures.push({
+            itemType: "SESSIONS",
+            errorType: null,
+            subErrorType: "failed_to_read_session",
+            failureStage: "session_load",
+            message: "the session file is not a conversation Codex can read",
+            cwd: session.cwd,
+            source: recordedPath
+          });
+        } else if (earlier.some((candidate) => candidate.content_sha256 === contentSha256) || earlierThreads.length > 1) {
+          // The same content again, or more than one thread for the source: Codex imports nothing.
+        } else if (earlierThreads.length === 1 && process.env.FAKE_CODEX_IMPORT_SKIPS_GROWN === "1") {
+          // Codex 0.174.0 was seen answering a grown source with no result at all.
+        } else if (earlierThreads.length === 1) {
+          const { title, messages } = readMessages();
+          const thread = ensureThread(state, earlierThreads[0]);
+          thread.visibleMessages = messages;
+          earlier[0].content_sha256 = contentSha256;
+          saveImportLedger(ledger);
+          successes.push({ itemType: "SESSIONS", cwd: session.cwd, source: recordedPath, target: thread.id, title });
+        } else {
+          const { title, messages } = readMessages();
+          const thread = nextThread(state, session.cwd, false);
           thread.name = title;
           thread.preview = messages.find((entry) => entry.role === "user")?.text || "";
           thread.visibleMessages = messages;
           state.lastExternalAgentImport = { sourcePath, threadId: thread.id, messages };
-          record = {
-            source_path: sourcePath,
+          ledger.records.push({
+            source_path: recordedPath,
             content_sha256: contentSha256,
             imported_thread_id: thread.id,
             imported_at: now(),
             source_modified_at: null
-          };
-          ledger.records.push(record);
-          saveState(state);
+          });
           saveImportLedger(ledger);
+          successes.push({ itemType: "SESSIONS", cwd: session.cwd, source: recordedPath, target: thread.id, title });
+          if (process.env.FAKE_CODEX_IMPORT_SOURCE_GROWS === "1") {
+            // The conversation went on while Codex imported it.
+            fs.appendFileSync(sourcePath, JSON.stringify({ type: "progress", note: "written during the import" }) + "\\n");
+          }
         }
-        send({ id: message.id, result: {} });
-        send({ method: "externalAgentConfig/import/completed", params: {} });
+        state.importHistories = [
+          ...(state.importHistories || []),
+          { importId, providerId: null, completedAtMs: Date.now(), successes, failures }
+        ];
+        saveState(state);
+        send({ id: message.id, result: { importId } });
+        if (process.env.FAKE_CODEX_IMPORT_NO_COMPLETION !== "1") {
+          // An import of someone else's finishes first; a client must not take it for its own.
+          send({
+            method: "externalAgentConfig/import/completed",
+            params: { importId: "import_other", itemTypeResults: [{ itemType: "SESSIONS", successes: [], failures: [] }] }
+          });
+          send({
+            method: "externalAgentConfig/import/completed",
+            params: { importId, itemTypeResults: [{ itemType: "SESSIONS", successes, failures }] }
+          });
+        }
+        break;
+      }
+
+      case "externalAgentConfig/import/readHistories": {
+        send({ id: message.id, result: { data: [...(state.importHistories || [])].reverse(), connectors: [] } });
         break;
       }
 

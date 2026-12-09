@@ -115,7 +115,7 @@ const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
-const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const VALID_SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
 // Shortcuts for models Codex has retired, so an old habit gets a pointer instead of a failed run.
 const RETIRED_MODEL_ALIASES = new Map([
@@ -165,12 +165,35 @@ function normalizeReasoningEffort(effort) {
   if (!normalized) {
     return null;
   }
-  if (!VALID_REASONING_EFFORTS.has(normalized)) {
-    throw new Error(
-      `Unsupported reasoning effort "${effort}". Use one of: none, minimal, low, medium, high, xhigh, max, ultra.`
-    );
+  if (VALID_REASONING_EFFORTS.has(normalized)) {
+    return normalized;
   }
-  return normalized;
+  // Codex takes any effort a model advertises, beyond the levels it names itself. Only the shape
+  // is checked here; ensureEffortOffered asks Codex whether a model lists the value.
+  const custom = String(effort).trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(custom)) {
+    throw new Error(unsupportedEffortMessage(effort));
+  }
+  return custom;
+}
+
+function unsupportedEffortMessage(effort) {
+  return `Unsupported reasoning effort "${effort}". Use one of: ${[...VALID_REASONING_EFFORTS].join(", ")}, or another level a model lists in /codex:setup.`;
+}
+
+/**
+ * Stops at an effort that is neither one of Codex's named levels nor one a model in its catalog
+ * advertises, before a job is queued for it. Which efforts the run's own model takes is checked
+ * when the run starts. Without a catalog (another provider, an older Codex) Codex decides.
+ */
+async function ensureEffortOffered(cwd, effort) {
+  if (!effort || VALID_REASONING_EFFORTS.has(effort)) {
+    return;
+  }
+  const catalog = await readCodexModelCatalog(cwd);
+  if (catalog.available && !catalog.incomplete && !catalog.models.some((model) => model.efforts.includes(effort))) {
+    throw new Error(unsupportedEffortMessage(effort));
+  }
 }
 
 /**
@@ -515,7 +538,9 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     hooks = null,
     features = null,
     ...authStatus
-  } = await getCodexAuthStatus(cwd, {
+    // From the repository's root, where rescue runs start their threads: Codex reads a folder's
+    // own `.codex` settings, and from a subfolder setup listed profiles a run there did not have.
+  } = await getCodexAuthStatus(workspaceRoot, {
     includeRateLimits: true,
     includeModels: true,
     includeMcpServers: true,
@@ -552,8 +577,13 @@ async function buildSetupReport(cwd, actionsTaken = []) {
       "Review the Codex hooks waiting for review: run `codex` in a terminal and open `/hooks` (or Settings > Hooks in the Codex app). Codex skips them until you trust them, in rescue runs too, where nobody is asked."
     );
   }
-  if (features?.plugin?.some((feature) => feature.name === "goals" && !feature.enabled)) {
-    nextSteps.push("Run `!codex features enable goals` to use `/codex:rescue --goal`; your Codex config turns goals off.");
+  const goalsOff = features?.plugin?.find((feature) => feature.name === "goals" && !feature.enabled);
+  if (goalsOff) {
+    nextSteps.push(
+      goalsOff.setByFolder
+        ? "Set `goals = true` under `[features]` in this repository's Codex config (`.codex/config.toml`) to use `/codex:rescue --goal`; that file turns goals off here."
+        : "Run `!codex features enable goals` to use `/codex:rescue --goal`; your Codex config turns goals off."
+    );
   }
   if (!config.stopReviewGate) {
     nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
@@ -644,15 +674,31 @@ async function handleSetup(argv) {
   const maxBlocks =
     options["review-gate-max-blocks"] === undefined ? undefined : parseMaxBlocks(options["review-gate-max-blocks"]);
   const sandboxMode = options["windows-sandbox"] === undefined ? undefined : parseWindowsSandboxMode(options["windows-sandbox"]);
-  if (gateModel || gateEffort) {
-    // Check the pinned model and effort against what Codex offers, so the gate does not fail later.
-    const catalog = await readCodexModelCatalog(cwd);
-    const pinnedModel = gateModel === undefined ? getConfig(resolveCommandWorkspace(options)).stopReviewModel ?? null : gateModel;
-    checkModelRequest(catalog, {
-      model: gateModel || null,
-      effort: gateEffort || null,
-      fallbackModel: pinnedModel ?? catalog.configured?.model ?? null
-    });
+  await ensureEffortOffered(resolveCommandWorkspace(options), gateEffort);
+  if (gateModel !== undefined || gateEffort !== undefined) {
+    // Check the model and effort the gate ends up with against what Codex offers, so the gate
+    // does not fail later: the one this command leaves alone still runs with the one it changes.
+    const saved = getConfig(resolveCommandWorkspace(options));
+    const finalModel = gateModel === undefined ? saved.stopReviewModel ?? null : gateModel;
+    const finalEffort = gateEffort === undefined ? saved.stopReviewEffort ?? null : gateEffort;
+    if (gateModel || finalEffort) {
+      const catalog = await readCodexModelCatalog(resolveCommandWorkspace(options));
+      try {
+        checkModelRequest(catalog, {
+          model: gateModel || null,
+          effort: finalEffort,
+          fallbackModel: finalModel ?? catalog.configured?.model ?? null
+        });
+      } catch (error) {
+        if (gateEffort === undefined && finalEffort && /reasoning effort/.test(error?.message ?? "")) {
+          throw new Error(
+            `${error.message} The review gate is set to the ${finalEffort} reasoning effort, which this command would keep, so nothing was changed. Add --review-gate-effort <level>, or --review-gate-effort default.`,
+            { cause: error }
+          );
+        }
+        throw error;
+      }
+    }
   }
 
   if (options["enable-review-gate"]) {
@@ -1408,11 +1454,12 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, access, 
 }
 
 function renderTransferResult(payload) {
-  const lines = [
-    "Transferred the Claude session into a Codex thread with visible turn history.",
-    `Codex session ID: ${payload.threadId}`,
-    `Resume in Codex: ${payload.resumeCommand}`
-  ];
+  const lead = payload.imported
+    ? "Transferred the Claude session into a Codex thread with visible turn history."
+    : payload.sourceChanged
+      ? "Codex already has this Claude session from an earlier transfer and added nothing this time: the thread has the session as it was then, without what was said since."
+      : "Codex already has this Claude session from an earlier transfer, so nothing new was imported.";
+  const lines = [lead, `Codex session ID: ${payload.threadId}`, `Resume in Codex: ${payload.resumeCommand}`];
   return `${lines.join("\n")}\n`;
 }
 
@@ -1425,7 +1472,9 @@ async function executeTransfer(cwd, options = {}) {
     threadId: result.threadId,
     resumeCommand: `codex resume ${result.threadId}`,
     sourcePath,
-    sessionId: path.basename(sourcePath, ".jsonl")
+    sessionId: path.basename(sourcePath, ".jsonl"),
+    imported: result.imported,
+    ...(result.sourceChanged ? { sourceChanged: true } : {})
   };
 
   return {
@@ -1543,6 +1592,7 @@ async function handleReviewCommand(argv, config) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
+  await ensureEffortOffered(workspaceRoot, effort);
   const focusText = positionals.join(" ").trim();
   const target = resolveReviewTarget(cwd, {
     base: options.base,
@@ -1595,6 +1645,7 @@ async function handleTask(argv) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
+  await ensureEffortOffered(workspaceRoot, effort);
   const speed = normalizeSpeed(options.speed);
 
   const resumeLast = Boolean(options["resume-last"] || options.resume);
@@ -2157,7 +2208,8 @@ async function handleAsk(argv) {
   appendLogLine(job.logFile, `Asked by user (not added to the thread): ${question}`);
 
   const payload = { jobId: job.id, threadId, turnId: answer.turnId, running, question, answer: answer.text };
-  outputCommandResult(payload, renderAskReport(job, question, answer.text, { running }), options.json);
+  const elsewhere = workspaceRoot !== resolveWorkspaceRoot(cwd) ? workspaceRoot : null;
+  outputCommandResult(payload, renderAskReport(job, question, answer.text, { running, workspaceRoot: elsewhere }), options.json);
 }
 
 /** Why a job has nothing `/codex:undo` can put back. */
