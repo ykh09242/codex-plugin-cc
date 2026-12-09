@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A `/codex:rescue` run that takes longer than its forwarding subagent's command may wait no longer leaves watcher commands behind or reports before Codex has answered. Claude Code moves the `task` command of such a run to the background, after three minutes when the subagent itself runs in the background, and the subagent had no rule for that: it watched the output file or the process list with commands of its own, could leave a loop running that never ended, and sometimes reported that there was no result yet, after which the real result could fail to reach the main conversation. It now waits for Claude Code's notice that the command has exited, or with one command that ends with the task where the command would not outlive its turn, and returns the output from the file Claude Code names. It also gives the `task` call the longest timeout the `Bash` tool allows, where it used to take the default of two minutes
+- For contributors: `npm test` no longer fails on a slower machine in the two tests that look several times at a running turn of the fake Codex, one for a job's plan in `/codex:status` and one for `/codex:steer --queued` and `--unqueue`. The fake turn lasted a fixed 2.5 or 7 seconds, and with the whole suite running at once the test's own commands took longer than that; these two tests now end the turn themselves when they have looked
 
 ## 1.5.2
 

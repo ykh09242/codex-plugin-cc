@@ -66,7 +66,10 @@ function readJob(repo, env, jobId) {
 }
 
 test("steer --queued lists a job's queued messages and --unqueue takes them off before Codex starts them", async () => {
-  const { repo, env, readFakeState } = setUp("queue-task-slow");
+  // The first turn runs until this file exists, so each of the commands below finds it running,
+  // however long they take when the whole suite runs at once.
+  const releaseFile = path.join(makeTempDir(), "release-turn");
+  const { repo, env, readFakeState } = setUp("queue-task-slow", { FAKE_CODEX_TURN_RELEASE: releaseFile });
   const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
   const { jobId } = JSON.parse(launched.stdout);
@@ -111,6 +114,8 @@ test("steer --queued lists a job's queued messages and --unqueue takes them off 
   assert.deepEqual(readFakeState().queueDeletes, ["queued_2", "queued_3"]);
 
   // The job runs the one message left and ends after it, instead of waiting for the removed ones.
+  const releasedAt = Date.now();
+  fs.writeFileSync(releaseFile, "");
   const finished = await waitFor(() => {
     const job = readJob(repo, env, jobId);
     return job.status === "completed" ? job : null;
@@ -122,10 +127,9 @@ test("steer --queued lists a job's queued messages and --unqueue takes them off 
   assert.match(log, /Follow-up removed by user: run the linter/);
   assert.match(log, /A queued follow-up message was removed; Codex will not start a turn for it\./);
   assert.doesNotMatch(log, /Follow-up handled: (add a changelog entry|run the linter)/);
-  const completedAt = Date.parse(finished.completedAt);
-  const startedAt = Date.parse(finished.startedAt);
   // Well short of the 30 seconds it would wait for a turn that never starts.
-  assert.ok(completedAt - startedAt < 20000, `${completedAt - startedAt} ms`);
+  const sinceRelease = Date.parse(finished.completedAt) - releasedAt;
+  assert.ok(sinceRelease < 20000, `${sinceRelease} ms`);
 });
 
 test("steer --unqueue all empties the queue, and the queue flags stand alone", async () => {

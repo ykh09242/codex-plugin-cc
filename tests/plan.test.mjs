@@ -57,7 +57,10 @@ test("status shows a background task's plan while it runs and after it finishes"
   const repo = initRepo();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "with-plan");
-  const env = buildEnv(binDir);
+  // The turn stays at its second step until this file exists. Three commands look at it there, and
+  // when the whole suite runs at once they take longer than any fixed time the turn could last.
+  const releaseFile = path.join(binDir, "release-turn");
+  const env = { ...buildEnv(binDir), FAKE_CODEX_TURN_RELEASE: releaseFile };
 
   const launched = run("node", [SCRIPT, "task", "--background", "--json", "fix the parser"], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
@@ -83,6 +86,7 @@ test("status shows a background task's plan while it runs and after it finishes"
   assert.equal(single.status, 0, single.stderr);
   assert.match(single.stdout, /\[x\] Read the parser\n\s+\[>\] Fix the off-by-one\n\s+\[ \] Run the tests/);
 
+  fs.writeFileSync(releaseFile, "");
   const finished = await waitFor(() => {
     const job = readJob(repo, env, jobId);
     return job.status === "completed" ? job : null;

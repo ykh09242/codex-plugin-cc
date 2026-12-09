@@ -439,6 +439,26 @@ function emitTurnCompleted(threadId, turnId, item) {
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
 
+// A turn that stays running for a while, so that a test can look at it. A test that runs several
+// commands against the running turn names a file in FAKE_CODEX_TURN_RELEASE: the turn then runs
+// until that file exists, however long those commands take on a loaded machine, in place of a
+// fixed time. clearTimeout stops either handle, and the check for the file does not keep a fake
+// alive whose app-server connection has closed.
+function holdTurn(delayMs, finish) {
+  const releaseFile = process.env.FAKE_CODEX_TURN_RELEASE;
+  if (!releaseFile) {
+    return setTimeout(finish, delayMs);
+  }
+  const poll = setInterval(() => {
+    if (fs.existsSync(releaseFile)) {
+      clearInterval(poll);
+      finish();
+    }
+  }, 25);
+  poll.unref();
+  return poll;
+}
+
 // Like Codex: when a turn ends, each message queued on the thread starts a turn of its own.
 function finishTurnThenQueued(threadId, turnId, items) {
   const running = interruptibleTurns.get(turnId);
@@ -1604,7 +1624,7 @@ rl.on("line", (line) => {
 	        } else if (BEHAVIOR === "queue-task" || BEHAVIOR === "queue-task-slow") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          // A running turn, so it can be steered or interrupted like Codex's.
-	          const timer = setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), BEHAVIOR === "queue-task-slow" ? 7000 : 2500);
+	          const timer = holdTurn(BEHAVIOR === "queue-task-slow" ? 7000 : 2500, () => finishTurnThenQueued(thread.id, turnId, items));
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
@@ -1700,14 +1720,14 @@ rl.on("line", (line) => {
 	            { step: "Fix the off-by-one", status: "inProgress" },
 	            { step: "Run the tests", status: "pending" }
 	          ]));
-	          setTimeout(() => {
+	          holdTurn(2500, () => {
 	            send(planUpdate(thread.id, [
 	              { step: "Read the parser", status: "completed" },
 	              { step: "Fix the off-by-one", status: "completed" },
 	              { step: "Run the tests", status: "completed" }
 	            ]));
 	            emitTurnCompleted(thread.id, turnId, items);
-	          }, 2500);
+	          });
 	        } else if (BEHAVIOR === "turn-fails-with-error") {
 	          const turnError = {
 	            message: 'unexpected status 400 Bad Request: {\\n  "error": {\\n    "message": "Unsupported value: ultra is not supported with this model.",\\n    "type": "invalid_request_error"\\n  }\\n}',
