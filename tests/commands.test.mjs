@@ -38,6 +38,20 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /The companion script parses `--wait` and `--background`/i);
   assert.match(source, /Claude Code's `Bash\(..., run_in_background: true\)` is what actually detaches the run/i);
   assert.match(source, /When in doubt, run the review/i);
+  // With the default scope and a clean working tree the companion reviews the branch against the
+  // default branch; the old rule let Claude conclude from the clean tree that nothing was there.
+  assert.match(source, /If it lists nothing and the arguments have no `--scope working-tree`, the review covers the branch against the repository's default branch instead/);
+  assert.match(source, /A clean working tree alone never means that there is nothing to review/);
+  // A foreground review got the Bash default of two minutes and no rule for what Claude Code does
+  // then, which is to move the command to the background and return without the review.
+  assert.match(source, /give that `Bash` call the longest `timeout` the tool allows/);
+  assert.match(source, /^When the review outlasts the call:$/m);
+  assert.match(source, /it holds no review yet. The review is still running: do not start it again, and do not watch it with commands of your own/);
+  assert.match(source, /codex-companion.mjs" command-output --wait "<output file>"/);
+  assert.match(source, /When the notification arrives, print the review with the same call without `--wait`/);
+  assert.match(source, /it says so when Claude Code stopped the command before the review finished: pass that on, and do not start the review again/);
+  // The background flow said what to do in the turn that starts the review, not when it ends.
+  assert.match(source, /When Claude Code later reports that the command has finished, print its output with the `command-output` call below, without `--wait`, and return what it prints verbatim/);
   assert.match(source, /\(Recommended\)/);
   assert.match(source, /does not support staged-only review, unstaged-only review, or extra focus text/i);
   assert.match(source, /argument-hint:.*--commit <ref>/);
@@ -65,11 +79,25 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
   assert.match(source, /Treat untracked files or directories as reviewable work/i);
-  assert.match(source, /Recommend waiting only when the scoped review is clearly tiny, roughly 1-2 files total/i);
+  assert.match(source, /Recommend waiting only when the review is clearly tiny, roughly 1-2 files total/i);
   assert.match(source, /In every other case, including unclear size, recommend background/i);
   assert.match(source, /The companion script parses `--wait` and `--background`/i);
   assert.match(source, /Claude Code's `Bash\(..., run_in_background: true\)` is what actually detaches the run/i);
   assert.match(source, /When in doubt, run the review/i);
+  // With the default scope and a clean working tree the companion reviews the branch against the
+  // default branch; the old rule let Claude conclude from the clean tree that nothing was there.
+  assert.match(source, /If it lists nothing and the arguments have no `--scope working-tree`, the review covers the branch against the repository's default branch instead/);
+  assert.match(source, /A clean working tree alone never means that there is nothing to review/);
+  // A foreground review got the Bash default of two minutes and no rule for what Claude Code does
+  // then, which is to move the command to the background and return without the review.
+  assert.match(source, /give that `Bash` call the longest `timeout` the tool allows/);
+  assert.match(source, /^When the review outlasts the call:$/m);
+  assert.match(source, /it holds no review yet. The review is still running: do not start it again, and do not watch it with commands of your own/);
+  assert.match(source, /codex-companion.mjs" command-output --wait "<output file>"/);
+  assert.match(source, /When the notification arrives, print the review with the same call without `--wait`/);
+  assert.match(source, /it says so when Claude Code stopped the command before the review finished: pass that on, and do not start the review again/);
+  // The background flow said what to do in the turn that starts the review, not when it ends.
+  assert.match(source, /When Claude Code later reports that the command has finished, print its output with the `command-output` call below, without `--wait`, and return what it prints verbatim/);
   assert.match(source, /\(Recommended\)/);
   assert.match(source, /uses the same review target selection as `\/codex:review`/i);
   assert.match(source, /supports working-tree review, branch review, `--base <ref>`, and `--commit <ref>`/i);
