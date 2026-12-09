@@ -159,6 +159,86 @@ test("a client that left before Codex answered its turn start does not take the 
   }
 });
 
+test("a turn whose client went away while it ran is stopped, and what was queued behind it is dropped", async () => {
+  const releaseFile = path.join(makeTempDir(), "release");
+  const broker = await startBroker("queue-task", { FAKE_CODEX_TURN_RELEASE: releaseFile });
+  try {
+    const owner = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    const started = await owner.request("turn/start", { threadId, input: text("long work") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    // A message for after the turn, as /codex:steer --queue adds one.
+    const other = await openClient(broker.endpoint);
+    const queued = await other.request("thread/queue/add", { threadId, clientUserMessageId: "message-1", input: text("then tidy up") });
+    assert.equal(queued.error, undefined, JSON.stringify(queued.error));
+    other.socket.destroy();
+
+    // Claude Code stopped the command that followed the turn. Nobody would hear of the turn's end,
+    // its job is taken for lost, and /codex:cancel no longer reaches it.
+    owner.socket.destroy();
+    await waitFor(() => (readFakeState(broker.binDir).interrupts ?? []).length > 0);
+    const stopped = readFakeState(broker.binDir);
+    assert.deepEqual(stopped.interrupts, [{ threadId, turnId: started.result.turn.id }]);
+    // Left queued, the message would start a turn of its own when the thread is resumed.
+    assert.deepEqual(stopped.queueDeletes, [queued.result.queuedSubmission.id]);
+
+    // The runtime takes the next run, and a client that leaves after its turn has ended stops nothing.
+    const next = await openClient(broker.endpoint);
+    const nextThread = await next.startThread(broker.repo);
+    const nextTurn = await next.requestWhenFree("turn/start", { threadId: nextThread, input: text("next work") });
+    assert.ok(nextTurn.result?.turn?.id, JSON.stringify(nextTurn));
+    fs.writeFileSync(releaseFile, "");
+    await next.turnCompleted(nextThread);
+    next.socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(readFakeState(broker.binDir).interrupts.length, 1);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a goal whose client went away is paused as its running turn is stopped", async () => {
+  const broker = await startBroker("goal-slow");
+  try {
+    const owner = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    const started = await owner.request("turn/start", { threadId, input: text("migrate the store") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    const goal = await owner.request("thread/goal/set", { threadId, objective: "migrate the store", status: "active" });
+    assert.equal(goal.error, undefined, JSON.stringify(goal.error));
+
+    owner.socket.destroy();
+    await waitFor(() => (readFakeState(broker.binDir).interrupts ?? []).length > 0);
+    const stopped = readFakeState(broker.binDir);
+    // Codex starts an active goal's next turn as soon as one stops: the pause is what ends it.
+    assert.equal(stopped.goalSets.at(-1).status, "paused");
+    assert.equal(stopped.interrupts[0].threadId, threadId);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a client that left after a turn whose end Codex never reported has nothing stopped", async () => {
+  const broker = await startBroker("with-subagent-no-main-turn-completed");
+  try {
+    const owner = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    const started = await owner.request("turn/start", { threadId, input: text("ask the subagent") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    // A run takes such a turn as over once Codex confirms that it no longer runs, and leaves while
+    // the broker still has its stream. The broker asks Codex too, rather than stop the turn it saw start.
+    owner.socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.deepEqual(readFakeState(broker.binDir).interrupts ?? [], []);
+
+    const next = await openClient(broker.endpoint);
+    const nextThread = await next.startThread(broker.repo);
+    assert.ok(nextThread);
+  } finally {
+    await broker.stop();
+  }
+});
+
 test("a run that just ended can list and stop its background commands while the next run's turn streams", async () => {
   const broker = await startBroker("slow-task");
   try {
@@ -440,4 +520,33 @@ test("a job that started while the shared runtime was taken can be asked, steere
 
   assert.equal(run("node", [SCRIPT, "cancel", first.id, "--json"], { cwd: repo, env: envA }).status, 0);
   endSession(repo, base, "sess-a");
+});
+
+test("a foreground task that was stopped mid-turn does not leave its Codex turn running", async () => {
+  const releaseFile = path.join(makeTempDir(), "release");
+  const { repo, binDir, envA } = setUpSessions("queue-task");
+  const env = { ...envA, FAKE_CODEX_TURN_RELEASE: releaseFile };
+  const child = spawn(process.execPath, [SCRIPT, "task", "--write", "fix the parser"], { cwd: repo, env, stdio: "ignore", windowsHide: true });
+  try {
+    const job = await waitFor(
+      () => {
+        const running = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout).running[0];
+        return running?.turnId ? running : null;
+      },
+      { timeoutMs: 20000 }
+    );
+    // What Claude Code does to the command at Esc, at a timeout it cannot move to the background,
+    // and when the subagent that ran it gives its answer. No handler in the command runs.
+    child.kill("SIGKILL");
+    await waitFor(() => (readFakeState(binDir).interrupts ?? []).some((entry) => entry.turnId === job.turnId), { timeoutMs: 10000 });
+    assert.deepEqual(readFakeState(binDir).interrupts, [{ threadId: job.threadId, turnId: job.turnId }]);
+    // The job is recorded as lost, as before; what changed is that Codex no longer works on it.
+    assert.equal(readJob(repo, env, job.id).status, "failed");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    fs.writeFileSync(releaseFile, "");
+    endSession(repo, env, "sess-a");
+  }
 });

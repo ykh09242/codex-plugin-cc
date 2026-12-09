@@ -150,6 +150,64 @@ async function main() {
   // current one ends, so the stream stays open for them.
   let queuedFollowUps = 0;
 
+  /** The turn Codex is running on the thread, or null: also for a Codex that cannot say. */
+  async function readRunningTurnId(threadId) {
+    try {
+      const response = await appClient.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
+      const turn = response?.data?.[0] ?? null;
+      return turn?.id && turn.status === "inProgress" ? turn.id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Takes the messages queued behind the thread's turn off its queue. Best effort. */
+  async function dropQueuedFollowUps(threadId) {
+    try {
+      const queued = [];
+      let cursor = null;
+      for (let page = 0; page < 10; page += 1) {
+        const response = await appClient.request("thread/queue/list", { threadId, ...(cursor ? { cursor } : {}) });
+        queued.push(...(response?.data ?? []));
+        cursor = response?.nextCursor ?? null;
+        if (!cursor) {
+          break;
+        }
+      }
+      for (const submission of queued) {
+        await appClient.request("thread/queue/delete", { threadId, queuedSubmissionId: submission.id });
+      }
+    } catch {
+      // An older Codex without queues: nothing is queued there.
+    }
+  }
+
+  /**
+   * Stops what a stream's client was following when its connection went away before the stream
+   * ended. The client was stopped mid-turn: Claude Code ends a command at Esc, at a timeout it
+   * cannot move to the background, and with the subagent or session that ran it, and the stop
+   * gate ends its review at its own limit. Nobody follows the turn any more. Left alone it goes
+   * on editing files and using Codex, while its job is taken for lost and /codex:cancel no longer
+   * reaches it. So the broker does what /codex:cancel would have: it pauses a goal, which would
+   * start the next turn, takes the queued follow-up messages off the thread, which would start
+   * turns of their own when the thread is resumed, and interrupts the turn Codex says is running.
+   * It asks Codex rather than remember the turn: Codex does not always report a turn's end (seen
+   * after subagent work), so a client can leave in good order while the broker still has its
+   * stream, and that turn is over. A Codex that cannot list a thread's turns keeps the turn.
+   */
+  async function stopAbandonedStream(threadIds, goal) {
+    if (goal && !goal.settled) {
+      await appClient.request("thread/goal/set", { threadId: goal.threadId, status: "paused", origin: "user" }).catch(() => {});
+    }
+    for (const threadId of threadIds) {
+      await dropQueuedFollowUps(threadId);
+      const turnId = await readRunningTurnId(threadId);
+      if (turnId) {
+        await appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+      }
+    }
+  }
+
   function clearSocketOwnership(socket) {
     if (lastRequestSocket === socket) {
       lastRequestSocket = null;
@@ -158,10 +216,16 @@ async function main() {
       activeRequestSocket = null;
     }
     if (activeStreamSocket === socket) {
+      const threadIds = [...(activeStreamThreadIds ?? [])];
+      const goal = activeGoal;
       activeStreamSocket = null;
       activeStreamThreadIds = null;
       activeGoal = null;
       queuedFollowUps = 0;
+      // On its own way down the broker closes every connection itself, and Codex with them.
+      if (!shuttingDown) {
+        void stopAbandonedStream(threadIds, goal);
+      }
     }
   }
 
