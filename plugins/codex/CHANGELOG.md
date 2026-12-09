@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.2
 
 - The plugin's job list no longer loses jobs when two commands write it at once or its file cannot be read for a moment. A command used to stop waiting for the list's lock after five seconds and write without it while the other command was still at work; it now waits for a holder that is alive, takes over only a lock whose owner is gone or stuck past 30 seconds, and removes only a lock that is still its own. A state file that exists but cannot be opened (Windows or a virus scanner holding it) was taken for an empty one, and the next save then deleted every job's record, log, diff and undo files; the command now stops with the reason and changes nothing, and a state file that is not valid JSON is set aside as `state.json.corrupt-…` with the jobs' own files left in place
 - `/codex:cancel` no longer writes "cancelled" over a job that finished while the cancel was on its way: it looks again once the job's process has stopped, keeps the result the job recorded, and says the job finished first (`cancelled: false` in `--json`)
