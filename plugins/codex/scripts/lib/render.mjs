@@ -705,6 +705,12 @@ export function renderFileChanges(fileChanges, options = {}) {
   }
   if (options.undoFile && options.jobId) {
     lines.push(`Undo: /codex:undo ${options.jobId}`);
+    const unreported = options.undoUnreported ?? [];
+    if (unreported.length > 0) {
+      lines.push(
+        `Undo leaves ${unreported.length === 1 ? "one of these" : `${unreported.length} of these`}, which changed during the run without an edit Codex reported (${unreported.join(", ")}); /codex:undo ${options.jobId} --all puts ${unreported.length === 1 ? "it" : "them"} back too.`
+      );
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -899,6 +905,7 @@ export function renderTaskResult(parsedResult, meta) {
   const fileChangeOptions = {
     diffFile: parsedResult?.diffFile ?? null,
     undoFile: parsedResult?.undoFile ?? null,
+    undoUnreported: parsedResult?.undoUnreported ?? [],
     jobId: meta?.jobId ?? null
   };
   const footer = `${renderRequestedReasoning(parsedResult?.reasoningSummaryMode, parsedResult?.reasoningSummary)}${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
@@ -1049,7 +1056,7 @@ export function renderStoredJobResult(job, storedJob) {
         ? `${storedJob?.errorMessage ?? job.errorMessage ?? "Cancelled."} What Codex had written by then:\n\n`
         : "";
     return withTrailer(
-      `${cancelled}${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${cancelled}${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, undoUnreported: storedJob?.result?.undoUnreported ?? [], jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 
@@ -1173,6 +1180,15 @@ export function renderUndoReport(job, report) {
       lines.push(`  ${entry.path}`);
     }
     lines.push(`Undo those by hand if you want; /codex:result ${job.id} --diff shows what the job changed.`, "");
+  }
+  if ((report.notReported ?? []).length > 0) {
+    lines.push(
+      `${dryRun ? "Would leave" : "Left"} as they are, since Codex did not report editing them (a command it ran changed them, or someone else did while the job ran):`
+    );
+    for (const entry of report.notReported) {
+      lines.push(`  ${entry.path}`);
+    }
+    lines.push(`Put those back too with /codex:undo ${job.id} --all.`, "");
   }
   const failed = [...report.notRestorable, ...(report.failed ?? [])];
   if (failed.length > 0) {

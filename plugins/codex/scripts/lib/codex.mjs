@@ -2521,7 +2521,7 @@ function listUndoPaths(entries) {
 }
 
 /** What Codex's thread is told when `/codex:undo` puts back the files its run changed. */
-export function buildUndoNote(restored, leftAlone = []) {
+export function buildUndoNote(restored, leftAlone = [], notReported = []) {
   const removed = restored.filter((entry) => !entry.before);
   const putBack = restored.filter((entry) => entry.before);
   const lines = ["The user undid file changes you made earlier in this thread (with /codex:undo)."];
@@ -2534,6 +2534,11 @@ export function buildUndoNote(restored, leftAlone = []) {
   if (leftAlone.length > 0) {
     lines.push(`These were left as they are, since they changed after your turn: ${listUndoPaths(leftAlone)}.`);
   }
+  if (notReported.length > 0) {
+    lines.push(
+      `These changed during your turn without an edit of yours being reported (a command you ran, or someone else), and were left as they are: ${listUndoPaths(notReported)}.`
+    );
+  }
   lines.push("Your earlier edits to the undone files are no longer in place: read the files again before you build on them.");
   return lines.join("\n");
 }
@@ -2543,11 +2548,11 @@ export function buildUndoNote(restored, leftAlone = []) {
  * the thread's history (`thread/inject_items`) without starting a turn, so a later
  * `/codex:rescue --resume` does not count on the undone edits. Returns `{ noted, detail }`.
  */
-export async function noteUndoInThread(cwd, { threadId, restored, leftAlone = [] }) {
+export async function noteUndoInThread(cwd, { threadId, restored, leftAlone = [], notReported = [] }) {
   if (!threadId) {
     return { noted: false, detail: "the job has no Codex thread" };
   }
-  const text = buildUndoNote(restored, leftAlone);
+  const text = buildUndoNote(restored, leftAlone, notReported);
   try {
     await withAppServer(cwd, async (client) => {
       await client.request("thread/resume", { threadId, cwd, excludeTurns: true });

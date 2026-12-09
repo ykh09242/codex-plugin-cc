@@ -296,6 +296,143 @@ export function readSnapshotFiles(snapshot, paths) {
 }
 
 /**
+ * What stands where a file's folder or the file itself should be: a folder above the path that is
+ * a link now (git does not look through it, and a write would land outside the repository), or a
+ * plain folder at the path. Null when the path can hold a file.
+ */
+function findPathObstacle(root, relativePath, linkCache) {
+  const parts = relativePath.split("/");
+  let current = root;
+  for (const part of parts.slice(0, -1)) {
+    current = path.join(current, part);
+    let isLink = linkCache.get(current);
+    if (isLink === undefined) {
+      try {
+        isLink = fs.lstatSync(current).isSymbolicLink();
+      } catch {
+        isLink = false;
+      }
+      linkCache.set(current, isLink);
+    }
+    if (isLink) {
+      return "a link stands where one of its folders was";
+    }
+  }
+  const target = path.join(root, ...parts);
+  // A folder that is a repository of its own is a submodule, which git records.
+  return isDirectory(target) && !fs.existsSync(path.join(target, ".git")) ? "a folder is in its place now" : null;
+}
+
+function isDirectory(target) {
+  try {
+    return fs.lstatSync(target).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// Paths in this variable are separated like PATH; one that holds the separator is quoted C-style.
+function alternateObjectDirectories(objectsDir) {
+  const quoted =
+    objectsDir.includes(path.delimiter) || objectsDir.startsWith('"')
+      ? `"${objectsDir.replace(/[\\"]/g, "\\$&")}"`
+      : objectsDir;
+  return [quoted, process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(path.delimiter);
+}
+
+const STAGE_PATHS_ARGS = ["update-index", "--add", "--remove", "--replace", "--ignore-skip-worktree-entries", "-z", "--stdin"];
+
+/**
+ * The mode and blob each of the given paths has in the working tree now, as a Map from path to
+ * `{ mode, blob }`, recorded the way a snapshot records them (same line ending, mode and link
+ * rules). A path with no file there is left out. Unlike a snapshot it reads these paths only,
+ * sees files git ignores, and writes nothing into the repository: the paths are staged into a
+ * temporary copy of the index, and the objects that makes go to a temporary folder. A path that
+ * cannot hold a file now, or that git could not read, maps to `{ mode: null, blob: null, obstacle }`.
+ * Null when git fails altogether.
+ */
+export function readWorkingTreeFileStates(root, paths) {
+  const located = git(root, ["rev-parse", "--git-path", "index", "--git-path", "objects"]);
+  if (located.status !== 0 || located.error) {
+    return null;
+  }
+  const [indexPath, objectsPath] = located.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!indexPath || !objectsPath) {
+    return null;
+  }
+  const states = new Map();
+  const linkCache = new Map();
+  const readable = [];
+  for (const filePath of new Set(paths)) {
+    const obstacle = findPathObstacle(root, filePath, linkCache);
+    if (obstacle) {
+      states.set(filePath, { mode: null, blob: null, obstacle });
+    } else {
+      readable.push(filePath);
+    }
+  }
+  if (readable.length === 0) {
+    return states;
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-worktree-"));
+  try {
+    const tempIndex = path.join(tempDir, "index");
+    const tempObjects = path.join(tempDir, "objects");
+    fs.mkdirSync(tempObjects);
+    const realIndex = path.resolve(root, indexPath);
+    if (fs.existsSync(realIndex)) {
+      fs.copyFileSync(realIndex, tempIndex);
+    }
+    const env = {
+      ...process.env,
+      GIT_INDEX_FILE: tempIndex,
+      GIT_OBJECT_DIRECTORY: tempObjects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: alternateObjectDirectories(path.resolve(root, objectsPath))
+    };
+    const stage = (list) => {
+      const result = git(root, STAGE_PATHS_ARGS, { env, input: `${list.join("\0")}\0`, maxBuffer: SNAPSHOT_MAX_BUFFER });
+      return result.status === 0 && !result.error;
+    };
+    if (!stage(readable)) {
+      // Git stops at the first path it cannot take (a file it may not read, say) and stages
+      // none of them: take the paths one at a time, so one of them does not hide the others.
+      for (const filePath of readable) {
+        if (!stage([filePath])) {
+          states.set(filePath, { mode: null, blob: null, obstacle: "git could not read it" });
+        }
+      }
+    }
+    const listed = git(root, ["ls-files", "--stage", "-z"], { env, maxBuffer: SNAPSHOT_MAX_BUFFER });
+    if (listed.status !== 0 || listed.error) {
+      return null;
+    }
+    const wanted = new Set(readable.filter((filePath) => !states.has(filePath)));
+    for (const line of listed.stdout.split("\0")) {
+      // "<mode> <blob> <stage>\t<path>"
+      const tab = line.indexOf("\t");
+      if (tab < 0) {
+        continue;
+      }
+      const filePath = line.slice(tab + 1);
+      const [mode, blob, stageNumber] = line.slice(0, tab).split(" ");
+      if (stageNumber === "0" && wanted.has(filePath)) {
+        states.set(filePath, { mode, blob });
+      }
+    }
+    for (const filePath of wanted) {
+      // A folder git did not take as a submodule is still a folder in the file's place.
+      if (!states.has(filePath) && isDirectory(path.join(root, ...filePath.split("/")))) {
+        states.set(filePath, { mode: null, blob: null, obstacle: "a folder is in its place now" });
+      }
+    }
+    return states;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Writes the given files of a snapshot under `destDir`, at their paths in the repository, the way
  * a checkout writes them (line endings and filters applied, the executable bit and symlinks kept).
  * It checks them out from a temporary index, so the user's index and working tree stay as they are.

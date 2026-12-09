@@ -256,7 +256,9 @@ A job id works from any repository: when it is not in the current one, `/codex:r
 
 ### `/codex:undo`
 
-Puts back the files a finished rescue job changed, as they were before the job: it restores the files Codex edited or deleted and removes the ones it added (with the folders that leaves empty). It works for rescue runs that could write in a Git repository, where the plugin keeps the earlier version of each file the run changed. A file that changed again after the job, by you or a later job, is left as it is and listed, so undo never throws away later work; undo it by hand, using `/codex:result <job> --diff` to see what the job did. Running `/codex:undo` again picks up files you have since put back yourself. Files come back the way `git checkout` writes them, and ignored files, which the snapshots leave out, are not touched.
+Puts back the files a finished rescue job changed, as they were before the job: it restores the files Codex edited or deleted and removes the ones it added (with the folders that leaves empty). It works for rescue runs that could write in a Git repository, where the plugin keeps the earlier version of each file that changed while the run was going. A file that changed again after the job, by you or a later job, is left as it is and listed, so undo never throws away later work; undo it by hand, using `/codex:result <job> --diff` to see what the job did. Running `/codex:undo` again picks up files you have since put back yourself. Files come back the way `git checkout` writes them, and ignored files, which the snapshots leave out, are not touched.
+
+The plugin sees every file that changed while the job ran, and Codex says which ones it edited. Undo puts back the ones Codex reported editing. The others changed for another reason: a command Codex ran wrote them (a formatter, a code generator, an install), or you or Claude edited them in the same checkout while a background job was running. Undo lists those and leaves them as they are; `/codex:undo <job> --all` puts them back too.
 
 Undo also adds a note to the job's Codex thread that the changes were undone, without starting a turn, so a later `/codex:rescue --resume` does not build on edits that are gone. Without a job id it undoes this session's latest finished rescue job that has changes left to undo. `--dry-run` shows what it would put back and leave alone, and changes nothing.
 
@@ -266,6 +268,7 @@ Examples:
 /codex:undo
 /codex:undo --dry-run
 /codex:undo task-abc123
+/codex:undo task-abc123 --all
 ```
 
 ### `/codex:cancel`
