@@ -222,6 +222,11 @@ class AppServerClientBase {
     this.retriesOverload = false;
     /** Whether this client talks to a runtime started for its job alone. */
     this.ownedRuntime = false;
+    /**
+     * What the server answered to `initialize`: its user agent, Codex home and platform.
+     * @type {import("./app-server-protocol").InitializeResponse | null}
+     */
+    this.serverInfo = null;
     /** @type {string[]} */
     this.warnings = [];
     /** @type {string[]} */
@@ -457,7 +462,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleLine(line);
     });
 
-    await this.request("initialize", {
+    this.serverInfo = await this.request("initialize", {
       clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
       capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
     });
@@ -568,7 +573,7 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
           this.handleExit(this.exitError);
         });
       });
-      await this.request("initialize", {
+      this.serverInfo = await this.request("initialize", {
         clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
         capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
       });

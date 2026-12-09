@@ -665,7 +665,16 @@ rl.on("line", (line) => {
       case "initialize":
         state.capabilities = message.params.capabilities || null;
         saveState(state);
-        send({ id: message.id, result: { userAgent: "fake-codex-app-server" } });
+        // Every field Codex's initialize answer has.
+        send({
+          id: message.id,
+          result: {
+            userAgent: "fake-codex-app-server",
+            codexHome: path.resolve(process.env.CODEX_HOME || path.join(require("node:os").homedir(), ".codex")),
+            platformFamily: process.platform === "win32" ? "windows" : "unix",
+            platformOs: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux"
+          }
+        });
         break;
 
       case "initialized":
@@ -1288,11 +1297,11 @@ rl.on("line", (line) => {
         state.lastReviewStart = { target: message.params.target };
         saveState(state);
         const thread = ensureThread(state, message.params.threadId);
-        let reviewThread = thread;
-        if (message.params.delivery === "detached") {
-          reviewThread = nextThread(state, thread.cwd, true);
-          send({ method: "thread/started", params: { thread: { id: reviewThread.id } } });
+        // Codex delivers a review in the thread it was started on, and takes no other value.
+        if (message.params.delivery != null && message.params.delivery !== "inline") {
+          throw new Error("unknown variant " + JSON.stringify(message.params.delivery) + ", expected inline");
         }
+        const reviewThread = thread;
         const turnId = nextTurnId(state);
         send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
         emitTurnCompleted(reviewThread.id, turnId, [

@@ -3148,15 +3148,14 @@ export async function runAppServerReview(cwd, options = {}) {
       threadId: sourceThreadId,
       model: reviewModel
     });
-    const delivery = options.delivery ?? "inline";
-
     const turnState = await captureTurn(
       client,
       sourceThreadId,
       () =>
         client.request("review/start", {
           threadId: sourceThreadId,
-          delivery,
+          // The one way Codex delivers a review: in the thread it was started on.
+          delivery: "inline",
           target: options.target
         }),
       {
@@ -3164,9 +3163,6 @@ export async function runAppServerReview(cwd, options = {}) {
         onResponse(response, state) {
           if (response.reviewThreadId) {
             state.threadIds.add(response.reviewThreadId);
-            if (delivery === "detached") {
-              state.threadId = response.reviewThreadId;
-            }
           }
         }
       }

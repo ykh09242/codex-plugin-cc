@@ -6,6 +6,27 @@ import type {
   ServerNotification
 } from "../../.generated/app-server-types/index.js";
 import type {
+  ConfigReadParams,
+  ConfigReadResponse,
+  ExperimentalFeatureListParams,
+  ExperimentalFeatureListResponse,
+  ExternalAgentConfigImportHistoriesReadResponse,
+  GetAccountParams,
+  GetAccountRateLimitsParams,
+  GetAccountRateLimitsResponse,
+  GetAccountResponse,
+  HooksListParams,
+  HooksListResponse,
+  ListMcpServerStatusParams,
+  ListMcpServerStatusResponse,
+  ModelListParams,
+  ModelListResponse,
+  ThreadArchiveParams,
+  ThreadArchiveResponse,
+  ThreadDeleteParams,
+  ThreadDeleteResponse,
+  ThreadUnsubscribeParams,
+  ThreadUnsubscribeResponse,
   ExternalAgentConfigImportParams,
   PermissionProfileListParams,
   PermissionProfileListResponse,
@@ -93,7 +114,18 @@ export interface CodexAppServerClientOptions {
 
 export interface AppServerMethodMap {
   initialize: { params: InitializeParams; result: InitializeResponse };
+  "account/read": { params: GetAccountParams; result: GetAccountResponse };
+  "account/rateLimits/read": { params: GetAccountRateLimitsParams; result: GetAccountRateLimitsResponse };
+  "config/read": { params: ConfigReadParams; result: ConfigReadResponse };
+  "experimentalFeature/list": { params: ExperimentalFeatureListParams; result: ExperimentalFeatureListResponse };
+  "hooks/list": { params: HooksListParams; result: HooksListResponse };
+  "mcpServerStatus/list": { params: ListMcpServerStatusParams; result: ListMcpServerStatusResponse };
+  "model/list": { params: ModelListParams; result: ModelListResponse };
   "externalAgentConfig/import": { params: ExternalAgentConfigImportParams; result: ExternalAgentConfigImportResponse };
+  "externalAgentConfig/import/readHistories": { params: undefined; result: ExternalAgentConfigImportHistoriesReadResponse };
+  "thread/archive": { params: ThreadArchiveParams; result: ThreadArchiveResponse };
+  "thread/delete": { params: ThreadDeleteParams; result: ThreadDeleteResponse };
+  "thread/unsubscribe": { params: ThreadUnsubscribeParams; result: ThreadUnsubscribeResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
   "thread/name/set": { params: ThreadSetNameParams; result: ThreadSetNameResponse };

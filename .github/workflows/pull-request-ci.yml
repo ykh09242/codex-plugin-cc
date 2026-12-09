@@ -19,12 +19,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
-      # Windows runners check files out with CRLF line endings by default; the tests and the
-      # plugin's prompt files expect the LF endings the repository stores.
-      - name: Keep LF line endings
-        if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
-
+      # Windows runners check files out with CRLF line endings by default. The repository's
+      # .gitattributes keeps the LF endings the tests and the plugin's prompt files expect, so no
+      # git setting is changed here: a contributor's clone behaves the same.
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -43,8 +40,7 @@ jobs:
       - name: Run test suite
         run: npm test
 
-      # The build only type-checks the scripts against Codex's protocol types, which is the same on
-      # every platform, and its prebuild step uses POSIX `mkdir -p`.
+      # Generates Codex's protocol types and type-checks the scripts against them, with the same
+      # command on every platform.
       - name: Run build
-        if: runner.os == 'Linux'
         run: npm run build
