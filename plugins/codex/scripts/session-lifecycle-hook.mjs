@@ -17,6 +17,7 @@ import {
 } from "./lib/broker-lifecycle.mjs";
 import { loadState, readJobFile, resolveJobFile, resolveStateFile, updateState, writeJobFile } from "./lib/state.mjs";
 import { appendLogLine, nowIso } from "./lib/tracked-jobs.mjs";
+import { forgetClaudeSession, rememberClaudeSession } from "./lib/claude-session.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import { readStdinSync } from "./lib/fs.mjs";
@@ -252,9 +253,12 @@ function handleSessionStart(input) {
   appendEnvVar(SESSION_ID_ENV, input.session_id);
   appendEnvVar(TRANSCRIPT_PATH_ENV, input.transcript_path);
   appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
+  // For the commands the exports above do not reach: see lib/claude-session.mjs.
+  rememberClaudeSession({ sessionId: input.session_id, transcriptPath: input.transcript_path });
 }
 
 async function handleSessionEnd(input) {
+  forgetClaudeSession(input.session_id);
   const cwd = input.cwd || process.cwd();
   const sessionId = input.session_id || process.env[SESSION_ID_ENV];
   const jobs = readJobs(cwd);

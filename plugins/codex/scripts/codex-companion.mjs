@@ -81,6 +81,7 @@ import {
   resolveUndoableJob,
   sortJobsNewestFirst
 } from "./lib/job-control.mjs";
+import { adoptClaudeSession } from "./lib/claude-session.mjs";
 import { applyUndo, planUndo, readUndoManifest, recordUndoSnapshot } from "./lib/undo.mjs";
 import {
   appendLogLine,
@@ -2487,6 +2488,9 @@ function resolveSubcommandArgv(argv) {
 }
 
 async function main() {
+  // Before anything reads them: the plugin's data folder, the session id and the transcript
+  // path do not reach every shell a command can run in.
+  adoptClaudeSession();
   const [subcommand, ...given] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
     printUsage();
