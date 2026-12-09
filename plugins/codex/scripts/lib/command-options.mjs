@@ -96,9 +96,9 @@ export const COMMAND_OPTIONS = {
     booleanOptions: ["json"]
   },
   undo: {
-    usage: "undo [job-id] [--dry-run] [--json]",
+    usage: "undo [job-id] [--all] [--dry-run] [--json]",
     valueOptions: ["cwd"],
-    booleanOptions: ["json", "dry-run"],
+    booleanOptions: ["json", "dry-run", "all"],
     strict: true,
     maxPositionals: 1
   },

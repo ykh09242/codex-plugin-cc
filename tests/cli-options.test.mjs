@@ -61,7 +61,7 @@ test("a mistyped option stops undo, clear, cancel, status and result instead of 
   writeJobFile(workspace, "task-done", { id: "task-done", status: "completed", result: { rawOutput: "ok" }, rendered: "ok\n" });
 
   const cases = [
-    [["undo", "task-done", "--dryrun"], /Unknown option --dryrun\.\nUsage:\n {2}\/codex:undo \[job-id\] \[--dry-run\] \[--json\]/],
+    [["undo", "task-done", "--dryrun"], /Unknown option --dryrun\.\nUsage:\n {2}\/codex:undo \[job-id\] \[--all\] \[--dry-run\] \[--json\]/],
     [["clear", "task-done", "--archive-thread"], /Unknown option --archive-thread\./],
     [["clear", "--delete-threads=no"], /--delete-threads is on or off and takes no value/],
     [["clear", "task-done", "task-other"], /\/codex:clear takes one job id; got "task-other" as well\./],

@@ -1383,7 +1383,43 @@ rl.on("line", (line) => {
 	            fs.chmodSync(path.join(thread.cwd, "run.sh"), 0o755);
 	          }
 	          fs.writeFileSync(path.join(thread.cwd, "build.log"), "ignored\\n");
-	          emitTurnCompleted(thread.id, turnId, items);
+	          // Codex reports the edits its patch tool makes.
+	          const edited = (name, type) => ({ path: path.join(thread.cwd, ...name.split("/")), kind: type === "update" ? { type, move_path: null } : { type }, diff: "" });
+	          emitTurnCompleted(thread.id, turnId, items.concat([
+	            {
+	              completed: {
+	                type: "fileChange",
+	                id: "fc_undo_" + turnId,
+	                status: "completed",
+	                changes: [
+	                  edited("README.md", "update"),
+	                  edited("old.txt", "delete"),
+	                  edited("gen/deep/out.txt", "add"),
+	                  edited("notes.txt", "update"),
+	                  edited("image.bin", "update"),
+	                  edited("run.sh", "update")
+	                ]
+	              }
+	            }
+	          ]));
+	        } else if (BEHAVIOR === "mixed-edits") {
+	          // One edit Codex reports, and two files that change while the turn runs without a
+	          // report: a shell command's output, and somebody else's edit in the same checkout.
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          fs.appendFileSync(path.join(thread.cwd, "README.md"), "formatted\\n");
+	          fs.mkdirSync(path.join(thread.cwd, "gen"), { recursive: true });
+	          fs.writeFileSync(path.join(thread.cwd, "gen", "out.txt"), "generated\\n");
+	          fs.writeFileSync(path.join(thread.cwd, "notes.txt"), "edited by someone else meanwhile\\n");
+	          emitTurnCompleted(thread.id, turnId, items.concat([
+	            {
+	              completed: {
+	                type: "fileChange",
+	                id: "fc_mixed_" + turnId,
+	                status: "completed",
+	                changes: [{ path: path.join(thread.cwd, "README.md"), kind: { type: "update", move_path: null }, diff: "" }]
+	              }
+	            }
+	          ]));
 	        } else if (BEHAVIOR === "shell-edits") {
 	          // Edits made by shell commands: no fileChange items, only the files on disk.
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });

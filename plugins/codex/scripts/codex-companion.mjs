@@ -993,11 +993,48 @@ function recordCodexTurnDiff(workspaceRoot, turnDiff, jobId) {
 }
 
 /**
- * Compares the working tree with the snapshot taken before the run and saves the patch next to the
- * job, for `/codex:result --diff`, and the earlier version of the changed files, for `/codex:undo`.
- * Returns `{ root, changes, diffFile, undoFile }`, or null without a snapshot.
+ * The repository paths Codex reported editing, spelled the way a snapshot names them. Codex lists
+ * its edits relative to the folder it ran in, or in full when they are outside it.
  */
-function recordWorkingTreeChanges(workspaceRoot, before, jobId) {
+function reportedRepoPaths(fileChangeList, workspaceRoot, repoRoot) {
+  const reported = new Set();
+  const roots = [...new Set([repoRoot, realPathOrSelf(repoRoot)])];
+  for (const entry of fileChangeList ?? []) {
+    for (const file of [entry.path, entry.movedTo]) {
+      if (!file) {
+        continue;
+      }
+      const absolute = path.resolve(workspaceRoot, file);
+      // The file may be gone; its folder still says where it was.
+      const candidates = [absolute, path.join(realPathOrSelf(path.dirname(absolute)), path.basename(absolute))];
+      for (const root of roots) {
+        for (const candidate of candidates) {
+          const relative = path.relative(root, candidate);
+          if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
+            reported.add(relative.split(path.sep).join("/"));
+          }
+        }
+      }
+    }
+  }
+  return reported;
+}
+
+function realPathOrSelf(target) {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return target;
+  }
+}
+
+/**
+ * Compares the working tree with the snapshot taken before the run and saves the patch next to the
+ * job, for `/codex:result --diff`, and the earlier version of the changed files, for `/codex:undo`,
+ * which also needs to know which of them Codex reported editing (`fileChangeList`).
+ * Returns `{ root, changes, diffFile, undoFile, undoUnreported }`, or null without a snapshot.
+ */
+function recordWorkingTreeChanges(workspaceRoot, before, jobId, fileChangeList = []) {
   if (!before) {
     return null;
   }
@@ -1015,13 +1052,16 @@ function recordWorkingTreeChanges(workspaceRoot, before, jobId) {
   }
   if (changes.length > 0 && jobId) {
     try {
-      undoFile = recordUndoSnapshot(before, after, resolveJobUndoDir(workspaceRoot, jobId));
+      undoFile = recordUndoSnapshot(before, after, resolveJobUndoDir(workspaceRoot, jobId), {
+        reportedPaths: reportedRepoPaths(fileChangeList, workspaceRoot, before.root)
+      });
     } catch {
       // The result stands without it; /codex:undo then says the job cannot be undone.
       undoFile = null;
     }
   }
-  return { root: before.root, changes, diffFile, undoFile };
+  const undoUnreported = (readUndoManifest(undoFile)?.files ?? []).filter((entry) => entry.reported === false).map((entry) => entry.path);
+  return { root: before.root, changes, diffFile, undoFile, undoUnreported };
 }
 
 /**
@@ -1145,7 +1185,7 @@ async function executeTaskRun(request) {
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
-  const snapshot = recordWorkingTreeChanges(workspaceRoot, before, request.jobId);
+  const snapshot = recordWorkingTreeChanges(workspaceRoot, before, request.jobId, result.fileChangeList);
   const codexDiffFile = snapshot || readOnly ? null : recordCodexTurnDiff(workspaceRoot, result.turnDiff, request.jobId);
   const diffFile = snapshot?.diffFile ?? codexDiffFile;
   const diffSource = snapshot?.diffFile ? "workingTree" : codexDiffFile ? "codex" : null;
@@ -1167,6 +1207,7 @@ async function executeTaskRun(request) {
       fileChanges,
       diffFile,
       undoFile: snapshot?.undoFile ?? null,
+      undoUnreported: snapshot?.undoUnreported ?? [],
       autoReviews: result.autoReviews,
       questions: result.questions ?? [],
       proposedPlan: Boolean(result.proposedPlan),
@@ -1195,6 +1236,7 @@ async function executeTaskRun(request) {
     diffFile,
     ...(diffSource ? { diffSource } : {}),
     ...(snapshot?.undoFile ? { undoFile: snapshot.undoFile } : {}),
+    ...(snapshot?.undoUnreported?.length > 0 ? { undoUnreported: snapshot.undoUnreported } : {}),
     autoReviews: result.autoReviews ?? [],
     questions: result.questions ?? [],
     ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
@@ -2084,7 +2126,7 @@ async function handleUndo(argv) {
   }
 
   const dryRun = Boolean(options["dry-run"]);
-  const plan = planUndo(manifest);
+  const plan = planUndo(manifest, { all: Boolean(options.all), manifestFile: undoFile });
   const nothingLeft = Object.values(plan).every((entries) => entries.length === 0);
   let outcome = { restored: [], failed: [] };
   let thread = null;
@@ -2097,7 +2139,8 @@ async function handleUndo(argv) {
       thread = await noteUndoInThread(noteCwd, {
         threadId: storedJob.threadId ?? job.threadId ?? null,
         restored: outcome.restored,
-        leftAlone: [...plan.changedSince, ...plan.notRestorable, ...outcome.failed]
+        leftAlone: [...plan.changedSince, ...plan.notRestorable, ...outcome.failed],
+        notReported: plan.notReported
       });
     }
   }
@@ -2109,6 +2152,7 @@ async function handleUndo(argv) {
     ...(dryRun ? { wouldRestore: plan.restore.map(describeUndoChange) } : { restored: outcome.restored.map(describeUndoChange) }),
     alreadyRestored: plan.unchanged.map((entry) => entry.path),
     changedSince: plan.changedSince.map((entry) => entry.path),
+    notReported: plan.notReported.map((entry) => entry.path),
     notRestored: [...plan.notRestorable, ...outcome.failed].map((entry) => ({ path: entry.path, reason: entry.reason })),
     threadNoted: thread?.noted ?? false,
     ...(thread && !thread.noted ? { threadError: thread.detail } : {})
