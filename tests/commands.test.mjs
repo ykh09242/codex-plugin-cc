@@ -426,7 +426,18 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\] \[--review-gate-model <model\|default>\] \[--review-gate-effort <effort\|default>\] \[--review-gate-max-blocks <n>\] \[--windows-sandbox elevated\|unelevated\]'/);
   assert.match(setup, /AskUserQuestion/);
   assert.match(setup, /npm install -g @openai\/codex/);
-  assert.match(setup, /codex-companion\.mjs" setup --json \$ARGUMENTS/);
+  // The text report: it is written for the user, with the models and usage limits the JSON's
+  // presentation rules never asked for, at a quarter of the JSON's size.
+  assert.equal(setup.match(/codex-companion\.mjs" setup \$ARGUMENTS/g)?.length, 2);
+  assert.doesNotMatch(setup, /--json/);
+  assert.match(setup, /Present the final report to the user as the command printed it, with every section and line/);
+  // The install offer goes by two lines of that report: keep them as the command reads them.
+  assert.match(setup, /include a step that starts with `Install Codex with` and its `- npm:` line shows a version number/);
+  const companion = fs.readFileSync(path.join(PLUGIN_ROOT, "scripts", "codex-companion.mjs"), "utf8");
+  assert.match(companion, /nextSteps\.push\("Install Codex with `npm install -g @openai\/codex`\."\)/);
+  assert.match(read("scripts/lib/render.mjs"), /`- npm: \$\{report\.npm\.detail\}`/);
+  // Only the one install it offers runs without asking, not every npm command.
+  assert.match(setup, /^allowed-tools: Bash\(node:\*\), Bash\(npm install -g @openai\/codex\), AskUserQuestion$/m);
   assert.match(readme, /!codex login/);
   assert.match(readme, /offer to install Codex for you/i);
   assert.match(readme, /\/codex:setup --enable-review-gate/);
