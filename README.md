@@ -468,6 +468,8 @@ When a Claude Code session ends (you exit, run `/clear`, or switch to another se
 
 Claude Code gives a session's `SessionEnd` hooks 1.5 seconds in all, and the plugin's cleanup is sized to finish within that. If Codex jobs or processes are still there after you close Claude Code on a slow or busy machine, give the hooks more time by setting `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` (in milliseconds, for example `5000`) in the environment Claude Code starts in.
 
+That cleanup does not run when Claude Code is killed, and it looks only at the folder the session is in when it ends. For those cases the shared Codex runtime looks after itself: about once a minute it checks whether a Claude Code process that used it is still running. Once none is and nothing has been connected to it for a minute, it stops, with Codex and the commands Codex left running in it. A job that is still running goes on to its end first. This needs Claude Code v2.1.214 or later, which tells the commands it runs its process id in `CLAUDE_PID`; a runtime started without it stays until a session ends in its repository, or the machine restarts.
+
 ### Will it use the same Codex config I already have?
 
 Yes. If you already use Codex, the plugin picks up the same [configuration](#common-configurations).

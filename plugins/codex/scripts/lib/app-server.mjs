@@ -139,6 +139,14 @@ export const SETTINGS_CHANGED_NOTIFICATION = "codexCompanion/settingsChanged";
  */
 export const RUNTIME_STOPPED_NOTIFICATION = "codexCompanion/runtimeStopped";
 
+/**
+ * A client tells the shared runtime which Claude Code process its command runs for: Claude Code
+ * names itself to every command and hook it runs in CLAUDE_PID. The runtime stops by itself once
+ * none of the processes it has worked for is left, which is what a session's end would have done
+ * had its hook run there.
+ */
+export const CLAUDE_PROCESS_NOTIFICATION = "codexCompanion/claudeProcess";
+
 // Codex's own guidance for request_user_input puts the recommended option first; this answer lets
 // it go on with that choice and keep it visible, instead of leaving the question blank.
 export const UNANSWERED_QUESTION_REPLY =
@@ -586,6 +594,10 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
       clearTimeout(timer);
     }
     this.notify("initialized", {});
+    const claudePid = Number((this.options.env ?? process.env).CLAUDE_PID);
+    if (Number.isInteger(claudePid) && claudePid > 0) {
+      this.notify(CLAUDE_PROCESS_NOTIFICATION, { pid: claudePid });
+    }
   }
 
   async close() {
@@ -614,6 +626,8 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
+    // Whether the endpoint is the one the repository's record named, or one started just now.
+    let lookedUp = false;
     if (!options.disableBroker) {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
       if (!brokerEndpoint && options.reuseExistingBroker) {
@@ -622,12 +636,27 @@ export class CodexAppServerClient {
       if (!brokerEndpoint && !options.reuseExistingBroker) {
         const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
         brokerEndpoint = brokerSession?.endpoint ?? null;
+        lookedUp = Boolean(brokerEndpoint);
       }
     }
-    const client = brokerEndpoint
-      ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
-      : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
-    return client;
+    const open = (endpoint) =>
+      endpoint ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint: endpoint }) : new SpawnedCodexAppServerClient(cwd, options);
+    const client = open(brokerEndpoint);
+    try {
+      await client.initialize();
+      return client;
+    } catch (error) {
+      // The repository's runtime can stop between the look at its record and the handshake: its
+      // session ended, or it stopped with the last Claude Code process it worked for. Nothing has
+      // been asked of Codex yet, so look once more, which starts a runtime where none answers. A
+      // runtime that took the connection and then said nothing is not asked a second time.
+      if (!lookedUp || error?.code === "ETIMEDOUT") {
+        throw error;
+      }
+      await client.close().catch(() => {});
+    }
+    const again = open((await ensureBrokerSession(cwd, { env: options.env }))?.endpoint ?? null);
+    await again.initialize();
+    return again;
   }
 }

@@ -10,22 +10,28 @@ import { spawn } from "node:child_process";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, initTaskRepo, readFakeState, resolveStateDirFor, waitFor } from "./runtime-helpers.mjs";
-import { CodexAppServerClient, isBrokerBusyError, isCodexOverloadError } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { CLAUDE_PROCESS_NOTIFICATION, CodexAppServerClient, isBrokerBusyError, isCodexOverloadError } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
-import { isBrokerProcess, sendBrokerShutdown, waitForBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import {
+  isBrokerProcess,
+  loadBrokerSession,
+  saveBrokerSession,
+  sendBrokerShutdown,
+  waitForBrokerEndpoint
+} from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
 
 const BROKER_SCRIPT = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
 const BUSY = -32001;
 
-async function startBroker(behavior, extraEnv = {}) {
+async function startBroker(behavior, extraEnv = {}, extraArgs = []) {
   const repo = initTaskRepo();
   const binDir = makeTempDir();
   installFakeCodex(binDir, behavior);
   const env = { ...buildEnv(binDir), ...extraEnv };
   const dir = makeTempDir("cxb-");
   const endpoint = createBrokerEndpoint(dir);
-  const child = spawn(process.execPath, [BROKER_SCRIPT, "serve", "--endpoint", endpoint, "--cwd", repo, "--pid-file", path.join(dir, "broker.pid")], {
+  const child = spawn(process.execPath, [BROKER_SCRIPT, "serve", "--endpoint", endpoint, "--cwd", repo, "--pid-file", path.join(dir, "broker.pid"), ...extraArgs], {
     cwd: repo,
     env,
     stdio: "ignore",
@@ -37,6 +43,7 @@ async function startBroker(behavior, extraEnv = {}) {
     repo,
     binDir,
     endpoint,
+    exited,
     stop: async () => {
       await sendBrokerShutdown(endpoint);
       // The broker answers first, then closes Codex and removes its pid file: let it go by itself.
@@ -51,7 +58,7 @@ async function startBroker(behavior, extraEnv = {}) {
 }
 
 /** A bare JSON-RPC client of the broker: requests resolve with the whole reply, error or not. */
-async function openClient(endpoint) {
+async function openClient(endpoint, { claudePid = null } = {}) {
   const socket = net.createConnection({ path: parseBrokerEndpoint(endpoint).path });
   socket.setEncoding("utf8");
   socket.on("error", () => {});
@@ -113,6 +120,9 @@ async function openClient(endpoint) {
   const initialized = await request("initialize", { clientInfo: { name: "test", title: "test", version: "0" }, capabilities: { experimentalApi: true } });
   assert.ok(initialized.result, JSON.stringify(initialized));
   client.initialized = initialized.result;
+  if (claudePid) {
+    socket.write(`${JSON.stringify({ method: CLAUDE_PROCESS_NOTIFICATION, params: { pid: claudePid } })}\n`);
+  }
   return client;
 }
 
@@ -548,5 +558,101 @@ test("a foreground task that was stopped mid-turn does not leave its Codex turn 
     }
     fs.writeFileSync(releaseFile, "");
     endSession(repo, env, "sess-a");
+  }
+});
+
+/** A process that stands in for a Claude Code process: it does nothing until it is stopped. */
+function startStandIn() {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  return {
+    pid: child.pid,
+    stop: () => {
+      child.kill("SIGKILL");
+      return exited;
+    }
+  };
+}
+
+test("the shared runtime stops by itself once no Claude Code process it worked for is left", async () => {
+  const first = startStandIn();
+  const second = startStandIn();
+  // The command that starts the runtime hands its Claude Code process down in the environment.
+  const broker = await startBroker("review-ok", { CLAUDE_PID: String(first.pid) }, ["--owner-check-ms", "100"]);
+  try {
+    // A command of another Claude Code process says so as it connects.
+    const other = await CodexAppServerClient.connect(broker.repo, {
+      brokerEndpoint: broker.endpoint,
+      env: { ...process.env, CLAUDE_PID: String(second.pid) }
+    });
+    await other.close();
+
+    // Killed, or its session ended in another folder: no hook stopped the runtime for it.
+    await first.stop();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(await waitForBrokerEndpoint(broker.endpoint, 500), "the runtime stopped while a Claude Code process it worked for was there");
+
+    // With none of them left, what is still connected is served to its end: a job's worker stays
+    // connected for as long as the job runs.
+    const worker = await openClient(broker.endpoint, { claudePid: second.pid });
+    await second.stop();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(await worker.startThread(broker.repo));
+
+    worker.socket.destroy();
+    const exitCode = await Promise.race([broker.exited, new Promise((resolve) => setTimeout(() => resolve("still running"), 10000))]);
+    assert.equal(exitCode, 0);
+    assert.equal(await waitForBrokerEndpoint(broker.endpoint, 150), false);
+  } finally {
+    await first.stop();
+    await second.stop();
+    await broker.stop();
+  }
+});
+
+test("a shared runtime that was never told of a Claude Code process stays up", async () => {
+  const broker = await startBroker("review-ok", {}, ["--owner-check-ms", "100"]);
+  try {
+    // A command run by hand, or by a Claude Code that does not name itself yet.
+    const client = await openClient(broker.endpoint);
+    client.socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(await waitForBrokerEndpoint(broker.endpoint, 500));
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a command whose runtime stopped between the look at its record and the handshake looks again", async () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  // A runtime on its way out: it still takes the connection that looks whether it is there, and
+  // it is gone by the time the command says hello.
+  const endpoint = createBrokerEndpoint(makeTempDir("cxb-"));
+  const leaving = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", () => {
+      socket.destroy();
+      leaving.close();
+    });
+  });
+  await new Promise((resolve) => leaving.listen(parseBrokerEndpoint(endpoint).path, resolve));
+  saveBrokerSession(repo, { endpoint, pidFile: null, logFile: null, sessionDir: null, pid: null });
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(repo, { env: buildEnv(binDir) });
+    // Nothing had been asked of Codex yet, so the command started a runtime and goes on there.
+    assert.equal(client.transport, "broker");
+    assert.notEqual(client.endpoint, endpoint);
+    const started = await client.request("thread/start", { cwd: repo });
+    assert.ok(started.thread?.id, JSON.stringify(started));
+  } finally {
+    await client?.close().catch(() => {});
+    leaving.close();
+    const started = loadBrokerSession(repo);
+    if (started?.endpoint && started.endpoint !== endpoint) {
+      await sendBrokerShutdown(started.endpoint);
+    }
   }
 });

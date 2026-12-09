@@ -9,6 +9,7 @@ import { parseArgs } from "./lib/args.mjs";
 import {
   BROKER_BUSY_RPC_CODE,
   BROKER_ERROR_SOURCE,
+  CLAUDE_PROCESS_NOTIFICATION,
   CodexAppServerClient,
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
@@ -16,8 +17,11 @@ import {
   SETTINGS_CHANGED_NOTIFICATION
 } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { isProcessAlive } from "./lib/process.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+// How often the shared runtime looks whether a Claude Code process it has worked for is still there.
+const CLAUDE_PROCESS_CHECK_MS = 60 * 1000;
 // Warnings about the Codex setup as a whole (a deprecated setting, a config problem). Codex sends
 // them once, often when no client is listening, so the broker keeps them and hands them to every
 // client that connects.
@@ -102,7 +106,7 @@ async function main() {
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint"],
+    valueOptions: ["cwd", "pid-file", "endpoint", "owner-check-ms"],
     booleanOptions: ["exit-with-owner"]
   });
 
@@ -126,6 +130,23 @@ async function main() {
   const sockets = new Set();
   const rememberedWarnings = [];
   let lastRequestSocket = null;
+  // The Claude Code processes this runtime has worked for. Claude Code names itself to every
+  // command and hook it runs in CLAUDE_PID: the command that starts the runtime hands it down in
+  // the environment, and every client says it as it connects.
+  const claudeProcesses = new Set();
+  let workedForClaude = false;
+  // When a client last connected or left. One command opens several connections in a row.
+  let lastConnectionAt = Date.now();
+
+  function noteClaudeProcess(value) {
+    const pid = Number(value);
+    if (Number.isInteger(pid) && pid > 0) {
+      claudeProcesses.add(pid);
+      workedForClaude = true;
+    }
+  }
+
+  noteClaudeProcess(process.env.CLAUDE_PID);
 
   function rememberWarning(message) {
     if (!isSessionWarning(message)) {
@@ -307,6 +328,11 @@ async function main() {
   let shuttingDown = false;
   async function shutdown(server) {
     shuttingDown = true;
+    // Stop listening first. A command that comes from here on finds no runtime and starts one,
+    // in place of being taken in by one that is on its way out and cannot serve it.
+    const listenerClosed = new Promise((resolve) => {
+      server.close(() => resolve());
+    });
     for (const socket of sockets) {
       socket.end();
     }
@@ -314,7 +340,7 @@ async function main() {
     // A client that never closes its end would hold the broker open forever.
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, 2000);
-      server.close(() => {
+      void listenerClosed.then(() => {
         clearTimeout(timer);
         resolve();
       });
@@ -334,7 +360,13 @@ async function main() {
   appClient.setNotificationHandler(routeNotification);
 
   const server = net.createServer((socket) => {
+    if (shuttingDown) {
+      // Taken by the system just before the runtime stopped listening: its command looks again.
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
+    lastConnectionAt = Date.now();
     socket.setEncoding("utf8");
     let buffer = "";
 
@@ -387,6 +419,11 @@ async function main() {
         }
 
         if (message.method === "initialized" && message.id === undefined) {
+          continue;
+        }
+
+        if (message.method === CLAUDE_PROCESS_NOTIFICATION && message.id === undefined) {
+          noteClaudeProcess(message.params?.pid);
           continue;
         }
 
@@ -501,6 +538,7 @@ async function main() {
 
     socket.on("close", () => {
       sockets.delete(socket);
+      lastConnectionAt = Date.now();
       clearSocketOwnership(socket);
     });
 
@@ -539,6 +577,29 @@ async function main() {
     process.stdin.on("close", stopWithOwner);
     process.stdin.on("error", stopWithOwner);
     process.stdin.resume();
+  } else {
+    // The repository's shared runtime. Only a session's end stops it, and only the end of a
+    // session whose hook ran in this folder: a Claude Code that was killed, or that ended its
+    // session in another folder, left the runtime running (this process, Codex and what Codex
+    // started) until the machine restarted. So the runtime also looks at who it has worked for.
+    // Once none of those Claude Code processes is left and nothing has been connected for the
+    // time between two looks, it stops, as the session's end would have stopped it. A job's
+    // worker stays connected while it runs, so a job that is under way is finished first. A
+    // runtime that was never told of a Claude Code process (a command run by hand, an older
+    // Claude Code) stays, as before.
+    const checkMs = Number(options["owner-check-ms"]) > 0 ? Number(options["owner-check-ms"]) : CLAUDE_PROCESS_CHECK_MS;
+    setInterval(() => {
+      for (const pid of claudeProcesses) {
+        if (!isProcessAlive(pid)) {
+          claudeProcesses.delete(pid);
+        }
+      }
+      if (shuttingDown || !workedForClaude || claudeProcesses.size > 0 || sockets.size > 0 || Date.now() - lastConnectionAt < checkMs) {
+        return;
+      }
+      process.stderr.write("No Claude Code process that used this runtime is left; stopping.\n");
+      void shutdown(server).then(() => process.exit(0));
+    }, checkMs).unref();
   }
 
   process.on("SIGTERM", async () => {
