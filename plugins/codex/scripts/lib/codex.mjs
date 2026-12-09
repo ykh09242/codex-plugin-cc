@@ -65,15 +65,15 @@ import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
 import {
-  BROKER_BUSY_RPC_CODE,
   BROKER_ENDPOINT_ENV,
   CODEX_QUESTIONS_NOTIFICATION,
   CodexAppServerClient,
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
-  SETTINGS_CHANGED_NOTIFICATION
+  SETTINGS_CHANGED_NOTIFICATION,
+  isBrokerBusyError
 } from "./app-server.mjs";
-import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { loadBrokerSession, startOwnedBroker } from "./broker-lifecycle.mjs";
 import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
 
@@ -1233,8 +1233,17 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   }
 }
 
-async function withAppServer(cwd, fn) {
+/**
+ * Runs `fn` with a client of the repository's shared runtime, or of a Codex of its own when the
+ * shared one cannot be reached or is taken by another client's turn. `fn` runs again from its
+ * start in that case, so it only happens before Codex has accepted a turn from it: after that the
+ * run exists in the shared runtime, and starting it again elsewhere would do the work twice.
+ * With `ownRuntimeWhenBusy`, the Codex of its own is served by a broker of its own, so the run
+ * can be reached while it goes (asked, steered, stopped) like one in the shared runtime.
+ */
+async function withAppServer(cwd, fn, options = {}) {
   let client = null;
+  let busy = false;
   try {
     client = await CodexAppServerClient.connect(cwd);
     const result = await fn(client);
@@ -1242,10 +1251,10 @@ async function withAppServer(cwd, fn) {
     return result;
   } catch (error) {
     const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
+    busy = client?.transport === "broker" && isBrokerBusyError(error);
     const shouldRetryDirect =
-      (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
-      (brokerRequested &&
-        (error?.code === "ENOENT" || error?.code === "ECONNREFUSED" || error?.code === "ETIMEDOUT"));
+      !client?.turnAccepted &&
+      (busy || (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED" || error?.code === "ETIMEDOUT")));
 
     if (client) {
       await client.close().catch(() => {});
@@ -1255,13 +1264,28 @@ async function withAppServer(cwd, fn) {
     if (!shouldRetryDirect) {
       throw error;
     }
+  }
 
-    const directClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+  const owned = busy && options.ownRuntimeWhenBusy ? await startOwnedBroker(cwd).catch(() => null) : null;
+  if (owned) {
+    let ownedClient = null;
     try {
-      return await fn(directClient);
+      ownedClient = await CodexAppServerClient.connect(cwd, { brokerEndpoint: owned.endpoint }).catch(() => null);
+      if (ownedClient) {
+        ownedClient.ownedRuntime = true;
+        return await fn(ownedClient);
+      }
     } finally {
-      await directClient.close();
+      await ownedClient?.close().catch(() => {});
+      await owned.stop().catch(() => {});
     }
+  }
+
+  const directClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+  try {
+    return await fn(directClient);
+  } finally {
+    await directClient.close();
   }
 }
 
@@ -2228,6 +2252,18 @@ export async function readCodexModelCatalog(cwd) {
  * starts turns on its own (a goal's next turn, a queued follow-up). Null when none is running or
  * Codex cannot say.
  */
+/**
+ * Connects to the runtime a running job's turn is in: its own (`endpoint`, recorded with the job
+ * when the shared runtime was taken as it started) or the repository's shared one.
+ */
+function connectToJobRuntime(cwd, endpoint) {
+  return CodexAppServerClient.connect(cwd, endpoint ? { brokerEndpoint: endpoint } : { reuseExistingBroker: true });
+}
+
+function hasJobRuntime(cwd, endpoint) {
+  return Boolean(endpoint || process.env[BROKER_ENDPOINT_ENV] || loadBrokerSession(cwd)?.endpoint);
+}
+
 async function readRunningTurnId(client, threadId) {
   try {
     const response = await client.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
@@ -2250,7 +2286,7 @@ async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKE
     try {
       return await client.request(method, params);
     } catch (error) {
-      if (client.transport !== "broker" || error?.rpcCode !== BROKER_BUSY_RPC_CODE || Date.now() >= deadline) {
+      if (client.transport !== "broker" || !isBrokerBusyError(error) || Date.now() >= deadline) {
         throw error;
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -2268,7 +2304,7 @@ async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKE
 const SESSION_END_RETRY = { timeoutMs: 1000 };
 
 export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
-  const targets = (jobs ?? []).filter((job) => job?.threadId);
+  const targets = (jobs ?? []).filter((job) => job?.threadId || job?.keptProcessThreads?.length > 0);
   if (!endpoint || targets.length === 0) {
     return;
   }
@@ -2276,15 +2312,21 @@ export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
   try {
     client = await CodexAppServerClient.connect(cwd, { brokerEndpoint: endpoint });
     for (const job of targets) {
-      const threadId = job.threadId;
-      if (job.goal) {
-        await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
+      const threadId = job.threadId ?? null;
+      const active = job.status === "queued" || job.status === "running";
+      if (threadId && active) {
+        if (job.goal) {
+          await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
+        }
+        const turnId = (await readRunningTurnId(client, threadId)) ?? job.turnId ?? null;
+        if (turnId) {
+          await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId }, SESSION_END_RETRY).catch(() => {});
+        }
       }
-      const turnId = (await readRunningTurnId(client, threadId)) ?? job.turnId ?? null;
-      if (turnId) {
-        await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId }, SESSION_END_RETRY).catch(() => {});
+      // Its own thread, and the threads (its subagents' too) a finished --keep-processes job left commands running in.
+      for (const id of new Set([...(active && threadId ? [threadId] : []), ...(job.keptProcessThreads ?? [])])) {
+        await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId: id }, SESSION_END_RETRY).catch(() => {});
       }
-      await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId }, SESSION_END_RETRY).catch(() => {});
     }
   } catch {
     // The runtime is gone or refuses: nothing of these jobs runs there then.
@@ -2293,7 +2335,7 @@ export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false, stopBackground = false }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false, stopBackground = false, endpoint = null }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -2315,7 +2357,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await connectToJobRuntime(cwd, endpoint);
     if (pauseGoal) {
       // Otherwise Codex would start the goal's next turn as soon as this one stops.
       await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
@@ -2325,7 +2367,8 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
     // The commands the job started in the background would otherwise keep running in the shared
     // runtime until the session ends.
     const backgroundStopped =
-      stopBackground && client.transport === "broker"
+      // A runtime of the job's own takes its processes down as the job's worker stops.
+      stopBackground && client.transport === "broker" && !endpoint
         ? await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId }).then(
             () => true,
             () => false
@@ -2335,7 +2378,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       attempted: true,
       interrupted: true,
       backgroundStopped,
-      transport: client.transport,
+      transport: endpoint ? "owned" : client.transport,
       detail: `Interrupted ${runningTurnId} on ${threadId}.`
     };
   } catch (error) {
@@ -2359,17 +2402,17 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
  * Queues a message on a running job's thread (`thread/queue/add`): Codex starts a new turn with it
  * once the current turn ends, and the job, told by the shared broker, waits for that turn too.
  */
-export async function queueAppServerFollowUp(cwd, { threadId, message }) {
+export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint = null }) {
   if (!threadId) {
     return { sent: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
-  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+  if (!hasJobRuntime(cwd, endpoint)) {
     return { sent: false, detail: "no shared Codex runtime is running for this repository, so the job's thread cannot be reached" };
   }
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await connectToJobRuntime(cwd, endpoint);
     const response = await client.request("thread/queue/add", {
       threadId,
       clientUserMessageId: crypto.randomUUID(),
@@ -2377,7 +2420,7 @@ export async function queueAppServerFollowUp(cwd, { threadId, message }) {
     });
     return { sent: true, detail: null, queuedId: response?.queuedSubmission?.id ?? null };
   } catch (error) {
-    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+    if (isBrokerBusyError(error)) {
       return {
         sent: false,
         detail:
@@ -2409,17 +2452,17 @@ function queuedSubmissionText(submission) {
  *   as a turn of its own when the thread is idle (`thread/queue/start` refuses while a turn runs).
  * Returns `{ ok, detail, queued: [{ id, text }], dropped, edited, sent }`.
  */
-export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit = null, sendNow = null }) {
+export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit = null, sendNow = null, endpoint = null }) {
   if (!threadId) {
     return { ok: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
-  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+  if (!hasJobRuntime(cwd, endpoint)) {
     return { ok: false, detail: "no shared Codex runtime is running for this repository, so the job's thread cannot be reached" };
   }
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await connectToJobRuntime(cwd, endpoint);
     const inputs = new Map();
     const list = async () =>
       (await listAllPages(client, "thread/queue/list", { threadId })).map((submission) => {
@@ -2480,7 +2523,7 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
     }
     return { ok: true, detail: null, queued, dropped, edited, sent };
   } catch (error) {
-    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+    if (isBrokerBusyError(error)) {
       return {
         ok: false,
         detail:
@@ -2574,7 +2617,7 @@ export async function noteUndoInThread(cwd, { threadId, restored, leftAlone = []
  * first. Returns `{ answered, text, turnId, detail }`; text is null when Codex tried to use a tool
  * instead of answering.
  */
-export async function askAppServerThread(cwd, { threadId, question, running }) {
+export async function askAppServerThread(cwd, { threadId, question, running, endpoint = null }) {
   if (!threadId) {
     return { answered: false, text: null, turnId: null, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
@@ -2606,7 +2649,7 @@ export async function askAppServerThread(cwd, { threadId, question, running }) {
   }
 
   // A running job's thread lives in the shared runtime of the repository that started it.
-  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+  if (!hasJobRuntime(cwd, endpoint)) {
     return {
       answered: false,
       text: null,
@@ -2616,10 +2659,10 @@ export async function askAppServerThread(cwd, { threadId, question, running }) {
   }
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await connectToJobRuntime(cwd, endpoint);
     return await ask(client, { load: false });
   } catch (error) {
-    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+    if (isBrokerBusyError(error)) {
       return {
         answered: false,
         text: null,
@@ -2634,22 +2677,22 @@ export async function askAppServerThread(cwd, { threadId, question, running }) {
   }
 }
 
-export async function steerAppServerTurn(cwd, { threadId, turnId, message }) {
+export async function steerAppServerTurn(cwd, { threadId, turnId, message, endpoint = null }) {
   if (!threadId || !turnId) {
     return { sent: false, detail: "the job has not started its Codex turn yet; try again in a moment" };
   }
-  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+  if (!hasJobRuntime(cwd, endpoint)) {
     return { sent: false, detail: "no shared Codex runtime is running for this repository, so the job's turn cannot be reached" };
   }
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await connectToJobRuntime(cwd, endpoint);
     const runningTurnId = (await readRunningTurnId(client, threadId)) ?? turnId;
     await client.request("turn/steer", { threadId, expectedTurnId: runningTurnId, input: buildTurnInput(message) });
     return { sent: true, detail: null };
   } catch (error) {
-    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+    if (isBrokerBusyError(error)) {
       return {
         sent: false,
         detail:
@@ -2682,17 +2725,17 @@ function describeTurnSettingsRefusal(error) {
  * when it asks for a model, effort or speed Codex does not offer. Returns
  * `{ changed, detail, speed, warnings, runningTurn: { applied, detail } }`.
  */
-export async function changeAppServerSettings(cwd, { threadId, model = null, effort = null, speed = null, currentModel = null }) {
+export async function changeAppServerSettings(cwd, { threadId, model = null, effort = null, speed = null, currentModel = null, endpoint = null }) {
   if (!threadId) {
     return { changed: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
-  if (!process.env[BROKER_ENDPOINT_ENV] && !loadBrokerSession(cwd)?.endpoint) {
+  if (!hasJobRuntime(cwd, endpoint)) {
     return { changed: false, detail: "no shared Codex runtime is running for this repository, so the job's thread cannot be reached" };
   }
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await connectToJobRuntime(cwd, endpoint);
     let check;
     try {
       check = await checkModelRequestWithClient(client, cwd, { model, effort, speed, fallbackModel: model ?? currentModel });
@@ -2732,7 +2775,7 @@ export async function changeAppServerSettings(cwd, { threadId, model = null, eff
     if (error?.requestError) {
       throw error;
     }
-    if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+    if (isBrokerBusyError(error)) {
       return {
         changed: false,
         detail:
@@ -2867,42 +2910,89 @@ function describeBackgroundTerminal(entry) {
  * `{ stopped, running }` lists, or null when Codex cannot list them (an older Codex or runtime).
  */
 async function settleBackgroundTerminals(client, threadIds, { keep = false } = {}) {
-  if (client.transport !== "broker") {
+  // A runtime started for this run alone stops with it, and what it runs with it.
+  if (client.transport !== "broker" || client.ownedRuntime) {
     return null;
   }
-  const found = [];
+  // By now the next run's turn may be streaming in the shared runtime, and its requests can hold
+  // the runtime for a moment: wait that out instead of taking a refusal for "nothing running".
+  let found;
   try {
-    for (const threadId of threadIds) {
-      let cursor = null;
-      for (let page = 0; page < 5; page += 1) {
-        const response = await client.request("thread/backgroundTerminals/list", { threadId, ...(cursor ? { cursor } : {}) });
-        const entries = (response?.data ?? []).map(describeBackgroundTerminal);
-        if (entries.length > 0) {
-          found.push({ threadId, entries });
-        }
-        cursor = response?.nextCursor ?? null;
-        if (!cursor) {
-          break;
-        }
-      }
-    }
+    found = await listBackgroundTerminals(client, threadIds);
   } catch {
     return null;
   }
   if (keep || found.length === 0) {
-    return { stopped: [], running: found.flatMap((entry) => entry.entries) };
+    return { stopped: [], running: found.flatMap((entry) => entry.entries), keptThreadIds: keep ? found.map((entry) => entry.threadId) : [] };
   }
   const stopped = [];
   const running = [];
   for (const { threadId, entries } of found) {
     try {
-      await client.request("thread/backgroundTerminals/clean", { threadId });
+      await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId });
       stopped.push(...entries);
     } catch {
       running.push(...entries);
     }
   }
-  return { stopped, running };
+  return { stopped, running, keptThreadIds: [] };
+}
+
+/** The background commands each of the threads still runs, as `[{ threadId, entries }]`; threads with none are left out. */
+async function listBackgroundTerminals(client, threadIds, retry = undefined) {
+  const found = [];
+  for (const threadId of threadIds) {
+    let cursor = null;
+    for (let page = 0; page < 5; page += 1) {
+      const response = await requestWhenBrokerFree(client, "thread/backgroundTerminals/list", { threadId, ...(cursor ? { cursor } : {}) }, retry);
+      const entries = (response?.data ?? []).map(describeBackgroundTerminal);
+      if (entries.length > 0) {
+        found.push({ threadId, entries });
+      }
+      cursor = response?.nextCursor ?? null;
+      if (!cursor) {
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * Which of the given threads still run background commands in the shared runtime at `endpoint`:
+ * the ones a finished `--keep-processes` job left there. Returns the thread ids, an empty list
+ * when the runtime is gone, or null when it could not say (the caller then assumes they all do).
+ */
+export async function findThreadsWithBackgroundProcesses(cwd, endpoint, threadIds) {
+  const unique = [...new Set((threadIds ?? []).filter(Boolean))];
+  if (!endpoint || unique.length === 0) {
+    return [];
+  }
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint: endpoint, connectTimeoutMs: 1000 });
+  } catch {
+    return [];
+  }
+  try {
+    const running = [];
+    for (const threadId of unique) {
+      try {
+        const found = await listBackgroundTerminals(client, [threadId], SESSION_END_RETRY);
+        if (found.length > 0) {
+          running.push(threadId);
+        }
+      } catch (error) {
+        if (isBrokerBusyError(error) || client.exitResolved) {
+          return null;
+        }
+        // Codex no longer knows the thread: nothing of it runs there.
+      }
+    }
+    return running;
+  } finally {
+    await client.close().catch(() => {});
+  }
 }
 
 /**
@@ -2961,6 +3051,12 @@ export async function runAppServerTurn(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    if (client.ownedRuntime) {
+      // Recorded with the job, so /codex:ask, /codex:steer and /codex:cancel reach its turn here.
+      emitProgress(options.onProgress, "The shared Codex runtime is busy with another job; this one runs in a runtime of its own.", null, {
+        runtimeEndpoint: client.endpoint
+      });
+    }
     const modelCheck = await checkModelRequestWithClient(client, cwd, { model: options.model, effort: options.effort, speed: options.speed });
     for (const warning of modelCheck.warnings) {
       emitProgress(options.onProgress, `Warning: ${warning}`);
@@ -3038,6 +3134,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       model,
       effort
     });
+    let acceptedGoal = null;
     const turnState = await captureTurn(
       client,
       threadId,
@@ -3059,13 +3156,14 @@ export async function runAppServerTurn(cwd, options = {}) {
           outputSchema: options.outputSchema ?? null
         });
         if (goal) {
-          await client.request("thread/goal/set", {
+          const goalSet = await client.request("thread/goal/set", {
             threadId,
             objective: prompt,
             status: "active",
             ...(goal.tokenBudget ? { tokenBudget: goal.tokenBudget } : {}),
             origin: "user"
           });
+          acceptedGoal = goalSet?.goal ?? { objective: prompt, status: "active", tokenBudget: goal.tokenBudget ?? null };
           emitProgress(
             options.onProgress,
             `Goal set${goal.tokenBudget ? ` with a budget of ${goal.tokenBudget} tokens` : ""}.`,
@@ -3075,7 +3173,18 @@ export async function runAppServerTurn(cwd, options = {}) {
         }
         return response;
       },
-      { onProgress: options.onProgress, goalMode: Boolean(goal) }
+      {
+        onProgress: options.onProgress,
+        goalMode: Boolean(goal),
+        // The first turn can end before Codex's notice that the goal is active is read (a short
+        // turn, or a goal Codex took a moment to accept): what happened meanwhile is read only
+        // after this, so that turn's end is seen as the goal's first turn, not as the run's end.
+        onResponse: (_response, state) => {
+          if (acceptedGoal) {
+            recordGoal(state, acceptedGoal);
+          }
+        }
+      }
     );
     if (goal) {
       try {
@@ -3087,9 +3196,10 @@ export async function runAppServerTurn(cwd, options = {}) {
         // The last goal update is enough.
       }
     }
-    const backgroundProcesses = await settleBackgroundTerminals(client, [...turnState.threadIds], {
+    const settled = await settleBackgroundTerminals(client, [...turnState.threadIds], {
       keep: Boolean(options.keepProcesses)
     });
+    const backgroundProcesses = settled ? { stopped: settled.stopped, running: settled.running } : null;
     if (backgroundProcesses?.stopped.length) {
       emitProgress(
         options.onProgress,
@@ -3109,6 +3219,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       questions: turnState.questions,
       proposedPlan: turnState.proposedPlan,
       backgroundProcesses,
+      // The threads whose commands --keep-processes left running in the shared runtime.
+      keptProcessThreads: settled?.keptThreadIds ?? [],
       goal: turnState.goal,
       goalTurns: turnState.goalMode ? turnState.goalTurnCount : null,
       followUpTurns: turnState.followUpTurns,
@@ -3126,7 +3238,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       turnDiff: joinTurnDiffs(turnState.turnDiffs),
       commandExecutions: turnState.commandExecutions
     };
-  });
+  }, { ownRuntimeWhenBusy: true });
 }
 
 /**
@@ -3174,7 +3286,7 @@ async function requestForEachThread(cwd, threadIds, method) {
           outcome.done.push(threadId);
         } catch (error) {
           pending.push(threadId);
-          if (error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+          if (isBrokerBusyError(error)) {
             pending.push(...unique.slice(index + 1));
             break;
           }

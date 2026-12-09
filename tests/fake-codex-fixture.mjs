@@ -16,6 +16,7 @@ const readline = require("node:readline");
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
 	const interruptibleTurns = new Map();
+let overloadedOnce = false;
 	// Threads this app-server process has open: Codex adds to a thread's history only once it is loaded.
 	const loadedThreads = new Set();
 
@@ -251,7 +252,11 @@ function sendGoalUpdate(threadId, turnId) {
   send({ method: "thread/goal/updated", params: { threadId, turnId, goal: goals.get(threadId) } });
 }
 
+// How far each thread's goal script has run.
+const goalTurnIndex = new Map();
+
 function runGoalTurn(threadId, turnId, index) {
+  goalTurnIndex.set(threadId, index);
   const startState = loadState();
   const startThread = startState.threads.find((candidate) => candidate.id === threadId);
   if (startThread) {
@@ -547,6 +552,16 @@ rl.on("line", (line) => {
     return;
   }
 
+  // Codex turns a request away unread when its input queue is full, with the code the plugin's
+  // broker also uses for "busy".
+  if (message.id !== undefined && process.env.FAKE_CODEX_OVERLOAD_ONCE === message.method && !overloadedOnce) {
+    overloadedOnce = true;
+    state.overloads = (state.overloads || 0) + 1;
+    saveState(state);
+    send({ id: message.id, error: { code: -32001, message: "Server overloaded; retry later." } });
+    return;
+  }
+
   try {
     switch (message.method) {
       case "initialize":
@@ -813,6 +828,9 @@ rl.on("line", (line) => {
           throw new Error("thread/sample requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
+        if (!loadedThreads.has(message.params.threadId)) {
+          throw new Error("thread not loaded: " + message.params.threadId);
+        }
         if (message.params.expectedTurnId !== thread.lastTurnId) {
           throw new Error("expected turn " + message.params.expectedTurnId + " is not the latest turn");
         }
@@ -1081,6 +1099,7 @@ rl.on("line", (line) => {
 
 	      case "turn/start": {
 	        const thread = ensureThread(state, message.params.threadId);
+        state.turnStartCount = (state.turnStartCount || 0) + 1;
 	        const prompt = (message.params.input || [])
           .filter((item) => item.type === "text")
           .map((item) => item.text)
@@ -1116,6 +1135,12 @@ rl.on("line", (line) => {
 	          prompt
 	        };
 	        saveState(state);
+        if (prompt.includes("answer the start late")) {
+          // The start request is answered after its client may have left; the turn then runs until interrupted.
+          interruptibleTurns.set(turnId, { threadId: thread.id, timer: null });
+          setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId) } }), 300);
+          break;
+        }
         if (BEHAVIOR === "missing-turn-id-with-early-event") {
           // Simulate a notification sent before the turn/start response.
           send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
@@ -1326,7 +1351,7 @@ rl.on("line", (line) => {
             }
             send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
           }, 60);
-        } else if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "interruptible-long-task") {
+        } else if ((BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "interruptible-long-task") && !prompt.includes("and finish at once")) {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const timer = setTimeout(() => {
 	            if (!interruptibleTurns.has(turnId)) {
@@ -1546,6 +1571,15 @@ rl.on("line", (line) => {
 	        saveState(state);
 	        send({ id: message.id, result: { goal } });
 	        sendGoalUpdate(message.params.threadId, null);
+	        // Like Codex, an active goal set on an idle thread starts the next turn itself.
+	        if (
+	          GOAL_SCRIPTS[BEHAVIOR] &&
+	          goal.status === "active" &&
+	          goalTurnIndex.has(message.params.threadId) &&
+	          ![...interruptibleTurns.values()].some((turn) => turn.threadId === message.params.threadId)
+	        ) {
+	          runGoalTurn(message.params.threadId, nextTurnId(state), goalTurnIndex.get(message.params.threadId) + 1);
+	        }
 	        break;
 	      }
 
@@ -1571,6 +1605,7 @@ rl.on("line", (line) => {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
+        state.interrupts = (state.interrupts || []).concat([state.lastInterrupt]);
 	        saveState(state);
 	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {

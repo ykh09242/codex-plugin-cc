@@ -21,6 +21,34 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
+/** Marks an error as the broker's own (`error.data.source`), not one it passes on from Codex. */
+export const BROKER_ERROR_SOURCE = "codex-companion-broker";
+const BROKER_BUSY_MESSAGE = "Shared Codex broker is busy.";
+
+/**
+ * Whether the shared broker refused a request because another client's request or turn holds it.
+ * Codex answers with the same code when its own input queue is full ("Server overloaded; retry
+ * later."), which the broker passes on: that one is retried where it was sent, never taken as a
+ * reason to run somewhere else. A broker of an older plugin version does not name its source, so
+ * its message is matched instead.
+ */
+export function isBrokerBusyError(error) {
+  if (error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
+    return false;
+  }
+  const detail = error.data?.data ?? null;
+  return detail?.source === BROKER_ERROR_SOURCE ? detail.reason === "busy" : error.data?.message === BROKER_BUSY_MESSAGE;
+}
+
+/** Codex turned the request away unread because its input queue was full: it can be sent again. */
+export function isCodexOverloadError(error) {
+  return error?.rpcCode === BROKER_BUSY_RPC_CODE && !isBrokerBusyError(error);
+}
+
+// How long to wait before sending an overloaded Codex the same request again.
+const OVERLOAD_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000];
+// Requests that start a turn: once Codex accepts one, the run exists there and must not be started again elsewhere.
+const TURN_STARTING_METHODS = new Set(["turn/start", "review/start"]);
 
 /** @type {ClientInfo} */
 const DEFAULT_CLIENT_INFO = {
@@ -188,6 +216,12 @@ class AppServerClientBase {
     this.notificationHandler = null;
     this.lineBuffer = "";
     this.transport = "unknown";
+    /** Whether Codex accepted a turn this client asked it to start. */
+    this.turnAccepted = false;
+    /** Whether this client sends a request again when Codex answers that it is overloaded. */
+    this.retriesOverload = false;
+    /** Whether this client talks to a runtime started for its job alone. */
+    this.ownedRuntime = false;
     /** @type {string[]} */
     this.warnings = [];
     /** @type {string[]} */
@@ -213,7 +247,26 @@ class AppServerClientBase {
    * @param {import("./app-server-protocol").AppServerRequestParams<M>} params
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
-  request(method, params) {
+  async request(method, params) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const result = await this.requestOnce(method, params);
+        if (TURN_STARTING_METHODS.has(method)) {
+          this.turnAccepted = true;
+        }
+        return result;
+      } catch (error) {
+        // The client that talks to Codex itself sends the request again; one behind the shared
+        // broker leaves that to the broker, which is that client.
+        if (!this.retriesOverload || !isCodexOverloadError(error) || attempt >= OVERLOAD_RETRY_DELAYS_MS.length || this.closed) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, OVERLOAD_RETRY_DELAYS_MS[attempt]));
+      }
+    }
+  }
+
+  requestOnce(method, params) {
     if (this.closed) {
       throw new Error("codex app-server client is closed.");
     }
@@ -348,6 +401,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   constructor(cwd, options = {}) {
     super(cwd, options);
     this.transport = "direct";
+    this.retriesOverload = true;
   }
 
   async initialize() {
@@ -460,6 +514,10 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 }
 
+// Connecting and the broker's own answer to `initialize` take milliseconds; the rest is room for
+// a machine under load.
+const BROKER_HANDSHAKE_TIMEOUT_MS = 5000;
+
 class BrokerCodexAppServerClient extends AppServerClientBase {
   constructor(cwd, options = {}) {
     super(cwd, options);
@@ -478,41 +536,50 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    await new Promise((resolve, reject) => {
-      const target = parseBrokerEndpoint(this.endpoint);
-      this.socket = net.createConnection({ path: target.path });
-      this.socket.setEncoding("utf8");
-      const timeoutMs = this.options.connectTimeoutMs ?? 2000;
-      const timer = setTimeout(() => {
+    // One deadline for the whole handshake: a broker that takes the connection and then never
+    // answers `initialize` (hung, or stopped mid-start) would otherwise hold the command for good.
+    const timeoutMs = this.options.connectTimeoutMs ?? BROKER_HANDSHAKE_TIMEOUT_MS;
+    let timer = null;
+    const deadline = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
         const error = Object.assign(new Error("Timed out connecting to the Codex app-server broker."), {
           code: "ETIMEDOUT"
         });
-        this.socket.destroy();
+        this.socket?.destroy();
         reject(error);
       }, timeoutMs);
-      this.socket.on("connect", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      this.socket.on("data", (chunk) => {
-        this.handleChunk(chunk);
-      });
-      this.socket.on("error", (error) => {
-        clearTimeout(timer);
-        if (!this.exitResolved) {
-          reject(error);
-        }
-        this.handleExit(error);
-      });
-      this.socket.on("close", () => {
-        this.handleExit(this.exitError);
-      });
     });
-
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
+    const handshake = (async () => {
+      await new Promise((resolve, reject) => {
+        const target = parseBrokerEndpoint(this.endpoint);
+        this.socket = net.createConnection({ path: target.path });
+        this.socket.setEncoding("utf8");
+        this.socket.on("connect", resolve);
+        this.socket.on("data", (chunk) => {
+          this.handleChunk(chunk);
+        });
+        this.socket.on("error", (error) => {
+          if (!this.exitResolved) {
+            reject(error);
+          }
+          this.handleExit(error);
+        });
+        this.socket.on("close", () => {
+          this.handleExit(this.exitError);
+        });
+      });
+      await this.request("initialize", {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+      });
+    })();
+    // Whichever loses the race still settles; its outcome is already reported by the other.
+    handshake.catch(() => {});
+    try {
+      await Promise.race([handshake, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
     this.notify("initialized", {});
   }
 

@@ -1255,6 +1255,7 @@ async function executeTaskRun(request) {
     threadId: result.threadId,
     turnId: result.turnId,
     ...runtimeFields(result),
+    keptProcessThreads: result.keptProcessThreads ?? [],
     payload,
     rendered,
     errorMessage,
@@ -1941,7 +1942,13 @@ async function handleCancel(argv) {
     workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
   const pauseGoal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
   const interruptSentAt = Date.now();
-  const interrupt = await interruptAppServerTurn(interruptCwd, { threadId, turnId, pauseGoal, stopBackground: true });
+  const interrupt = await interruptAppServerTurn(interruptCwd, {
+    threadId,
+    turnId,
+    pauseGoal,
+    stopBackground: true,
+    endpoint: jobRuntimeEndpoint(job, existing)
+  });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -1953,7 +1960,8 @@ async function handleCancel(argv) {
 
   // A worker whose Codex runs in the shared broker may have started that broker, which other
   // jobs and commands still use: on Windows, end the worker without the processes below it.
-  const sharedRuntime = interrupt.transport === "broker" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
+  const sharedRuntime =
+    interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
   terminateProcessTree(job.pid ?? Number.NaN, { tree: !sharedRuntime });
   await waitForProcessExit(job.pid ?? Number.NaN);
 
@@ -2052,6 +2060,14 @@ async function handleCancel(argv) {
   outputCommandResult(payload, renderCancelReport(nextJob, { backgroundStopped: Boolean(interrupt.backgroundStopped) }), options.json);
 }
 
+/**
+ * The runtime a running job's turn is in when it is not the repository's shared one: a job that
+ * started while the shared runtime was taken runs in a runtime of its own, and says where.
+ */
+function jobRuntimeEndpoint(job, stored) {
+  return stored?.runtimeEndpoint ?? job?.runtimeEndpoint ?? null;
+}
+
 /** Waits a moment for a process that was just told to stop, so nothing it still writes comes after what is read next. */
 async function waitForProcessExit(pid, timeoutMs = 2000) {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
@@ -2085,7 +2101,12 @@ async function handleAsk(argv) {
   const running = isActiveJobStatus(job.status);
   // The job's Codex runs in the broker of the repository that started it.
   const askCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
-  const answer = await askAppServerThread(askCwd, { threadId, question, running });
+  const answer = await askAppServerThread(askCwd, {
+    threadId,
+    question,
+    running,
+    endpoint: running ? jobRuntimeEndpoint(job, existing) : null
+  });
   if (!answer.answered) {
     throw new Error(`Could not ask ${job.id}: ${answer.detail}`);
   }
@@ -2213,8 +2234,10 @@ async function handleSteer(argv) {
   const turnId = existing.turnId ?? job.turnId ?? null;
   const goal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
 
-  // The job's Codex runs in the broker of the repository that started it.
+  // The job's Codex runs in the broker of the repository that started it, or in a runtime of the
+  // job's own when that broker was taken as it started.
   const steerCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
+  const endpoint = jobRuntimeEndpoint(job, existing);
   if (queue && goal) {
     throw new Error(`Job ${job.id} is working toward a goal, which starts its own turns; steer it without --queue.`);
   }
@@ -2224,7 +2247,8 @@ async function handleSteer(argv) {
       threadId,
       drop: unqueue,
       edit: editTarget !== null ? { target: editTarget, message } : null,
-      sendNow
+      sendNow,
+      endpoint
     });
     if (!outcome.ok) {
       const action = unqueue !== null ? "remove" : editTarget !== null ? "edit" : sendNow !== null ? "send" : "list";
@@ -2263,7 +2287,8 @@ async function handleSteer(argv) {
       model,
       effort,
       speed,
-      currentModel: existing.model ?? job.model ?? null
+      currentModel: existing.model ?? job.model ?? null,
+      endpoint
     });
     if (!change.changed) {
       throw new Error(`Could not change the settings of ${job.id}: ${change.detail}`);
@@ -2282,8 +2307,8 @@ async function handleSteer(argv) {
     // --queue waits for the current turn to end and has Codex start a new one with the message;
     // without it, Codex reads the message at its next step in the turn that is running.
     const steer = queue
-      ? await queueAppServerFollowUp(steerCwd, { threadId, message })
-      : await steerAppServerTurn(steerCwd, { threadId, turnId, message });
+      ? await queueAppServerFollowUp(steerCwd, { threadId, message, endpoint })
+      : await steerAppServerTurn(steerCwd, { threadId, turnId, message, endpoint });
     if (!steer.sent) {
       const changed = settings ? " The settings change went through." : "";
       throw new Error(`Could not ${queue ? "queue" : "send"} the message to ${job.id}: ${steer.detail}${changed}`);
