@@ -2,7 +2,7 @@
 description: Run a Codex code review against local git state
 argument-hint: '[--wait|--background] [--base <ref> | --commit <ref>] [--scope auto|working-tree|branch] [--model <model>]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
+allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git status:*), Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(git rev-parse:*), Bash(git symbolic-ref:*), Bash(git show-ref:*), Bash(git for-each-ref:*), Bash(git merge-base:*), Bash(git branch --show-current), Bash(git branch --list:*), Bash(git branch -a), Bash(git branch -r), AskUserQuestion
 ---
 
 Run a Codex review through the shared built-in reviewer.

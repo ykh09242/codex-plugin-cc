@@ -444,6 +444,21 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(readme, /\/codex:setup --disable-review-gate/);
 });
 
+test("the review commands pre-approve the git commands that read, not every git command", () => {
+  for (const name of ["review", "adversarial-review"]) {
+    const allowed = read(`commands/${name}.md`).match(/^allowed-tools: (.*)$/m)?.[1] ?? "";
+    const git = allowed.split(/,\s*/).filter((rule) => rule.startsWith("Bash(git"));
+    // What the size estimate runs, and what finds the default branch.
+    for (const rule of ["Bash(git status:*)", "Bash(git diff:*)", "Bash(git show:*)", "Bash(git symbolic-ref:*)", "Bash(git show-ref:*)"]) {
+      assert.ok(git.includes(rule), `${name}.md pre-approves ${rule}`);
+    }
+    // A review changes nothing: a push, a reset or a commit asks first, like anywhere else.
+    for (const rule of git) {
+      assert.match(rule, /^Bash\(git (status|diff|show|log|rev-parse|symbolic-ref|show-ref|for-each-ref|merge-base|branch (--show-current|--list|-a|-r))(:\*)?\)$/);
+    }
+  }
+});
+
 test("clear command runs the companion and keeps active jobs", () => {
   const clear = read("commands/clear.md");
   assert.match(clear, /disable-model-invocation: true/);
