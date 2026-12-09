@@ -34,6 +34,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The version is written in package.json, package-lock.json, plugin.json and twice in the
+      # marketplace manifest. Claude Code takes plugin.json's and says nothing when they differ.
+      - name: Check version metadata
+        run: npm run check-version
+
       - name: Install Codex CLI
         run: npm install -g @openai/codex
 

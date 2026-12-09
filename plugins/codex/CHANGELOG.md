@@ -21,6 +21,7 @@
 - The `codex-result-handling` skill no longer tells Claude to put review findings first by severity. The helper's review report already lists them that way, and for the output a command returns verbatim (`/codex:review`, `/codex:adversarial-review`, `/codex:rescue`) the rule read as leave to reorder it
 - The README says how to update the plugin: `claude plugin update codex@openai-codex` or **Update now** in `/plugin`, then `/reload-plugins`; that Claude Code does not update a plugin from this marketplace by itself unless auto-update is turned on for it; and what a marketplace added from a folder needs. It no longer embeds a demo video file that was never in the repository
 - The plugin's manifest names its license (Apache-2.0) and search keywords, which `/plugin` shows with the plugin before and after install
+- For contributors: the pull request workflow runs `npm run check-version`, so a version that differs between `package.json`, `package-lock.json`, `plugin.json` and the marketplace manifest fails there and not after a release
 
 ## 1.5.2
 
