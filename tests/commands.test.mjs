@@ -225,7 +225,19 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
     agent,
     /If it says the command is terminated when you give your final response, or tells you to wait for it before you reply, do not end your turn: the command or its result would not outlive it/
   );
-  assert.match(agent, /until tail -n 1 "<output file>" \| grep -Eq '\^\\\[\(exited with code\|killed\)'; do sleep 5; done/);
+  // Waiting and printing go through the companion, a `node` command like `task` itself. The shell
+  // loop this used to be (`until tail ... | grep ...; do sleep 5; done`) needs the user's approval
+  // for each of its parts, got no timeout, and was to be started again when it was moved to the
+  // background as well, which left one poller running beside the next.
+  assert.match(agent, /codex-companion\.mjs" command-output --wait "<output file>"/);
+  assert.match(
+    agent,
+    /it answers `Still running` when that takes longer than one call may wait: run it again each time it does, one call after another and never two at once/
+  );
+  assert.match(agent, /codex-companion\.mjs" command-output "<output file>"/);
+  assert.match(agent, /not with a loop of your own \(`until`, `while`, `tail`, `sleep`\)/);
+  assert.doesNotMatch(agent, /until tail|grep -v/);
+  assert.match(runtimeSkill, /with the `command-output` helper and no loop of your own/);
   assert.match(agent, /End your turn with one line saying that Codex is still running, and run nothing until that notification arrives/);
   assert.match(agent, /no `sleep`, no reading or polling of the output file, no process list, no job status and no watcher command/);
   // Where a subagent reports with a tool call, the caller takes one report: a forwarder that
@@ -234,8 +246,13 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
     agent,
     /That line is not the result: if you hand your result back with a tool call, do not make that call until you have the task's output/
   );
-  assert.match(agent, /grep -v '\^\\\[codex\\\] ' "<output file>"/);
-  assert.match(agent, /without the `\[exited with code N\]` line Claude Code adds at the end/);
+  // In an unattended session Claude Code stops a moved command at its background time limit, and
+  // its notice can suggest starting the command again: that would run Codex's work a second time.
+  assert.match(agent, /do not start `task` again, whatever a later notice suggests/);
+  assert.match(agent, /it says so when Claude Code stopped the command before Codex finished: pass that on, and do not start `task` again/);
+  // An answer too long to show comes back as a preview and a file that still has the progress lines.
+  assert.match(agent, /print that file once with `command-output "<saved file>"` and return what it prints/);
+  assert.match(agent, /return the preview Claude Code shows, followed by one line saying that `\/codex:result` shows the whole answer/);
   // The ban on reading files and polling stays, with this one exception named beside it.
   assert.match(agent, /The one exception is a `task` command that Claude Code moved to the background/);
   assert.match(runtimeSkill, /The one exception is a `task` command that Claude Code moved to the background/);

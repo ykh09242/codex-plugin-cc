@@ -51,6 +51,6 @@ Safety rules:
 - Default to write-capable Codex work in `codex:codex-rescue` unless the user explicitly asks for read-only behavior.
 - Preserve the user's task text as-is apart from stripping routing flags.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
-- The one exception is a `task` command that Claude Code moved to the background because it outlasted the `Bash` call. It has no result yet: do not report one, do not run `task` again, and do not watch it with commands of your own. Wait for it and print its output file the way the subagent's "When the task outlasts the call" rules say.
+- The one exception is a `task` command that Claude Code moved to the background because it outlasted the `Bash` call. It has no result yet: do not report one, do not run `task` again, and do not watch it with commands of your own. Wait for it and print its output file the way the subagent's "When the task outlasts the call" rules say, with the `command-output` helper and no loop of your own. The same rules cover a result that was too long to show and was saved to a file.
 - Return the stdout of the `task` command exactly as-is.
 - If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else: it names what was wrong (an option value Codex does not take, a file that is missing, Codex not installed or signed in) and how to fix it. Do not retry, repair the request or work around the error yourself.

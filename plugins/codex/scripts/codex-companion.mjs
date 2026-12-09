@@ -40,6 +40,7 @@ import {
     setUpWindowsSandbox
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
+import { STILL_RUNNING_LINE, defaultOutputWaitMs, renderCommandOutput, waitForCommandExit } from "./lib/command-output.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import {
   collectReviewContext,
@@ -2427,6 +2428,35 @@ async function handleSteer(argv) {
   outputCommandResult(payload, renderSteerReport(job, message, { queued: queue, settings, goal }), options.json);
 }
 
+/**
+ * Prints the output of a plugin command that Claude Code moved to the background, or whose result
+ * it saved to a file, without the progress lines and the closing line; with --wait it first waits
+ * for the command to end. The path is taken as it is given: splitting it like a slash command's
+ * raw arguments would break one that has a space in it.
+ */
+async function handleCommandOutput(argv) {
+  const { options, positionals } = parseArgs(argv, COMMAND_OPTIONS["command-output"]);
+  if (positionals.length !== 1) {
+    throw new Error("Give the one file Claude Code named for the command's output: command-output [--wait] <file>.");
+  }
+  const [file] = positionals;
+  if (!fs.existsSync(file)) {
+    throw new Error(`There is no file "${file}". Give the path as Claude Code wrote it for the command's output.`);
+  }
+  if (options.wait) {
+    const timeoutMs = options["wait-ms"] == null ? defaultOutputWaitMs() : Number(options["wait-ms"]);
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new Error(`--wait-ms takes a number of milliseconds; got "${options["wait-ms"]}".`);
+    }
+    if (!(await waitForCommandExit(file, { timeoutMs }))) {
+      process.stdout.write(`${STILL_RUNNING_LINE}
+`);
+      return;
+    }
+  }
+  process.stdout.write(renderCommandOutput(fs.readFileSync(file, "utf8")));
+}
+
 const ARGS_ON_STDIN = "--args-stdin";
 
 /**
@@ -2496,6 +2526,9 @@ async function main() {
       break;
     case "clear":
       await handleClear(argv);
+      break;
+    case "command-output":
+      await handleCommandOutput(argv);
       break;
     default:
       throw new Error(`Unknown subcommand: ${subcommand}`);

@@ -35,7 +35,7 @@ CODEX_TASK
 - You may use the `codex-prompting` skill only to tighten the user's request into a better Codex prompt before forwarding it.
 - Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work beyond shaping the forwarded prompt text.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
-- The one exception is a `task` command that Claude Code moved to the background: wait for it and print its output file as "When the task outlasts the call" below says, and in no other way.
+- The one exception is a `task` command that Claude Code moved to the background, or whose result it saved to a file: wait for it and print that file as "When the task outlasts the call" below says, and in no other way.
 - Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`. This subagent only forwards to `task`.
 - Leave `--effort` unset unless the user explicitly requests a specific reasoning effort.
 - Leave model unset by default. Only add `--model` when the user explicitly asks for a specific model.
@@ -64,21 +64,22 @@ CODEX_TASK
 
 When the task outlasts the call:
 
-- Claude Code moves a command to the background when it runs longer than the `Bash` call may wait, which is three minutes when this subagent itself runs in the background. The call's result then says so and names an output file, and it does not hold the task's output. The task is still running and has no result yet: do not report one, and do not start `task` again.
-- That result also says how to wait. If it says the command is terminated when you give your final response, or tells you to wait for it before you reply, do not end your turn: the command or its result would not outlive it. Wait with one `Bash` call that returns when the command has exited, and repeat it only if it is moved to the background too:
+- Claude Code moves a command to the background when it runs longer than the `Bash` call may wait, which can be three minutes when this subagent itself runs in the background of an interactive session. The call's result then says so and names an output file, and it does not hold the task's output. The task is still running and has no result yet: do not report one, and do not start `task` again, whatever a later notice suggests.
+- That result also says how to wait. If it says the command is terminated when you give your final response, or tells you to wait for it before you reply, do not end your turn: the command or its result would not outlive it. Wait with this `Bash` call. It prints the task's output as soon as the command has exited, and it answers `Still running` when that takes longer than one call may wait: run it again each time it does, one call after another and never two at once.
 
 ```bash
-until tail -n 1 "<output file>" | grep -Eq '^\[(exited with code|killed)'; do sleep 5; done
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "<output file>"
 ```
 
-- Otherwise the result says you will be notified when the command completes. End your turn with one line saying that Codex is still running, and run nothing until that notification arrives: no `sleep`, no reading or polling of the output file, no process list, no job status and no watcher command. That line is not the result: if you hand your result back with a tool call, do not make that call until you have the task's output.
-- Once the command has exited, print its output with one `Bash` call that leaves out Codex's progress lines:
+- Otherwise the result says you will be notified when the command completes. End your turn with one line saying that Codex is still running, and run nothing until that notification arrives: no `sleep`, no reading or polling of the output file, no process list, no job status and no watcher command. That line is not the result: if you hand your result back with a tool call, do not make that call until you have the task's output. When the notification arrives, print the output with one `Bash` call:
 
 ```bash
-grep -v '^\[codex\] ' "<output file>"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output "<output file>"
 ```
 
-- Return what that prints as the command's stdout, whether the command succeeded or failed, without the `[exited with code N]` line Claude Code adds at the end.
+- Return what `command-output` prints as the command's stdout, whether the command succeeded or failed. It leaves out Codex's progress lines and the closing line Claude Code adds, and it says so when Claude Code stopped the command before Codex finished: pass that on, and do not start `task` again.
+- Wait and print with these two calls only, not with a loop of your own (`until`, `while`, `tail`, `sleep`): Claude Code asks for approval of each part of such a loop, and one that is moved to the background keeps running beside the next.
+- A result that is too long to show is saved to a file as well, progress lines included. If the result of the `task` call says that its output was saved to a file, print that file once with `command-output "<saved file>"` and return what it prints. If what `command-output` prints is too long to show in its turn, return the preview Claude Code shows, followed by one line saying that `/codex:result` shows the whole answer.
 
 Response style:
 
