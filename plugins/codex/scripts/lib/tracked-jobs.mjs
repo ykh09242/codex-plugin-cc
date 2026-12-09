@@ -34,6 +34,7 @@ function normalizeProgressEvent(value) {
       speed: typeof value.speed === "string" && value.speed.trim() ? value.speed.trim() : null,
       runtimeEndpoint: typeof value.runtimeEndpoint === "string" && value.runtimeEndpoint.trim() ? value.runtimeEndpoint.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
+      detail: value.detail === true,
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
       logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
     };
@@ -51,6 +52,7 @@ function normalizeProgressEvent(value) {
     speed: null,
     runtimeEndpoint: null,
     stderrMessage: String(value ?? "").trim(),
+    detail: false,
     logTitle: null,
     logBody: null
   };
@@ -199,15 +201,42 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   };
 }
 
-export function createProgressReporter({ stderr = false, logFile = null, onEvent = null } = {}) {
+// How often a line about one item (a command, a file change, a tool call, a message) reaches
+// stderr when stderr is not a terminal.
+const ITEM_PROGRESS_INTERVAL_MS = 30000;
+
+/**
+ * Whether every progress line goes to stderr. In a terminal someone watches them go by. Elsewhere
+ * they are read afterwards, all of them: Claude Code's Bash tool hands stderr to Claude with the
+ * answer, and a long run's lines about single commands can push the answer past what Claude is
+ * shown of a command's output. CODEX_COMPANION_PROGRESS=all asks for every line anyway.
+ */
+function showsEveryProgressLine(env = process.env) {
+  return Boolean(process.stderr.isTTY) || env.CODEX_COMPANION_PROGRESS === "all";
+}
+
+export function createProgressReporter({
+  stderr = false,
+  logFile = null,
+  onEvent = null,
+  everyLine = showsEveryProgressLine(),
+  now = Date.now
+} = {}) {
   if (!stderr && !logFile && !onEvent) {
     return null;
   }
 
+  let lastItemLineAt = Number.NEGATIVE_INFINITY;
   return (eventOrMessage) => {
     const event = normalizeProgressEvent(eventOrMessage);
     const stderrMessage = event.stderrMessage ?? event.message;
-    if (stderr && stderrMessage) {
+    // Without a terminal, the lines about single items thin out to one now and then, which still
+    // shows what Codex is busy with. The log below keeps every line.
+    const shown = !event.detail || everyLine || now() - lastItemLineAt >= ITEM_PROGRESS_INTERVAL_MS;
+    if (stderr && stderrMessage && shown) {
+      if (event.detail) {
+        lastItemLineAt = now();
+      }
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
     // Progress is reported from inside Codex's notification handler, where a throw would crash

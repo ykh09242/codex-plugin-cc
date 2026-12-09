@@ -243,6 +243,8 @@ Use it to:
 
 Each job lists `Model:` (the model Codex resolved for the run, including your `config.toml` default, or the model it switched to if Codex rerouted the run, plus the reasoning effort when you or your config set one) and, once it finishes, `Tokens:`. A resumed thread counts only the tokens of that run, not its earlier turns. For `/codex:review` the model is your `review_model` when you set one; Codex does not report the effort the built-in reviewer used, so none is shown.
 
+While a review or a task runs in the foreground, the plugin writes progress lines (`[codex] ...`) to stderr. In a terminal you get every one of them. Elsewhere they are read afterwards, all of them: Claude Code's Bash tool hands them to Claude together with the answer, and the lines about single commands and file changes of a long run could push the answer out of what Claude is shown. So without a terminal the plugin writes the steps of the run (thread, turn, plan, warnings, errors) and a line about what Codex is doing at most every 30 seconds. The job's log has every line either way, and `/codex:status` shows the latest ones. Set `CODEX_COMPANION_PROGRESS=all` to get every line on stderr everywhere.
+
 ### `/codex:result`
 
 Shows the final stored Codex output for a finished job.

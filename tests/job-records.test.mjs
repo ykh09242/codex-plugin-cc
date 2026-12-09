@@ -87,6 +87,55 @@ test("a progress update that cannot be recorded does not stop the run", () => {
   assert.match(fs.readFileSync(logFile, "utf8"), /Turn started \(turn_1\)\./);
 });
 
+test("progress lines about single items reach stderr one now and then, and the log every time", (t) => {
+  const logFile = path.join(makeTempDir(), "job.log");
+  const written = [];
+  const originalWrite = process.stderr.write;
+  process.stderr.write = (chunk) => {
+    written.push(String(chunk));
+    return true;
+  };
+  t.after(() => {
+    process.stderr.write = originalWrite;
+  });
+  const report = (reporter) => {
+    let clock = 0;
+    const send = reporter(() => clock);
+    send({ message: "Turn started (turn_1).", phase: "starting" });
+    send({ message: "Running command: npm test", phase: "verifying", detail: true });
+    clock = 5000;
+    send({ message: "Command completed: npm test (exit 0)", phase: "verifying", detail: true });
+    send({ message: "Assistant message captured: Done.", detail: true, logTitle: "Assistant message", logBody: "Done." });
+    send("Warning: the model is being retired.");
+    clock = 31000;
+    send({ message: "Running command: git status", phase: "running", detail: true });
+    return written.splice(0);
+  };
+
+  // No terminal: Claude Code's Bash tool hands every stderr line to Claude with the answer.
+  const thinned = report((now) => createProgressReporter({ stderr: true, logFile, everyLine: false, now }));
+  process.stderr.write = originalWrite;
+  assert.deepEqual(thinned, [
+    "[codex] Turn started (turn_1).\n",
+    "[codex] Running command: npm test\n",
+    "[codex] Warning: the model is being retired.\n",
+    "[codex] Running command: git status\n"
+  ]);
+  const log = fs.readFileSync(logFile, "utf8");
+  for (const line of ["Running command: npm test", "Command completed: npm test (exit 0)", "Assistant message captured: Done.", "Running command: git status"]) {
+    assert.ok(log.includes(line), line);
+  }
+
+  // A terminal, or CODEX_COMPANION_PROGRESS=all: every line, as someone is watching them go by.
+  process.stderr.write = (chunk) => {
+    written.push(String(chunk));
+    return true;
+  };
+  const every = report((now) => createProgressReporter({ stderr: true, everyLine: true, now }));
+  process.stderr.write = originalWrite;
+  assert.equal(every.length, 6);
+});
+
 test("a command ended by a signal does not count as a success", { skip: process.platform === "win32" }, () => {
   const result = runCommand(process.execPath, ["-e", "process.kill(process.pid, 'SIGKILL')"], { shell: false });
   assert.equal(result.signal, "SIGKILL");

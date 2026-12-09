@@ -392,6 +392,8 @@ function emitLogEvent(onProgress, options = {}) {
     message: options.message ?? "",
     phase: options.phase ?? null,
     stderrMessage: options.stderrMessage ?? null,
+    // The log gets the whole text; the line that announces it is one of many in a run.
+    detail: true,
     logTitle: options.logTitle ?? null,
     logBody: options.logBody ?? null
   });
@@ -420,6 +422,14 @@ function registerThread(state, threadId, options = {}) {
   if (label) {
     state.threadLabels.set(threadId, label);
   }
+}
+
+// A run can have hundreds of these, each with a line when it starts and one when it ends. Their
+// lines are marked as detail, which a progress reporter may thin out; the job log keeps them all.
+const DETAIL_ITEM_TYPES = new Set(["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch"]);
+
+function itemProgressFields(item) {
+  return DETAIL_ITEM_TYPES.has(item?.type) ? { detail: true } : {};
 }
 
 function describeStartedItem(state, item) {
@@ -1140,7 +1150,7 @@ function applyTurnNotification(state, message) {
       recordItem(state, message.params.item, "started", message.params.threadId ?? null);
       {
         const update = describeStartedItem(state, message.params.item);
-        emitProgress(state.onProgress, update?.message, update?.phase ?? null);
+        emitProgress(state.onProgress, update?.message, update?.phase ?? null, itemProgressFields(message.params.item));
       }
       break;
     case "item/completed":
@@ -1150,7 +1160,7 @@ function applyTurnNotification(state, message) {
       }
       {
         const update = describeCompletedItem(state, message.params.item);
-        emitProgress(state.onProgress, update?.message, update?.phase ?? null);
+        emitProgress(state.onProgress, update?.message, update?.phase ?? null, itemProgressFields(message.params.item));
       }
       break;
     case "thread/tokenUsage/updated":

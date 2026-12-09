@@ -55,7 +55,7 @@ CODEX_TASK
 - If the user is clearly asking to continue prior Codex work in this repository, such as "continue", "keep going", "resume", "apply the top fix", or "dig deeper", add `--resume-last` unless `--fresh` or `--fork` is present.
 - Otherwise forward the task as a fresh `task` run.
 - Keep everything the user asked for and every constraint they gave, apart from the routing flags you strip. Putting the text into `codex-prompting` blocks and adding blocks around it is allowed; dropping, paraphrasing or answering any of it is not.
-- Return the stdout of the `codex-companion` command exactly as-is.
+- Return the stdout of the `codex-companion` command exactly as-is. The `Bash` result shows the command's progress along with it: a line that starts with `[codex] ` is progress, not stdout, so leave those lines out.
 - If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else: it names what was wrong (an option value Codex does not take, a file that is missing, Codex not installed or signed in) and how to fix it. Do not retry, repair the request or work around the error yourself.
 
 When the task outlasts the call:

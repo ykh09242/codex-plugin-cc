@@ -49,7 +49,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review --args-stdin <<'
 $ARGUMENTS
 CODEX_ARGUMENTS
 ```
-- Return the command stdout verbatim, exactly as-is.
+- Return the command stdout verbatim, exactly as-is. The `Bash` result shows the review's progress along with it: a line that starts with `[codex] ` is progress, not stdout, so leave those lines out.
 - Do not paraphrase, summarize, or add commentary before or after it.
 - Do not fix any issues mentioned in the review output.
 - If the result says that the command was moved to the background, the review has not finished: follow "When the review outlasts the call" below.

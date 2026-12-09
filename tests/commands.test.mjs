@@ -30,6 +30,8 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /description:\s*"Codex review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
+  // The Bash tool shows stderr along with stdout, and the progress lines there are not the review.
+  assert.match(source, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
   assert.match(source, /Treat untracked files or directories as reviewable work/i);
@@ -76,6 +78,7 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /description:\s*"Codex adversarial review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
+  assert.match(source, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
   assert.match(source, /Treat untracked files or directories as reviewable work/i);
@@ -220,6 +223,9 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /If the user asks for a concrete model name such as `gpt-6\.2-astra` or `gpt-6-luna`, pass it through with `--model`/i);
   assert.doesNotMatch(agent, /spark|gpt-5/);
   assert.match(agent, /Return the stdout of the `codex-companion` command exactly as-is/i);
+  // A call that finishes within its wait shows the progress lines too; the forwarder returned them with the answer.
+  assert.match(agent, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
+  assert.match(runtimeSkill, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
   // A failed command's error says what to fix (a bad option value, a missing file), so it is passed on.
   assert.match(agent, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
   assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
