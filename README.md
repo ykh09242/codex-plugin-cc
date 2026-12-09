@@ -455,6 +455,12 @@ That means:
 - it uses the same local authentication state
 - it uses the same repository checkout and machine-local environment
 
+### What happens to my Codex jobs when I close Claude Code?
+
+When a Claude Code session ends (you exit, run `/clear`, or switch to another session with `/resume`), the plugin stops the jobs that session still has running and records them as cancelled, stops the background commands its `--keep-processes` tasks left, and stops the shared Codex runtime unless another session in the repository still has a job or a kept command in it. The job records stay, so a session you resume still has its jobs to show, undo and continue.
+
+Claude Code gives a session's `SessionEnd` hooks 1.5 seconds in all, and the plugin's cleanup is sized to finish within that. If Codex jobs or processes are still there after you close Claude Code on a slow or busy machine, give the hooks more time by setting `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` (in milliseconds, for example `5000`) in the environment Claude Code starts in.
+
 ### Will it use the same Codex config I already have?
 
 Yes. If you already use Codex, the plugin picks up the same [configuration](#common-configurations).

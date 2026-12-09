@@ -12,6 +12,7 @@ import {
   loadBrokerSession,
   PID_FILE_ENV,
   sendBrokerShutdown,
+  sessionEndWaitMs,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
 import { loadState, readJobFile, resolveJobFile, resolveStateFile, updateState, writeJobFile } from "./lib/state.mjs";
@@ -80,6 +81,29 @@ function keptProcessThreads(job) {
   return Array.isArray(job?.keptProcessThreads) ? job.keptProcessThreads.filter(Boolean) : [];
 }
 
+// Set when a wait on the runtime was given up on: its request still holds the connection open.
+let gaveUpOnAWait = false;
+
+/** The promise's value, or `fallback` when it fails or takes longer than `ms`. */
+function within(ms, promise, fallback) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      gaveUpOnAWait = true;
+      resolve(fallback);
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(fallback);
+      }
+    );
+  });
+}
+
 /**
  * Whether another Claude session in this repository still needs the shared Codex runtime, which
  * belongs to the repository, not to one session. It does while one of its jobs runs there:
@@ -96,9 +120,10 @@ async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
   if (keptThreads.length === 0 || !endpoint) {
     return false;
   }
-  // The record can be stale: the commands may have ended, or been stopped by hand.
+  // The record can be stale: the commands may have ended, or been stopped by hand. A runtime that
+  // does not say in time counts like one that could not say: it stays.
   const { findThreadsWithBackgroundProcesses } = await import("./lib/codex.mjs");
-  const stillRunning = await findThreadsWithBackgroundProcesses(cwd, endpoint, keptThreads);
+  const stillRunning = await within(sessionEndWaitMs(500, 700), findThreadsWithBackgroundProcesses(cwd, endpoint, keptThreads), null);
   return stillRunning === null || stillRunning.length > 0;
 }
 
@@ -248,7 +273,7 @@ async function handleSessionEnd(input) {
     cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime: true });
     // Loaded only here: every session start runs this hook too.
     const { stopJobsInSharedRuntime } = await import("./lib/codex.mjs");
-    await stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs);
+    await within(sessionEndWaitMs(800, 100), stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs), null);
     return;
   }
 
@@ -267,14 +292,21 @@ async function handleSessionEnd(input) {
   const sessionDir = brokerSession?.sessionDir ?? null;
   const pid = brokerSession?.pid ?? null;
 
-  const shutdown = brokerEndpoint ? await sendBrokerShutdown(brokerEndpoint) : { connected: false, answered: false };
+  // First what needs no answer from anyone: the session's jobs are stopped and recorded even when
+  // the runtime then keeps the hook waiting.
+  cleanupSessionJobs(cwd, sessionId);
+
+  // A runtime that works answers at once. One that takes the connection and stays silent gets
+  // half a second, not the two that would use up the hook's time before the kill below.
+  const shutdown = brokerEndpoint
+    ? await sendBrokerShutdown(brokerEndpoint, { timeoutMs: sessionEndWaitMs(500, 350) })
+    : { connected: false, answered: false };
   // The recorded process id is only the broker's while the broker runs: once it has exited, the
   // system gives the number to another process, which a kill here would take down (with its
   // children, on Windows). Something answering at the endpoint is the broker; failing that, the
   // process has to look like it.
   const brokerRuns = shutdown.connected || isBrokerProcess(pid, brokerEndpoint);
 
-  cleanupSessionJobs(cwd, sessionId);
   teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
@@ -297,6 +329,10 @@ async function main() {
 
   if (eventName === "SessionEnd") {
     await handleSessionEnd(input);
+    if (gaveUpOnAWait) {
+      // The request that was given up on still holds its connection open.
+      process.exit(0);
+    }
   }
 }
 

@@ -34,6 +34,26 @@ const BROKER_LOCK_STALE_MS = BROKER_STARTUP_TIMEOUT_MS + 15000;
 // How long a session's end waits for its broker to confirm it is stopping.
 const BROKER_SHUTDOWN_TIMEOUT_MS = 2000;
 
+// Claude Code gives the SessionEnd hooks of a session 1.5 seconds together. The user can raise
+// that with CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS, which the hook reads from its environment, or
+// with a longer timeout on a hook in their own settings, which it cannot see; the timeout a
+// plugin's hook declares does not raise it. A hook that is still waiting when the time is up is
+// cut off with whatever it had left to do.
+const DEFAULT_SESSION_END_BUDGET_MS = 1500;
+const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+const SHORTEST_SESSION_END_WAIT_MS = 100;
+
+/**
+ * How long the session-end hook may wait on the runtime: `limitMs`, or less when that would not
+ * leave `reserveMs` of the hook's time for the kills and the state update that follow the wait.
+ * `elapsedMs` is how long the hook has been running.
+ */
+export function sessionEndWaitMs(limitMs, reserveMs, { env = process.env, elapsedMs = process.uptime() * 1000 } = {}) {
+  const raised = Number(env[SESSION_END_BUDGET_ENV]);
+  const budgetMs = Number.isFinite(raised) && raised > 0 ? raised : DEFAULT_SESSION_END_BUDGET_MS;
+  return Math.max(SHORTEST_SESSION_END_WAIT_MS, Math.min(limitMs, budgetMs - reserveMs - elapsedMs));
+}
+
 /**
  * Waits for a broker to accept connections. `isAlive`, when given, ends the wait early once the
  * broker process is known to have exited.

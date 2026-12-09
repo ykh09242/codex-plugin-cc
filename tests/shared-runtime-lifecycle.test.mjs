@@ -170,3 +170,137 @@ test("a session's end does not wait on a runtime that takes the connection but n
     server.close();
   }
 });
+
+// Runs the session-end hook without blocking this process, which plays the runtime in the tests below.
+function endSessionAsync(repo, env, sessionId) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, windowsHide: true });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("close", (status) => resolve({ status, stderr }));
+    child.stdin.end(JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo, session_id: sessionId }));
+  });
+}
+
+// A repository whose recorded runtime takes connections and stays silent, the way a blocked or
+// suspended one does. `runtime` stands for the runtime's process, which the record names.
+// `connections` has, for each connection the hook made, what the job list said when it arrived
+// and how long the hook then waited for an answer.
+async function setUpSilentRuntime(t, jobs) {
+  const repo = initTaskRepo();
+  const env = { ...process.env, CLAUDE_PLUGIN_DATA: makeTempDir(), CODEX_COMPANION_SESSION_ID: "sess-a" };
+  delete env.CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS;
+  const stateDir = resolveStateDirFor(repo, env);
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  const stateFile = path.join(stateDir, "state.json");
+  const readJobs = () => JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs;
+
+  const sleepers = [];
+  const sleeper = () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    sleepers.push(child);
+    return child;
+  };
+  t.after(() => {
+    for (const child of sleepers) {
+      child.kill("SIGKILL");
+    }
+  });
+
+  const sessionDir = makeTempDir("cxb-");
+  const endpoint = createBrokerEndpoint(sessionDir);
+  const connections = [];
+  const server = net.createServer((socket) => {
+    const connection = { statuses: Object.fromEntries(readJobs().map((job) => [job.id, job.status])), waitedMs: null };
+    const connectedAt = Date.now();
+    connections.push(connection);
+    socket.on("data", () => {});
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      connection.waitedMs = Date.now() - connectedAt;
+    });
+  });
+  await new Promise((resolve) => server.listen(parseBrokerEndpoint(endpoint).path, resolve));
+  t.after(() => server.close());
+
+  const runtime = sleeper();
+  const brokerFile = path.join(stateDir, "broker.json");
+  fs.writeFileSync(
+    brokerFile,
+    JSON.stringify({ endpoint, pidFile: path.join(sessionDir, "broker.pid"), logFile: path.join(sessionDir, "broker.log"), sessionDir, pid: runtime.pid })
+  );
+  const written = jobs(sleeper).map((job) => ({
+    status: "running",
+    jobClass: "task",
+    title: "Codex Task",
+    createdAt: "2026-12-09T01:00:00.000Z",
+    updatedAt: "2026-12-09T01:00:00.000Z",
+    ...job
+  }));
+  fs.writeFileSync(stateFile, `${JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs: written }, null, 2)}\n`);
+  return { repo, env, runtime, brokerFile, connections, readJobs };
+}
+
+const hasExited = (child) => child.exitCode !== null || child.signalCode !== null;
+
+test("a session's end stops its job and a runtime that never answers within the time Claude Code gives the hook", async (t) => {
+  let worker = null;
+  const { repo, env, runtime, brokerFile, connections, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
+    worker = sleeper();
+    return [{ id: "task-own", sessionId: "sess-a", pid: worker.pid }];
+  });
+
+  const ended = await endSessionAsync(repo, env, "sess-a");
+  assert.equal(ended.status, 0, ended.stderr);
+
+  // Claude Code gives a session's SessionEnd hooks 1.5 seconds together. The hook used to wait two
+  // for the runtime's answer before it stopped anything, so it was cut off with the job still
+  // running. Now the job is stopped and recorded before the runtime is asked, and the answer gets
+  // half a second.
+  assert.equal(connections.length, 1);
+  assert.equal(connections[0].statuses["task-own"], "cancelled");
+  await waitFor(() => connections[0].waitedMs !== null, { timeoutMs: 10000 });
+  assert.ok(connections[0].waitedMs < 1500, `waited ${connections[0].waitedMs} ms for the runtime's answer`);
+
+  const [job] = readJobs();
+  assert.equal(job.status, "cancelled");
+  assert.equal(job.errorMessage, "Stopped when the Claude Code session ended.");
+  await waitFor(() => hasExited(worker), { timeoutMs: 10000 });
+  await waitFor(() => hasExited(runtime), { timeoutMs: 10000 });
+  assert.equal(fs.existsSync(brokerFile), false);
+});
+
+test("a session's end does not wait out a silent runtime that stays up for another session's job", async (t) => {
+  let ownWorker = null;
+  let otherWorker = null;
+  const { repo, env, runtime, brokerFile, connections, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
+    ownWorker = sleeper();
+    otherWorker = sleeper();
+    return [
+      { id: "task-own", sessionId: "sess-a", pid: ownWorker.pid, threadId: "thr-own", turnId: "turn-own" },
+      { id: "task-other", sessionId: "sess-b", pid: otherWorker.pid, threadId: "thr-other", turnId: "turn-other" }
+    ];
+  });
+
+  const started = Date.now();
+  const ended = await endSessionAsync(repo, env, "sess-a");
+  const elapsed = Date.now() - started;
+  assert.equal(ended.status, 0, ended.stderr);
+  // Connecting to a runtime that takes the connection and stays silent takes five seconds by
+  // itself, which is where the hook used to be when Claude Code cut it off.
+  assert.ok(elapsed < 4000, `the hook took ${elapsed} ms`);
+
+  // The session's own job is stopped and recorded before the hook asks the runtime for anything.
+  assert.ok(connections.length >= 1);
+  assert.equal(connections[0].statuses["task-own"], "cancelled");
+  const jobs = readJobs();
+  assert.equal(jobs.find((job) => job.id === "task-own").status, "cancelled");
+  await waitFor(() => hasExited(ownWorker), { timeoutMs: 10000 });
+  // The other session's job, and the runtime it runs in, are left alone.
+  assert.equal(jobs.find((job) => job.id === "task-other").status, "running");
+  assert.equal(hasExited(otherWorker), false);
+  assert.equal(hasExited(runtime), false);
+  assert.ok(fs.existsSync(brokerFile));
+});
