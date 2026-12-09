@@ -948,7 +948,7 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
-test("session end fully cleans up jobs for the ending session", async (t) => {
+test("session end stops the ending session's running jobs and keeps every job's record", async (t) => {
   const repo = makeTempDir();
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -964,11 +964,13 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   const otherSessionLog = path.join(jobsDir, "other.log");
   const completedJobFile = path.join(jobsDir, "review-completed.json");
   const runningJobFile = path.join(jobsDir, "review-running.json");
+  const keptJobFile = path.join(jobsDir, "task-kept.json");
   const otherJobFile = path.join(jobsDir, "review-other.json");
   fs.writeFileSync(completedLog, "completed\n", "utf8");
   fs.writeFileSync(runningLog, "running\n", "utf8");
   fs.writeFileSync(otherSessionLog, "other\n", "utf8");
-  fs.writeFileSync(completedJobFile, JSON.stringify({ id: "review-completed" }, null, 2), "utf8");
+  fs.writeFileSync(completedJobFile, JSON.stringify({ id: "review-completed", status: "completed" }, null, 2), "utf8");
+  fs.writeFileSync(keptJobFile, JSON.stringify({ id: "task-kept", status: "completed", keptProcessThreads: ["thread-kept"] }, null, 2), "utf8");
   fs.writeFileSync(otherJobFile, JSON.stringify({ id: "review-other" }, null, 2), "utf8");
 
   const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
@@ -977,7 +979,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
     stdio: "ignore"
   });
   sleeper.unref();
-  fs.writeFileSync(runningJobFile, JSON.stringify({ id: "review-running" }, null, 2), "utf8");
+  fs.writeFileSync(runningJobFile, JSON.stringify({ id: "review-running", status: "running", threadId: "thr-running" }, null, 2), "utf8");
 
   t.after(() => {
     try {
@@ -1018,6 +1020,15 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
             updatedAt: "2026-03-18T15:33:00.000Z"
           },
           {
+            id: "task-kept",
+            status: "completed",
+            title: "Codex Task",
+            sessionId: "sess-current",
+            keptProcessThreads: ["thread-kept"],
+            createdAt: "2026-03-18T15:20:00.000Z",
+            updatedAt: "2026-03-18T15:21:00.000Z"
+          },
+          {
             id: "review-other",
             status: "completed",
             title: "Codex Review",
@@ -1034,12 +1045,13 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
     "utf8"
   );
 
+  const env = {
+    ...process.env,
+    CODEX_COMPANION_SESSION_ID: "sess-current"
+  };
   const result = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
-    env: {
-      ...process.env,
-      CODEX_COMPANION_SESSION_ID: "sess-current"
-    },
+    env,
     input: JSON.stringify({
       hook_event_name: "SessionEnd",
       session_id: "sess-current",
@@ -1048,12 +1060,6 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(fs.existsSync(otherSessionLog), true);
-  assert.equal(fs.existsSync(otherJobFile), true);
-  assert.deepEqual(
-    fs.readdirSync(path.dirname(otherJobFile)).sort(),
-    [path.basename(otherJobFile), path.basename(otherSessionLog)].sort()
-  );
 
   await waitFor(() => {
     try {
@@ -1064,10 +1070,41 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
     }
   });
 
+  // The records stay. A resumed session has the same id and goes on with its jobs, and a job
+  // that leaves the list takes its result, log, diff and undo backup with it.
   const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  assert.deepEqual(state.jobs.map((job) => job.id), ["review-other"]);
-  const otherJob = state.jobs[0];
-  assert.equal(otherJob.logFile, otherSessionLog);
+  assert.deepEqual(state.jobs.map((job) => job.id).sort(), ["review-completed", "review-other", "review-running", "task-kept"]);
+  for (const file of [completedLog, runningLog, otherSessionLog, completedJobFile, runningJobFile, keptJobFile, otherJobFile]) {
+    assert.equal(fs.existsSync(file), true, `${path.basename(file)} is gone`);
+  }
+  const byId = (id) => state.jobs.find((job) => job.id === id);
+
+  // The job that was running is recorded as stopped, in the list, in its own file and in its log.
+  const running = byId("review-running");
+  assert.equal(running.status, "cancelled");
+  assert.equal(running.phase, "cancelled");
+  assert.equal(running.pid, null);
+  assert.equal(running.errorMessage, "Stopped when the Claude Code session ended.");
+  assert.ok(running.completedAt);
+  const runningStored = JSON.parse(fs.readFileSync(runningJobFile, "utf8"));
+  assert.equal(runningStored.status, "cancelled");
+  assert.equal(runningStored.errorMessage, "Stopped when the Claude Code session ended.");
+  assert.equal(runningStored.threadId, "thr-running");
+  assert.match(fs.readFileSync(runningLog, "utf8"), /Stopped when the Claude Code session ended\./);
+
+  // A finished job is left as it was, apart from the commands it had left running: those stopped
+  // with the session, so no later session's end has to ask the runtime about them.
+  assert.equal(byId("review-completed").updatedAt, "2026-03-18T15:31:00.000Z");
+  assert.deepEqual(byId("task-kept").keptProcessThreads, []);
+  assert.equal(byId("task-kept").status, "completed");
+  assert.deepEqual(JSON.parse(fs.readFileSync(keptJobFile, "utf8")).keptProcessThreads, []);
+  assert.equal(byId("review-other").logFile, otherSessionLog);
+  assert.equal(byId("review-other").status, "completed");
+
+  // The session is resumed under its id: its jobs are there to look at.
+  const status = run("node", [SCRIPT, "status", "review-running", "--json"], { cwd: repo, env });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).job.status, "cancelled");
 });
 
 test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {

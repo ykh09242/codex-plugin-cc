@@ -14,7 +14,8 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveStateFile, updateState } from "./lib/state.mjs";
+import { loadState, readJobFile, resolveJobFile, resolveStateFile, updateState, writeJobFile } from "./lib/state.mjs";
+import { appendLogLine, nowIso } from "./lib/tracked-jobs.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import { readStdinSync } from "./lib/fs.mjs";
@@ -101,6 +102,23 @@ async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
   return stillRunning === null || stillRunning.length > 0;
 }
 
+const SESSION_ENDED_MESSAGE = "Stopped when the Claude Code session ended.";
+const FINISHED_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
+function readStoredJob(workspaceRoot, jobId) {
+  try {
+    return readJobFile(resolveJobFile(workspaceRoot, jobId));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Stops the ending session's queued and running jobs and records them as cancelled. Their
+ * records stay, and so do those of its finished jobs: a session that is resumed keeps its id, and
+ * still shows, undoes and continues its jobs. Taking a job off the list deletes its result, log,
+ * diff and undo backup, so that is left to /codex:clear and to the cap on the list.
+ */
 function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) {
   if (!cwd || !sessionId) {
     return;
@@ -112,14 +130,25 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
     return;
   }
 
-  if (!loadState(workspaceRoot).jobs.some((job) => job.sessionId === sessionId)) {
+  const endsWithSession = (job) => job.sessionId === sessionId && (isActiveJob(job) || keptProcessThreads(job).length > 0);
+  if (!loadState(workspaceRoot).jobs.some(endsWithSession)) {
     return;
   }
 
+  const stoppedLogs = [];
   updateState(workspaceRoot, (state) => {
-    for (const job of state.jobs) {
-      const stillRunning = job.status === "queued" || job.status === "running";
-      if (job.sessionId !== sessionId || !stillRunning) {
+    const timestamp = nowIso();
+    for (const job of state.jobs.filter(endsWithSession)) {
+      const stored = readStoredJob(workspaceRoot, job.id);
+      // What a finished --keep-processes job left running stops with its session: in the runtime
+      // that stops now, or through stopJobsInSharedRuntime in one that stays. A record that still
+      // named those threads would have every later session's end ask the runtime about them.
+      const kept = keptProcessThreads(job).length > 0 ? { keptProcessThreads: [] } : {};
+      if (!isActiveJob(job)) {
+        Object.assign(job, kept);
+        if (keptProcessThreads(stored).length > 0) {
+          writeJobFile(workspaceRoot, job.id, { ...stored, ...kept });
+        }
         continue;
       }
       try {
@@ -129,9 +158,35 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
       } catch {
         // Ignore teardown failures during session shutdown.
       }
+      if (FINISHED_STATUSES.has(stored?.status)) {
+        // The worker wrote its result and was stopped before that reached the list: it stands.
+        Object.assign(job, kept, {
+          status: stored.status,
+          phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
+          pid: null,
+          completedAt: stored.completedAt ?? timestamp,
+          updatedAt: timestamp,
+          ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {})
+        });
+        continue;
+      }
+      const patch = { ...kept, status: "cancelled", phase: "cancelled", pid: null, completedAt: timestamp, errorMessage: SESSION_ENDED_MESSAGE };
+      Object.assign(job, patch, { updatedAt: timestamp });
+      if (stored) {
+        // What the worker recorded of the run stays; the text it rendered for a failed run does not.
+        const { rendered: _rendered, ...recorded } = stored;
+        writeJobFile(workspaceRoot, job.id, { ...recorded, ...patch, cancelledAt: timestamp });
+      }
+      stoppedLogs.push(job.logFile ?? null);
     }
-    state.jobs = state.jobs.filter((job) => job.sessionId !== sessionId);
   });
+  for (const logFile of stoppedLogs) {
+    try {
+      appendLogLine(logFile, SESSION_ENDED_MESSAGE);
+    } catch {
+      // The log is for a reader; the record above is what the commands go by.
+    }
+  }
 }
 
 function handleSessionStart(input) {
