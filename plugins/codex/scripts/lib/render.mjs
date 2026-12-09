@@ -878,6 +878,34 @@ export function renderCompactions(compactions) {
   return `\nCodex compacted its context ${times} during this run: it went on from a summary of the conversation before that.\n`;
 }
 
+/** The messages taken off the queue because the run ended before Codex started them. */
+export function renderDroppedFollowUps(texts) {
+  if (!Array.isArray(texts) || texts.length === 0) {
+    return "";
+  }
+  const lines = [
+    "",
+    "Removed from the queue, since the run ended before Codex started them (left queued, Codex would start them on its own the next time the thread is resumed):",
+    ...texts.map((text) => `- ${text}`),
+    "Send them again with /codex:rescue --resume if they are still wanted."
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+/** Settings /codex:steer set for the thread's next turns, when the run's last turn kept its own. */
+export function renderNextTurnSettings(settings) {
+  const summary = settings ? describeSteeredSettings(settings) : "";
+  return summary
+    ? `\nThis run's last turn kept its settings; the next turn on this thread (/codex:rescue --resume) uses the ones set with /codex:steer: ${summary}.\n`
+    : "";
+}
+
+/** The line before the output of a run that did not finish: why, and that the text is partial. */
+function partialOutputLead(reason) {
+  const text = String(reason ?? "").trim() || "Codex did not finish the turn";
+  return `${/[.!?]$/.test(text) ? text : `${text}.`} What Codex had written by then:\n\n`;
+}
+
 /** After a proposed plan: how to have Codex carry it out on the same thread. */
 export function renderStructuredOutputError(error) {
   return error ? `\nCodex's answer is not the JSON that --output-schema asked for (${error}).\n` : "";
@@ -908,12 +936,21 @@ export function renderTaskResult(parsedResult, meta) {
     undoUnreported: parsedResult?.undoUnreported ?? [],
     jobId: meta?.jobId ?? null
   };
-  const footer = `${renderRequestedReasoning(parsedResult?.reasoningSummaryMode, parsedResult?.reasoningSummary)}${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = `${renderRequestedReasoning(parsedResult?.reasoningSummaryMode, parsedResult?.reasoningSummary)}${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderDroppedFollowUps(parsedResult?.droppedFollowUps)}${renderNextTurnSettings(parsedResult?.nextTurnSettings)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const failed = Boolean(parsedResult?.failed);
+  const failure = String(parsedResult?.failureMessage ?? "").trim();
   if (rawOutput) {
-    return `${withNewline(rawOutput)}${footer}`;
+    // Text from a turn that failed is not its answer: say first that the turn did not finish.
+    return `${failed ? partialOutputLead(failure) : ""}${withNewline(rawOutput)}${footer}`;
   }
 
-  const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
+  // Without `failed` (an older caller), a failure message alone means the run failed.
+  const message = (failed || parsedResult?.failed === undefined ? failure : "") || "Codex did not return a final message.";
+  const earlier = typeof parsedResult?.earlierOutput === "string" ? parsedResult.earlierOutput.trim() : "";
+  if (earlier) {
+    // The run's last turn gave no answer; what an earlier turn said is shown as that, not as the result.
+    return `${message}\n\nAn earlier turn of this run had answered:\n\n${withNewline(earlier)}${footer}`;
+  }
   return `${message}\n${footer}`;
 }
 
@@ -1050,13 +1087,14 @@ export function renderStoredJobResult(job, storedJob) {
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
   if (rawOutput) {
-    // A cancelled run can have written part of its answer: say that it did not finish.
-    const cancelled =
-      (storedJob?.status ?? job.status) === "cancelled"
-        ? `${storedJob?.errorMessage ?? job.errorMessage ?? "Cancelled."} What Codex had written by then:\n\n`
+    // A cancelled or failed run can have written part of its answer: say that it did not finish.
+    const status = storedJob?.status ?? job.status;
+    const unfinished =
+      status === "cancelled" || status === "failed"
+        ? partialOutputLead(storedJob?.errorMessage ?? job.errorMessage ?? (status === "cancelled" ? "Cancelled." : ""))
         : "";
     return withTrailer(
-      `${cancelled}${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, undoUnreported: storedJob?.result?.undoUnreported ?? [], jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${unfinished}${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, undoUnreported: storedJob?.result?.undoUnreported ?? [], jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderDroppedFollowUps(storedJob?.result?.droppedFollowUps)}${renderNextTurnSettings(storedJob?.result?.nextTurnSettings)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 
@@ -1115,6 +1153,14 @@ export function renderCancelReport(job, options = {}) {
   }
   if (options.backgroundStopped) {
     lines.push("- Stopped the commands it started in the background.");
+  }
+  const dropped = options.droppedFollowUps ?? [];
+  if (dropped.length > 0) {
+    // Left queued, Codex would start them on its own the next time the thread is resumed.
+    lines.push(`- Removed the ${dropped.length === 1 ? "message" : "messages"} still queued for it, which Codex had not started:`);
+    for (const text of dropped) {
+      lines.push(`  - ${text}`);
+    }
   }
   lines.push("- Check `/codex:status` for the updated queue.");
 
@@ -1233,11 +1279,16 @@ export function renderQueueReport(job, outcome, options = {}) {
   if (options.sending) {
     for (const entry of outcome.sent) {
       lines.push(`Sent into ${job.id}'s running turn: ${entry.text}`);
-      if (entry.alsoStartedAsTurn) {
-        lines.push("  The turn had just ended, so Codex had already started it as a turn of its own too.");
-      }
     }
-    lines.push("Codex reads it at its next step instead of waiting for the turn to end.", "");
+    if (outcome.sent.length > 0) {
+      lines.push("Codex reads it at its next step instead of waiting for the turn to end.", "");
+    }
+  }
+  if ((outcome.gone ?? []).length > 0) {
+    for (const entry of outcome.gone) {
+      lines.push(`No longer queued, so left alone: ${entry.text}`);
+    }
+    lines.push("Another command sent or removed it first, or Codex had already started it as a turn.", "");
   }
   const changed = options.dropping || options.sending;
   if (outcome.queued.length === 0) {
@@ -1259,7 +1310,12 @@ export function renderSteerReport(job, message, options = {}) {
   const settings = options.settings ?? null;
   if (settings) {
     lines.push(`Changed for ${job.id}: ${describeSteeredSettings(settings)}.`);
-    if (settings.runningTurn === "applied") {
+    if (settings.runningTurn === "applied" && settings.nextTurns === "notApplied") {
+      const reason = settings.nextTurnsDetail ? ` (${settings.nextTurnsDetail})` : "";
+      lines.push(
+        `Codex uses them from the running turn's next step. The turns it starts after this one keep the earlier settings${reason}; send the change again to set those too.`
+      );
+    } else if (settings.runningTurn === "applied") {
       lines.push("Codex uses them from the running turn's next step, and in the turns after it.");
     } else {
       const reason = settings.runningTurnDetail ? ` (${settings.runningTurnDetail})` : "";

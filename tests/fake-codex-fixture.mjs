@@ -19,6 +19,11 @@ const readline = require("node:readline");
 let overloadedOnce = false;
 	// Threads this app-server process has open: Codex adds to a thread's history only once it is loaded.
 	const loadedThreads = new Set();
+// How turns ended, for thread/turns/list.
+const endedTurns = new Map();
+// The permissions a loaded thread runs with. Like Codex, a thread that is already loaded keeps
+// them when it is resumed again; only a thread loaded anew takes the ones the resume asks for.
+const threadSettings = new Map();
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
@@ -231,6 +236,22 @@ function sandboxPolicyFor(mode) {
   return { type: "readOnly", networkAccess: false };
 }
 
+const BUILTIN_PROFILE_SANDBOX = { ":read-only": "read-only", ":workspace": "workspace-write", ":danger-full-access": "danger-full-access" };
+
+function requestedSettings(params) {
+  return { sandbox: params.sandbox ?? null, permissions: params.permissions ?? null, approvalPolicy: params.approvalPolicy ?? "never" };
+}
+
+// The fields a thread response carries for the permissions the thread runs with.
+function settingsFields(settings) {
+  const mode = settings.permissions ? BUILTIN_PROFILE_SANDBOX[settings.permissions] || "workspace-write" : settings.sandbox;
+  return {
+    approvalPolicy: settings.approvalPolicy,
+    sandbox: sandboxPolicyFor(mode),
+    activePermissionProfile: settings.permissions ? { id: settings.permissions, extends: null } : null
+  };
+}
+
 const pendingServerRequests = new Map();
 let nextServerRequestId = 1000;
 
@@ -426,6 +447,58 @@ function finishTurnThenQueued(threadId, turnId, items) {
       ]);
     }, 300);
   }, 50);
+}
+
+// A turn played from a list of steps, for sequences the fixed behaviors do not cover:
+//   { wait: ms }                     a pause
+//   { started: true }                turn/started for the current turn
+//   { message: text, phase }         a completed agent message (phase defaults to final_answer)
+//   { notify: { method, params } }   any notification; "$thread" and "$turn" are filled in
+//   { end: status, error, silent }   the current turn ends; silent leaves out turn/completed
+//   { nextTurn: true }               Codex starts another turn on the thread
+function runTurnScript(threadId, firstTurnId, steps) {
+  let turnId = firstTurnId;
+  let stopped = false;
+  let messageCount = 0;
+  const markRunning = () => interruptibleTurns.set(turnId, { threadId, timer: null, onInterrupt: () => { stopped = true; } });
+  const fill = (value) => JSON.parse(JSON.stringify(value).split("$thread").join(threadId).split("$turn").join(turnId));
+  markRunning();
+  const play = (index) => {
+    if (stopped || index >= steps.length) {
+      return;
+    }
+    const step = steps[index];
+    if (step.wait) {
+      setTimeout(() => play(index + 1), step.wait);
+      return;
+    }
+    if (step.started) {
+      send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+    } else if (step.message !== undefined) {
+      messageCount += 1;
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "msg_" + messageCount + "_" + turnId, text: step.message, phase: step.phase === undefined ? "final_answer" : step.phase } } });
+    } else if (step.notify) {
+      send(fill(step.notify));
+    } else if (step.end) {
+      interruptibleTurns.delete(turnId);
+      endedTurns.set(turnId, { status: step.end, error: step.error || null });
+      if (!step.silent) {
+        send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, step.end, step.error || null) } });
+      }
+    } else if (step.nextTurn) {
+      const state = loadState();
+      turnId = nextTurnId(state);
+      const thread = state.threads.find((candidate) => candidate.id === threadId);
+      if (thread) {
+        thread.lastTurnId = turnId;
+        saveState(state);
+      }
+      markRunning();
+      send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+    }
+    play(index + 1);
+  };
+  play(0);
 }
 
 function emitTurnCompletedLater(threadId, turnId, item, delayMs) {
@@ -648,9 +721,11 @@ rl.on("line", (line) => {
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
         loadedThreads.add(thread.id);
+        thread.model = message.params.model || "gpt-6.2-sol";
+        threadSettings.set(thread.id, requestedSettings(message.params));
         state.lastThreadStart = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: thread.model, modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, ...settingsFields(threadSettings.get(thread.id)), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
         if (BEHAVIOR === "with-deprecation-notice") {
           send({ method: "deprecationNotice", params: { summary: "The \\"on-failure\\" approval policy is deprecated.", details: "Use on-request instead." } });
@@ -729,10 +804,31 @@ rl.on("line", (line) => {
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
         checkPermissions(message, state);
+        if (!loadedThreads.has(thread.id) || !threadSettings.has(thread.id)) {
+          threadSettings.set(thread.id, requestedSettings(message.params));
+        }
         loadedThreads.add(thread.id);
+        if (message.params.model) {
+          thread.model = message.params.model;
+        }
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
+        state.threadResumes = (state.threadResumes || 0) + 1;
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: thread.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, ...settingsFields(threadSettings.get(thread.id)), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
+        break;
+      }
+
+      case "thread/unsubscribe": {
+        const thread = ensureThread(state, message.params.threadId);
+        const wasLoaded = loadedThreads.has(thread.id);
+        // With another client still subscribed, Codex keeps the thread loaded as it is.
+        if (!process.env.FAKE_CODEX_OTHER_SUBSCRIBER) {
+          loadedThreads.delete(thread.id);
+          threadSettings.delete(thread.id);
+        }
+        state.unsubscribes = (state.unsubscribes || []).concat([thread.id]);
+        saveState(state);
+        send({ id: message.id, result: { status: wasLoaded ? "unsubscribed" : "notLoaded" } });
         break;
       }
 
@@ -807,7 +903,7 @@ rl.on("line", (line) => {
       case "thread/turns/list": {
         const thread = ensureThread(state, message.params.threadId);
         const data = thread.lastTurnId
-          ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : "completed", items: [] }]
+          ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : (endedTurns.get(thread.lastTurnId) || { status: "completed" }).status, error: (endedTurns.get(thread.lastTurnId) || { error: null }).error, items: [] }]
           : [];
         send({ id: message.id, result: { data, nextCursor: null } });
         break;
@@ -930,7 +1026,13 @@ rl.on("line", (line) => {
 
       case "thread/settings/update": {
         const { threadId, ...changed } = message.params;
-        ensureThread(state, threadId);
+        const settingsThread = ensureThread(state, threadId);
+        if (process.env.FAKE_CODEX_THREAD_SETTINGS_FAIL) {
+          throw new Error("failed to persist thread settings");
+        }
+        if (changed.model) {
+          settingsThread.model = changed.model;
+        }
         state.threadSettingsUpdates = (state.threadSettingsUpdates || []).concat([{ threadId, changed }]);
         saveState(state);
         send({ id: message.id, result: {} });
@@ -965,7 +1067,11 @@ rl.on("line", (line) => {
           send({ id: message.id, error: { code: -32601, message: "Unsupported method: permissionProfile/list" } });
           break;
         }
-        send({ id: message.id, result: { data: PERMISSION_PROFILES, nextCursor: null } });
+        // A profile of the user's own may carry a built-in one's name without its ":" prefix.
+        const ownReadOnly = process.env.FAKE_CODEX_USER_READ_ONLY_PROFILE
+          ? [{ id: "read-only", description: "Reads everywhere, writes under docs", allowed: true }]
+          : [];
+        send({ id: message.id, result: { data: PERMISSION_PROFILES.concat(ownReadOnly), nextCursor: null } });
         break;
       }
 
@@ -1004,9 +1110,11 @@ rl.on("line", (line) => {
         checkPermissions(message, state);
         const thread = nextThread(state, message.params.cwd || source.cwd, false);
         loadedThreads.add(thread.id);
+        thread.model = message.params.model || source.model || "gpt-6.2-sol";
+        threadSettings.set(thread.id, requestedSettings(message.params));
         state.lastThreadFork = { sourceThreadId: source.id, threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, excludeTurns: message.params.excludeTurns ?? null, ephemeral: message.params.ephemeral ?? null };
         saveState(state);
-        send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: sandboxPolicyFor(message.params.sandbox), reasoningEffort: null } });
+        send({ id: message.id, result: { thread: buildThread(thread), model: thread.model, modelProvider: "openai", serviceTier: null, cwd: thread.cwd, ...settingsFields(threadSettings.get(thread.id)), reasoningEffort: null } });
         break;
       }
 
@@ -1135,6 +1243,11 @@ rl.on("line", (line) => {
 	          prompt
 	        };
 	        saveState(state);
+        if (process.env.FAKE_CODEX_TURN_SCRIPT && prompt.includes("follow the script")) {
+          send({ id: message.id, result: { turn: buildTurn(turnId) } });
+          runTurnScript(thread.id, turnId, JSON.parse(fs.readFileSync(process.env.FAKE_CODEX_TURN_SCRIPT, "utf8")));
+          break;
+        }
         if (prompt.includes("answer the start late")) {
           // The start request is answered after its client may have left; the turn then runs until interrupted.
           interruptibleTurns.set(turnId, { threadId: thread.id, timer: null });
@@ -1555,6 +1668,12 @@ rl.on("line", (line) => {
 	      }
 
 	      case "thread/goal/set": {
+	        if (process.env.FAKE_CODEX_GOAL_SET_FAILS) {
+	          throw new Error("goals are disabled by your Codex requirements");
+	        }
+	        if (message.params.objective != null && [...message.params.objective].length > 4000) {
+	          throw new Error("goal objective must be at most 4000 characters");
+	        }
 	        const existing = goals.get(message.params.threadId);
 	        const goal = existing || { threadId: message.params.threadId, objective: "", status: "active", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 };
 	        if (message.params.objective != null) {
@@ -1593,10 +1712,19 @@ rl.on("line", (line) => {
 	        if (!active || active.threadId !== message.params.threadId) {
 	          throw new Error("expected active turn id " + message.params.expectedTurnId + " but found none");
 	        }
+	        if (process.env.FAKE_CODEX_STEER_FAILS) {
+	          throw new Error("the active turn cannot be steered right now");
+	        }
 	        const text = (message.params.input || []).filter((item) => item.type === "text").map((item) => item.text).join("\\n");
 	        state.steers = [...(state.steers || []), { threadId: message.params.threadId, turnId: message.params.expectedTurnId, text }];
 	        saveState(state);
-	        send({ id: message.id, result: { turnId: message.params.expectedTurnId } });
+	        const steered = { id: message.id, result: { turnId: message.params.expectedTurnId } };
+	        // A slow answer leaves time for another command to act on the same queued message.
+	        if (process.env.FAKE_CODEX_SLOW_STEER) {
+	          setTimeout(() => send(steered), Number(process.env.FAKE_CODEX_SLOW_STEER));
+	        } else {
+	          send(steered);
+	        }
 	        break;
 	      }
 
@@ -1610,7 +1738,11 @@ rl.on("line", (line) => {
 	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {
 	          clearTimeout(pending.timer);
+	          if (pending.onInterrupt) {
+	            pending.onInterrupt();
+	          }
 	          interruptibleTurns.delete(message.params.turnId);
+	          endedTurns.set(message.params.turnId, { status: "interrupted", error: null });
 	          send({
 	            method: "turn/completed",
 	            params: {

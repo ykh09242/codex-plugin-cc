@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -10,7 +11,7 @@ import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
 
-function setUp(behavior) {
+function setUp(behavior, extraEnv = {}) {
   const repo = makeTempDir();
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -18,9 +19,34 @@ function setUp(behavior) {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   const binDir = makeTempDir();
   installFakeCodex(binDir, behavior);
-  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-queue-manage" };
-  const readFakeState = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
-  return { repo, env, readFakeState };
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-queue-manage", ...extraEnv };
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  const readFakeState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
+  return { repo, env, readFakeState, statePath };
+}
+
+/** Runs the companion without waiting for it, for commands that have to overlap. */
+function start(args, { cwd, env }) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [SCRIPT, ...args], { cwd, env, windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+async function startQueueJob(extraEnv = {}) {
+  const setup = setUp("queue-task-slow", extraEnv);
+  const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: setup.repo, env: setup.env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  const running = await waitFor(() => {
+    const job = readJob(setup.repo, setup.env, jobId);
+    return job.status === "running" && job.turnId ? job : null;
+  });
+  return { ...setup, jobId, running };
 }
 
 async function waitFor(predicate, timeoutMs = 20000) {
@@ -156,7 +182,7 @@ test("steer --edit changes a queued message and --send-now sends one into the ru
       { id: "queued_1", text: "update the docs" },
       { id: "queued_2", text: "add a CHANGELOG entry under Unreleased" }
     ],
-    sent: [{ id: "queued_3", text: "run the linter", alsoStartedAsTurn: false }]
+    sent: [{ id: "queued_3", text: "run the linter" }]
   });
   const state = readFakeState();
   assert.deepEqual(state.steers, [{ threadId: running.threadId, turnId: running.turnId, text: "run the linter" }]);
@@ -203,4 +229,105 @@ test("steer --edit and --send-now check what they are given", async () => {
   assert.match(withMessage.stderr, /only manage queued messages/);
 
   run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("two --send-now of the same queued message send it once", async () => {
+  // The slow steer keeps the first command between sending and finishing while the second runs.
+  const { repo, env, jobId, running, readFakeState } = await startQueueJob({ FAKE_CODEX_SLOW_STEER: "1500" });
+  assert.equal(run("node", [SCRIPT, "steer", "--queue", "bump the version"], { cwd: repo, env }).status, 0);
+
+  const first = start(["steer", jobId, "--send-now", "1"], { cwd: repo, env });
+  await waitFor(() => (readFakeState().steers ?? []).length > 0);
+  const second = await start(["steer", jobId, "--send-now", "1"], { cwd: repo, env });
+  const firstResult = await first;
+
+  assert.deepEqual(readFakeState().steers, [{ threadId: running.threadId, turnId: running.turnId, text: "bump the version" }]);
+  assert.equal(firstResult.status, 0, firstResult.stderr);
+  assert.match(firstResult.stdout, new RegExp(`Sent into ${jobId}'s running turn: bump the version`));
+  // The second one found the message gone, and says so instead of sending it again.
+  assert.doesNotMatch(second.stdout, /Sent into/);
+  assert.match(`${second.stdout}${second.stderr}`, /nothing is queued|No longer queued, so left alone: bump the version/);
+
+  run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("a message is either sent with --send-now or removed with --unqueue, not both", async () => {
+  const { repo, env, jobId, readFakeState } = await startQueueJob({ FAKE_CODEX_SLOW_STEER: "1500" });
+  assert.equal(run("node", [SCRIPT, "steer", "--queue", "bump the version"], { cwd: repo, env }).status, 0);
+
+  const sending = start(["steer", jobId, "--send-now", "1"], { cwd: repo, env });
+  await waitFor(() => (readFakeState().steers ?? []).length > 0);
+  const removing = await start(["steer", jobId, "--unqueue", "1"], { cwd: repo, env });
+  const sent = await sending;
+
+  assert.equal(sent.status, 0, sent.stderr);
+  assert.match(sent.stdout, new RegExp(`Sent into ${jobId}'s running turn: bump the version`));
+  assert.doesNotMatch(removing.stdout, /Removed from/);
+  assert.equal((readFakeState().steers ?? []).length, 1);
+
+  run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("--send-now puts a message back in the queue when Codex will not take it into the turn", async () => {
+  const { repo, env, jobId, running, readFakeState } = await startQueueJob({ FAKE_CODEX_STEER_FAILS: "1" });
+  for (const message of ["bump the version", "update the docs"]) {
+    assert.equal(run("node", [SCRIPT, "steer", "--queue", message], { cwd: repo, env }).status, 0);
+  }
+
+  const refused = run("node", [SCRIPT, "steer", jobId, "--send-now", "1"], { cwd: repo, env });
+  assert.notEqual(refused.status, 0);
+  assert.match(
+    refused.stderr,
+    new RegExp(`Could not send the queued messages of ${jobId}: the active turn cannot be steered right now\\. "bump the version" is back in the queue, as its last message`)
+  );
+  const thread = readFakeState().threads.find((candidate) => candidate.id === running.threadId);
+  assert.deepEqual(thread.queued, ["update the docs", "bump the version"]);
+  assert.equal(readFakeState().steers, undefined);
+
+  run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("cancel takes the job's queued messages off the thread, so a later resume does not run them", async () => {
+  const { repo, env, jobId, running, readFakeState } = await startQueueJob();
+  for (const message of ["bump the version", "update the docs"]) {
+    assert.equal(run("node", [SCRIPT, "steer", "--queue", message], { cwd: repo, env }).status, 0);
+  }
+
+  const cancelled = run("node", [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env });
+  assert.equal(cancelled.status, 0, cancelled.stderr);
+  assert.deepEqual(JSON.parse(cancelled.stdout).droppedFollowUps, ["bump the version", "update the docs"]);
+  const state = readFakeState();
+  assert.deepEqual(state.threads.find((candidate) => candidate.id === running.threadId).queued, []);
+  assert.deepEqual(state.queueDeletes, ["queued_1", "queued_2"]);
+  assert.match(fs.readFileSync(running.logFile, "utf8"), /Follow-up removed with the cancel, before Codex started it: update the docs/);
+});
+
+test("cancel says which queued messages it removed", async () => {
+  const { repo, env, jobId } = await startQueueJob();
+  assert.equal(run("node", [SCRIPT, "steer", "--queue", "bump the version"], { cwd: repo, env }).status, 0);
+  const cancelled = run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+  assert.equal(cancelled.status, 0, cancelled.stderr);
+  assert.match(cancelled.stdout, /- Removed the message still queued for it, which Codex had not started:\n  - bump the version\n/);
+});
+
+test("a resume removes what an earlier job left queued on the thread, and says so", () => {
+  const { repo, env, readFakeState, statePath } = setUp("review-ok");
+  const first = run("node", [SCRIPT, "task", "--json", "look at the parser"], { cwd: repo, env });
+  assert.equal(first.status, 0, first.stderr);
+  const { threadId } = JSON.parse(first.stdout);
+
+  // What a job that was stopped without a word (its worker killed, an older plugin) leaves behind.
+  const state = readFakeState();
+  const thread = state.threads.find((candidate) => candidate.id === threadId);
+  thread.queued = ["delete the old cache"];
+  thread.queuedIds = ["queued_left"];
+  fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "now fix it"], { cwd: repo, env });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.deepEqual(readFakeState().queueDeletes, ["queued_left"]);
+  assert.match(
+    resumed.stdout,
+    /Removed 1 queued follow-up message \("delete the old cache"\) that an earlier job left on this thread: Codex would have started it on its own as the thread was resumed\. Send it again if still wanted\./
+  );
 });
