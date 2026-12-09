@@ -218,6 +218,10 @@ class AppServerClientBase {
     this.transport = "unknown";
     /** Whether Codex accepted a turn this client asked it to start. */
     this.turnAccepted = false;
+    /** Whether this client sends a request again when Codex answers that it is overloaded. */
+    this.retriesOverload = false;
+    /** Whether this client talks to a runtime started for its job alone. */
+    this.ownedRuntime = false;
     /** @type {string[]} */
     this.warnings = [];
     /** @type {string[]} */
