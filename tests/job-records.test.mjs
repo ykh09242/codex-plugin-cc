@@ -123,7 +123,7 @@ async function cancelWhileWorkerRecords(recorded, check) {
          if (!interrupted) return;
          clearInterval(timer);
          const done = { id: "task-finishing", pid: null, completedAt: new Date().toISOString(), ...JSON.parse(recorded) };
-         writeJobFile(workspace, "task-finishing", { ...done, threadId: "thr_1", turnId: "turn_1", title: "Codex Task", result: { rawOutput: "The answer." }, rendered: "The answer.\\n" });
+         writeJobFile(workspace, "task-finishing", { threadId: "thr_1", turnId: "turn_1", title: "Codex Task", result: { rawOutput: "The answer." }, rendered: "The answer.\\n", ...done });
          upsertJob(workspace, done);
          process.exit(0);
        }, 20);`,
@@ -178,14 +178,34 @@ test("a run the cancel itself interrupted is cancelled, even when its worker rec
   // Codex ends an interrupted turn as a failed run. A worker that is slow to stop, as on Windows,
   // records that before the cancel looks.
   await cancelWhileWorkerRecords(
-    { status: "failed", phase: "failed", errorMessage: "Codex turn was interrupted." },
-    ({ payload, stored, indexed }) => {
+    {
+      status: "failed",
+      phase: "failed",
+      errorMessage: "Codex Task ended with status interrupted.",
+      result: { rawOutput: "" },
+      rendered: "Codex Task ended with status interrupted.\n"
+    },
+    ({ payload, stored, indexed, result }) => {
       assert.equal(payload.status, "cancelled");
       assert.equal(payload.cancelled, true);
       assert.equal(stored.status, "cancelled");
       assert.equal(stored.errorMessage, "Cancelled by user.");
-      assert.equal(stored.result.rawOutput, "The answer.", "what the run had produced is kept");
       assert.equal(indexed.status, "cancelled");
+      const shown = result().stdout;
+      assert.match(shown, /Status: cancelled/);
+      assert.match(shown, /Cancelled by user\./);
+      assert.doesNotMatch(shown, /ended with status interrupted/);
+    }
+  );
+});
+
+test("a cancelled run keeps what it had written, shown as unfinished", async () => {
+  await cancelWhileWorkerRecords(
+    { status: "failed", phase: "failed", result: { rawOutput: "Half an answer." }, rendered: "Half an answer.\n" },
+    ({ stored, result }) => {
+      assert.equal(stored.status, "cancelled");
+      assert.equal(stored.result.rawOutput, "Half an answer.");
+      assert.match(result().stdout, /^Cancelled by user\. What Codex had written by then:\n\nHalf an answer\.\n/);
     }
   );
 });

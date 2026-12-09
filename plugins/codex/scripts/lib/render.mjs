@@ -1043,8 +1043,13 @@ export function renderStoredJobResult(job, storedJob) {
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
   if (rawOutput) {
+    // A cancelled run can have written part of its answer: say that it did not finish.
+    const cancelled =
+      (storedJob?.status ?? job.status) === "cancelled"
+        ? `${storedJob?.errorMessage ?? job.errorMessage ?? "Cancelled."} What Codex had written by then:\n\n`
+        : "";
     return withTrailer(
-      `${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${cancelled}${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
     );
   }
 

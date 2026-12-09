@@ -1958,8 +1958,11 @@ async function handleCancel(argv) {
       }
       return;
     }
+    // What a worker recorded of the interrupted run stays (its output so far, the files it
+    // changed); the text it rendered for a failed run does not, since the job was cancelled.
+    const { rendered: _rendered, ...kept } = stored ?? existing;
     writeJobFile(workspaceRoot, job.id, {
-      ...(stored ?? existing),
+      ...kept,
       ...nextJob,
       cancelledAt: completedAt
     });
