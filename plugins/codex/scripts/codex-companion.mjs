@@ -2427,12 +2427,29 @@ async function handleSteer(argv) {
   outputCommandResult(payload, renderSteerReport(job, message, { queued: queue, settings, goal }), options.json);
 }
 
+const ARGS_ON_STDIN = "--args-stdin";
+
+/**
+ * The arguments of a subcommand. A command file that takes free text hands over what the user
+ * typed on stdin, through a quoted heredoc (`steer --args-stdin <<'CODEX_ARGUMENTS'`): Claude Code
+ * puts the typed text into the command line as it is, so between double quotes a backtick, a quote
+ * or a `$` in it broke the command or changed the text. What comes on stdin is the one raw
+ * argument string, as a slash command passes it, without the line end the heredoc adds.
+ */
+function resolveSubcommandArgv(argv) {
+  if (argv.length !== 1 || argv[0] !== ARGS_ON_STDIN) {
+    return argv;
+  }
+  return [readStdinIfPiped().replace(/\r?\n$/, "")];
+}
+
 async function main() {
-  const [subcommand, ...argv] = process.argv.slice(2);
+  const [subcommand, ...given] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
     printUsage();
     return;
   }
+  const argv = resolveSubcommandArgv(given);
 
   switch (subcommand) {
     case "setup":

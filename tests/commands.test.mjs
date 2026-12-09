@@ -22,10 +22,11 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /return Codex's output verbatim to the user/i);
   assert.match(source, /```bash/);
   assert.match(source, /```typescript/);
-  assert.match(source, /review "\$ARGUMENTS"/);
+  assert.match(source, /```bash\nnode "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS\n```/);
   assert.match(source, /\[--scope auto\|working-tree\|branch\]/);
   assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" review "\$ARGUMENTS"`/);
+  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS`,/);
+  assert.match(source, /Hand the arguments to the command on stdin through the quoted heredoc shown below, not as a quoted word/);
   assert.match(source, /description:\s*"Codex review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
@@ -53,10 +54,11 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /return Codex's output verbatim to the user/i);
   assert.match(source, /```bash/);
   assert.match(source, /```typescript/);
-  assert.match(source, /adversarial-review "\$ARGUMENTS"/);
+  assert.match(source, /```bash\nnode "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" adversarial-review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS\n```/);
   assert.match(source, /\[--scope auto\|working-tree\|branch\].*\[focus \.\.\.\]/);
   assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" adversarial-review "\$ARGUMENTS"`/);
+  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" adversarial-review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS`,/);
+  assert.match(source, /Hand the arguments to the command on stdin through the quoted heredoc shown below, not as a quoted word/);
   assert.match(source, /description:\s*"Codex adversarial review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
@@ -255,11 +257,37 @@ test("transfer, result, and cancel commands are exposed as deterministic runtime
   assert.match(cancel, /disable-model-invocation:\s*true/);
   const steer = read("commands/steer.md");
   assert.match(steer, /disable-model-invocation:\s*true/);
-  assert.match(steer, /codex-companion\.mjs" steer "\$ARGUMENTS"/);
   assert.match(fs.readFileSync(path.join(ROOT, "README.md"), "utf8"), /### `\/codex:steer`/);
   assert.match(cancel, /codex-companion\.mjs" cancel "\$ARGUMENTS"/);
   assert.match(resultHandling, /do not turn a failed or incomplete Codex run into a Claude-side implementation attempt/i);
   assert.match(resultHandling, /if Codex was never successfully invoked, do not generate a substitute answer at all/i);
+});
+
+test("commands that take free text hand it to the companion on stdin", () => {
+  // Claude Code puts what the user typed into a command's shell line as it is. Between the double
+  // quotes of `ask "$ARGUMENTS"` a backtick, a `$(`, an unbalanced quote or a backslash at the end
+  // made the line fail Claude Code's check, so the command never ran, and quoted words were
+  // regrouped: `task-1 "keep it short"` reached the companion as the words `task-1 keep`, `it` and
+  // `short`, so the first word no longer stood alone as a job id. A quoted heredoc passes every
+  // character on. Putting a `$(cat <<...)` inside the quoted word instead does not work: Claude
+  // Code refuses a command whose text comes from such a here-document.
+  for (const name of ["ask", "steer"]) {
+    const source = read(`commands/${name}.md`);
+    const block = [
+      "```!",
+      `node "\${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" ${name} --args-stdin <<'CODEX_ARGUMENTS'`,
+      "$ARGUMENTS",
+      "CODEX_ARGUMENTS",
+      "```"
+    ].join("\n");
+    assert.ok(source.includes(`\n${block}\n`), `${name}.md hands the arguments to the companion on stdin`);
+    assert.doesNotMatch(source, /"\$ARGUMENTS"/);
+    assert.doesNotMatch(source, /\$\(cat/);
+    // A heredoc is bash syntax. With `shell: bash` a machine without bash gets Claude Code's message
+    // that the command needs it, in place of another shell's syntax error.
+    assert.match(source, /^shell: bash$/m);
+    assert.match(source, /^allowed-tools: Bash\(node:\*\)$/m);
+  }
 });
 
 test("internal docs use task terminology for rescue runs", () => {
