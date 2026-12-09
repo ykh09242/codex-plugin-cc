@@ -204,6 +204,43 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(readme, /### `\/codex:cancel`/);
 });
 
+test("rescue forwarder waits for a task that Claude Code moved to the background", () => {
+  const agent = read("agents/codex-rescue.md");
+  const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
+
+  // A run that outlasts the Bash call is moved to the background (after three minutes when the
+  // subagent itself runs in the background), and the call returns without the task's output. With
+  // no rule for that the forwarder watched the output file and the process list with commands of
+  // its own, reported that there was no result yet, and once left a loop that could not end:
+  // `until ! tasklist | grep -qi codex`, while Codex's own Windows service keeps running.
+  assert.match(agent, /Give that `Bash` call the longest `timeout` the tool allows/);
+  assert.match(runtimeSkill, /Give the `task` call the longest `timeout` the `Bash` tool allows/);
+  assert.match(agent, /^When the task outlasts the call:$/m);
+  assert.match(agent, /has no result yet: do not report one, and do not start `task` again/);
+  // Whether ending the turn is safe depends on what Claude Code says about the command: a
+  // foreground subagent's command ends with its turn, a background subagent is told when it exits.
+  assert.match(
+    agent,
+    /If it says the command is terminated when you give your final response, or tells you to wait for it before you reply, do not end your turn: the command or its result would not outlive it/
+  );
+  assert.match(agent, /until tail -n 1 "<output file>" \| grep -Eq '\^\\\[\(exited with code\|killed\)'; do sleep 5; done/);
+  assert.match(agent, /End your turn with one line saying that Codex is still running, and run nothing until that notification arrives/);
+  assert.match(agent, /no `sleep`, no reading or polling of the output file, no process list, no job status and no watcher command/);
+  // Where a subagent reports with a tool call, the caller takes one report: a forwarder that
+  // reported "not finished yet" had its real result refused when the task ended.
+  assert.match(
+    agent,
+    /That line is not the result: if you hand your result back with a tool call, do not make that call until you have the task's output/
+  );
+  assert.match(agent, /grep -v '\^\\\[codex\\\] ' "<output file>"/);
+  assert.match(agent, /without the `\[exited with code N\]` line Claude Code adds at the end/);
+  // The ban on reading files and polling stays, with this one exception named beside it.
+  assert.match(agent, /The one exception is a `task` command that Claude Code moved to the background/);
+  assert.match(runtimeSkill, /The one exception is a `task` command that Claude Code moved to the background/);
+  assert.match(runtimeSkill, /do not report one, do not run `task` again, and do not watch it with commands of your own/);
+  assert.match(runtimeSkill, /the subagent's "When the task outlasts the call" rules/);
+});
+
 test("transfer, result, and cancel commands are exposed as deterministic runtime entrypoints", () => {
   const transfer = read("commands/transfer.md");
   const result = read("commands/result.md");

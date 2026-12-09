@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A `/codex:rescue` run that takes longer than its forwarding subagent's command may wait no longer leaves watcher commands behind or reports before Codex has answered. Claude Code moves the `task` command of such a run to the background, after three minutes when the subagent itself runs in the background, and the subagent had no rule for that: it watched the output file or the process list with commands of its own, could leave a loop running that never ended, and sometimes reported that there was no result yet, after which the real result could fail to reach the main conversation. It now waits for Claude Code's notice that the command has exited, or with one command that ends with the task where the command would not outlive its turn, and returns the output from the file Claude Code names. It also gives the `task` call the longest timeout the `Bash` tool allows, where it used to take the default of two minutes
+
 ## 1.5.2
 
 - The plugin's job list no longer loses jobs when two commands write it at once or its file cannot be read for a moment. A command used to stop waiting for the list's lock after five seconds and write without it while the other command was still at work; it now waits for a holder that is alive, takes over only a lock whose owner is gone or stuck past 30 seconds, and removes only a lock that is still its own. A state file that exists but cannot be opened (Windows or a virus scanner holding it) was taken for an empty one, and the next save then deleted every job's record, log, diff and undo files; the command now stops with the reason and changes nothing, and a state file that is not valid JSON is set aside as `state.json.corrupt-…` with the jobs' own files left in place
