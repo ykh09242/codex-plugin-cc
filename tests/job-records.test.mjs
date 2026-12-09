@@ -3,13 +3,15 @@ import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { SCRIPT, STOP_HOOK, initCommittedRepo, readFakeState } from "./runtime-helpers.mjs";
 import { runCommand } from "../plugins/codex/scripts/lib/process.mjs";
 import { loadState, resolveJobFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
-import { createProgressReporter } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
+import { createProgressReporter, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 test("a stop-gate review is not the rescue thread that --resume continues or the resume prompt offers", () => {
   const repo = initCommittedRepo();
@@ -89,4 +91,110 @@ test("a command ended by a signal does not count as a success", { skip: process.
   const result = runCommand(process.execPath, ["-e", "process.kill(process.pid, 'SIGKILL')"], { shell: false });
   assert.equal(result.signal, "SIGKILL");
   assert.notEqual(result.status, 0);
+});
+
+test("a job that finishes while its cancel is on the way keeps its result", async () => {
+  const workspace = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "task-ok");
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  const jobFile = resolveJobFile(workspace, "task-finishing");
+  const logFile = path.join(path.dirname(jobFile), "task-finishing.log");
+  fs.writeFileSync(logFile, "", "utf8");
+  const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
+  // Stands in for the job's worker: it records the finished run the moment Codex hears the
+  // interrupt, which is when a turn that was just ending completes.
+  const worker = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import fs from "node:fs";
+       const { upsertJob, writeJobFile } = await import(${JSON.stringify(stateModule)});
+       const [workspace, fakeStatePath] = process.argv.slice(1);
+       process.on("SIGTERM", () => {});
+       const timer = setInterval(() => {
+         let interrupted = false;
+         try {
+           interrupted = Boolean(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastInterrupt);
+         } catch {}
+         if (!interrupted) return;
+         clearInterval(timer);
+         const done = { id: "task-finishing", status: "completed", phase: "done", pid: null, completedAt: new Date().toISOString() };
+         writeJobFile(workspace, "task-finishing", { ...done, threadId: "thr_1", turnId: "turn_1", title: "Codex Task", result: { rawOutput: "The answer." }, rendered: "The answer.\\n" });
+         upsertJob(workspace, done);
+         process.exit(0);
+       }, 20);`,
+      workspace,
+      fakeStatePath
+    ],
+    { stdio: "ignore" }
+  );
+  const running = {
+    id: "task-finishing",
+    status: "running",
+    title: "Codex Task",
+    jobClass: "task",
+    pid: worker.pid,
+    threadId: "thr_1",
+    turnId: "turn_1",
+    logFile
+  };
+  writeJobFile(workspace, "task-finishing", running);
+  upsertJob(workspace, running);
+
+  try {
+    const cancelled = run("node", [SCRIPT, "cancel", "task-finishing", "--json"], {
+      cwd: workspace,
+      env: { ...buildEnv(binDir), FAKE_CODEX_SLOW_SETTLE: "1" }
+    });
+    assert.equal(cancelled.status, 0, cancelled.stderr);
+    const payload = JSON.parse(cancelled.stdout);
+    assert.equal(payload.status, "completed");
+    assert.equal(payload.cancelled, false);
+
+    const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+    assert.equal(stored.status, "completed");
+    assert.equal(stored.result.rawOutput, "The answer.");
+    assert.equal(loadState(workspace).jobs.find((job) => job.id === "task-finishing").status, "completed");
+
+    const rendered = run("node", [SCRIPT, "result", "task-finishing"], { cwd: workspace, env: buildEnv(binDir) });
+    assert.match(rendered.stdout, /The answer\./);
+  } finally {
+    worker.kill("SIGKILL");
+  }
+});
+
+test("a final log line that cannot be written does not turn a finished run into a failed one", async () => {
+  const workspace = makeTempDir();
+  // A log path that cannot be appended to: a folder stands where the file should be.
+  const logFile = path.join(makeTempDir(), "job.log");
+  fs.mkdirSync(logFile);
+  const job = { id: "task-log", workspaceRoot: workspace, title: "Codex Task", jobClass: "task", logFile };
+
+  const execution = await runTrackedJob(job, async () => ({
+    exitStatus: 0,
+    threadId: "thr_1",
+    turnId: "turn_1",
+    payload: { rawOutput: "ok" },
+    rendered: "ok\n",
+    summary: "ok"
+  }));
+
+  assert.equal(execution.payload.rawOutput, "ok");
+  assert.equal(loadState(workspace).jobs.find((entry) => entry.id === "task-log").status, "completed");
+  assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(workspace, "task-log"), "utf8")).status, "completed");
+});
+
+test("result with the id of a job that is still running says so", () => {
+  const workspace = makeTempDir();
+  upsertJob(workspace, { id: "task-busy", status: "running", jobClass: "task", pid: process.pid });
+  upsertJob(workspace, { id: "task-waiting", status: "queued", jobClass: "task", pid: process.pid });
+  upsertJob(workspace, { id: "task-done", status: "completed", jobClass: "task" });
+
+  assert.throws(() => resolveResultJob(workspace, "task-busy"), /Job task-busy is still running\./);
+  assert.throws(() => resolveResultJob(workspace, "task-wait"), /Job task-waiting is still queued\./);
+  assert.throws(() => resolveResultJob(workspace, "task-nope"), /No job found for "task-nope"/);
+  assert.equal(resolveResultJob(workspace, "task-done").job.id, "task-done");
+  assert.equal(resolveResultJob(workspace, "").job.id, "task-done");
 });

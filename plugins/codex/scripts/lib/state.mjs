@@ -62,36 +62,45 @@ export function writeFileAtomic(filePath, content) {
   }
 }
 
-function readLockOwner(lockPath) {
-  return Number.parseInt(fs.readFileSync(lockPath, "utf8"), 10);
+function readLockContent(lockPath) {
+  return fs.readFileSync(lockPath, "utf8");
 }
 
 /**
- * Looks at the lock another process holds: `holder` names that hold (its owner and when it was
- * taken), and `stale` says whether its owner died or the hold is too old to be a live one.
+ * Looks at the lock another process holds: `holder` names that hold (what it wrote and when it was
+ * taken), `stale` says whether its owner died or the hold is too old to be a live one, and
+ * `staleAt` is when a live owner's hold becomes too old.
  */
 function inspectLock(lockPath) {
   try {
     const stat = fs.statSync(lockPath);
-    const owner = readLockOwner(lockPath);
-    const holder = `${owner}:${stat.mtimeMs}`;
-    if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-      return { holder, stale: true };
+    const content = readLockContent(lockPath);
+    const owner = Number.parseInt(content, 10);
+    const holder = `${content}:${stat.mtimeMs}`;
+    const staleAt = stat.mtimeMs + LOCK_STALE_MS;
+    if (Date.now() > staleAt) {
+      return { holder, stale: true, staleAt };
     }
     if (!Number.isInteger(owner) || owner === process.pid || isProcessAlive(owner)) {
-      return { holder, stale: false };
+      return { holder, stale: false, staleAt };
     }
     // The owner may have released the lock and exited after the read above, and another process
     // may hold a new lock by now: only a lock that still names the dead owner is stale.
-    return { holder, stale: readLockOwner(lockPath) === owner };
+    return { holder, stale: readLockContent(lockPath) === content, staleAt };
   } catch {
     // The lock vanished between the failed create and this check, or Windows is still deleting
     // it; just retry.
-    return { holder: null, stale: false };
+    return { holder: null, stale: false, staleAt: null };
   }
 }
 
+/**
+ * Takes the lock and returns the token written into it, or null when no lock can be taken here at
+ * all (a state directory that refuses the file, say), in which case the caller goes on without
+ * one rather than wedging every command.
+ */
 function acquireLock(lockPath) {
+  const token = `${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
   const startedAt = Date.now();
   let deadline = startedAt + LOCK_WAIT_MS;
   let lastHolder = null;
@@ -99,19 +108,19 @@ function acquireLock(lockPath) {
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
-        fs.writeSync(fd, String(process.pid));
+        fs.writeSync(fd, token);
       } finally {
         fs.closeSync(fd);
       }
-      return true;
+      return token;
     } catch (error) {
       // Windows refuses to create the lock file while the last holder's delete is still pending
       // (EPERM), which means the lock is about to be free, not that locking cannot work.
       if (!LOCK_BUSY_CODES.has(error?.code)) {
-        return false;
+        return null;
       }
     }
-    const { holder, stale } = inspectLock(lockPath);
+    const { holder, stale, staleAt } = inspectLock(lockPath);
     if (stale) {
       fs.rmSync(lockPath, { force: true });
       continue;
@@ -123,11 +132,24 @@ function acquireLock(lockPath) {
       lastHolder = holder;
       deadline = Math.min(now + LOCK_WAIT_MS, startedAt + LOCK_MAX_WAIT_MS);
     }
-    if (now >= deadline) {
-      // Never wedge a command on a lock: fall back to the unlocked read-modify-write.
-      return false;
+    // A holder that is alive keeps the lock until it lets go or its hold turns stale and is taken
+    // over above. Writing without the lock while it works would drop its change or ours.
+    const waitedOut = staleAt === null || now > staleAt + LOCK_WAIT_MS || now >= startedAt + LOCK_MAX_WAIT_MS + LOCK_STALE_MS;
+    if (now >= deadline && waitedOut) {
+      return null;
     }
     sleepSync(LOCK_RETRY_MS);
+  }
+}
+
+/** Removes the lock only while it is still ours: one judged stale may belong to someone else by now. */
+function releaseLock(lockPath, token) {
+  try {
+    if (readLockContent(lockPath) === token) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  } catch {
+    // Already gone.
   }
 }
 
@@ -149,14 +171,14 @@ export function withStateLock(cwd, fn) {
     }
   }
 
-  const acquired = acquireLock(lockPath);
+  const token = acquireLock(lockPath);
   heldLocks.set(lockPath, 1);
   try {
     return fn();
   } finally {
     heldLocks.delete(lockPath);
-    if (acquired) {
-      fs.rmSync(lockPath, { force: true });
+    if (token) {
+      releaseLock(lockPath, token);
     }
   }
 }
@@ -283,26 +305,67 @@ function readFileRetrying(filePath) {
   }
 }
 
-export function loadState(cwd) {
-  const stateFile = resolveStateFile(cwd);
-  if (!fs.existsSync(stateFile)) {
-    return defaultState();
-  }
+function normalizeState(parsed) {
+  return {
+    ...defaultState(),
+    ...parsed,
+    config: {
+      ...defaultState().config,
+      ...(parsed.config ?? {})
+    },
+    jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
+  };
+}
 
+/**
+ * Reads the state file as `{ state, corrupt }`. A file that is not there yet is the default state.
+ * One that is there but cannot be read (Windows or a virus scanner still holds it after the
+ * retries) throws: taking it for "no jobs yet" let the next save delete every job's files. One
+ * that is not JSON is reported as `corrupt`, with the default state.
+ */
+function readState(cwd) {
+  const stateFile = resolveStateFile(cwd);
+  let text;
   try {
-    const parsed = JSON.parse(readFileRetrying(stateFile));
-    return {
-      ...defaultState(),
-      ...parsed,
-      config: {
-        ...defaultState().config,
-        ...(parsed.config ?? {})
-      },
-      jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
-    };
-  } catch {
-    return defaultState();
+    text = readFileRetrying(stateFile);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return { state: defaultState(), corrupt: false };
+    }
+    throw new Error(`Could not read the plugin's state file ${stateFile}: ${error?.message ?? error}. Try again in a moment.`, {
+      cause: error
+    });
   }
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { state: normalizeState(parsed), corrupt: false };
+    }
+  } catch {
+    // Not JSON: reported below.
+  }
+  return { state: defaultState(), corrupt: true };
+}
+
+export function loadState(cwd) {
+  return readState(cwd).state;
+}
+
+/**
+ * The state to change and save. A state file that is not JSON is moved aside first, so the save
+ * does not write over the only copy of what it held; the jobs' own files stay where they are.
+ */
+function loadStateForUpdate(cwd) {
+  const { state, corrupt } = readState(cwd);
+  if (corrupt) {
+    const stateFile = resolveStateFile(cwd);
+    try {
+      fs.renameSync(stateFile, `${stateFile}.corrupt-${Date.now().toString(36)}`);
+    } catch {
+      // The save replaces it then.
+    }
+  }
+  return state;
 }
 
 /**
@@ -323,11 +386,11 @@ function removeFileIfExists(filePath) {
 }
 
 export function saveState(cwd, state) {
-  return withStateLock(cwd, () => saveStateLocked(cwd, state));
+  return withStateLock(cwd, () => saveStateLocked(cwd, state, loadStateForUpdate(cwd).jobs));
 }
 
-function saveStateLocked(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
+/** Writes the state; `previousJobs` are the jobs it held before, whose files go when they left it. */
+function saveStateLocked(cwd, state, previousJobs) {
   ensureStateDir(cwd);
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextState = {
@@ -357,9 +420,12 @@ function saveStateLocked(cwd, state) {
 
 export function updateState(cwd, mutate) {
   return withStateLock(cwd, () => {
-    const state = loadState(cwd);
+    // One read serves both the change and the list of jobs that were there before it: a second
+    // read that saw more jobs than the first would delete the files of every job the first missed.
+    const state = loadStateForUpdate(cwd);
+    const previousJobs = [...state.jobs];
     mutate(state);
-    return saveStateLocked(cwd, state);
+    return saveStateLocked(cwd, state, previousJobs);
   });
 }
 

@@ -1089,7 +1089,9 @@ export function renderCancelReport(job, options = {}) {
   const lines = [
     "# Codex Cancel",
     "",
-    `Cancelled ${job.id}.`,
+    options.finished
+      ? `${job.id} ${job.status === "completed" ? "finished" : "failed"} before the cancel reached it, so its result is kept: /codex:result ${job.id}`
+      : `Cancelled ${job.id}.`,
     ""
   ];
 
@@ -1336,7 +1338,7 @@ export function renderAllWorkspacesStatus(snapshot) {
 export function renderClearReport(report) {
   const lines = ["# Codex Clear", ""];
   const touched = report.workspaces.filter(
-    (workspace) => workspace.removed.length > 0 || workspace.kept.length > 0 || workspace.stateRemoved
+    (workspace) => workspace.removed.length > 0 || workspace.kept.length > 0 || (workspace.retry ?? []).length > 0 || workspace.stateRemoved
   );
   if (touched.length === 0) {
     lines.push(report.jobId ? `No finished job matched "${report.jobId}".` : "No finished Codex jobs to clear.");
@@ -1349,6 +1351,11 @@ export function renderClearReport(report) {
     if (workspace.kept.length > 0) {
       parts.push(
         `kept ${pluralize(workspace.kept.length, "active job")} (${workspace.kept.join(", ")}); cancel it with \`/codex:cancel <job-id>\` first to clear it`
+      );
+    }
+    if ((workspace.retry ?? []).length > 0) {
+      parts.push(
+        `kept ${pluralize(workspace.retry.length, "finished job")} whose Codex thread could not be ${report.deletion ? "deleted" : "archived"} (${workspace.retry.join(", ")}); run the same command again once the thread is free`
       );
     }
     if (workspace.stateRemoved) {

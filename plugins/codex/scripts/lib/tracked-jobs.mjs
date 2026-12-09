@@ -239,41 +239,9 @@ export async function runTrackedJob(job, runner, options = {}) {
   writeJobFile(job.workspaceRoot, job.id, runningRecord);
   upsertJob(job.workspaceRoot, runningRecord);
 
+  let execution;
   try {
-    const execution = await runner();
-    const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
-    const completedAt = nowIso();
-    // A turn can fail on the Codex side without throwing; keep its reason with the job.
-    const failure =
-      completionStatus === "failed" && execution.errorMessage ? { errorMessage: execution.errorMessage } : {};
-    const runtime = pickRuntime(execution);
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      pid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      completedAt,
-      ...failure,
-      ...runtime,
-      result: execution.payload,
-      rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      summary: execution.summary,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      pid: null,
-      completedAt,
-      ...failure,
-      ...runtime
-    });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
-    return execution;
+    execution = await runner();
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
@@ -297,4 +265,57 @@ export async function runTrackedJob(job, runner, options = {}) {
     });
     throw error;
   }
+
+  const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
+  const completedAt = nowIso();
+  // A turn can fail on the Codex side without throwing; keep its reason with the job.
+  const failure =
+    completionStatus === "failed" && execution.errorMessage ? { errorMessage: execution.errorMessage } : {};
+  const runtime = pickRuntime(execution);
+  // The run is over and has its result. A record of it that cannot be written (a file Windows or
+  // a virus scanner holds, a full disk) must not turn it into a failed run: each record below is
+  // tried on its own, and the next command that lists jobs brings the index in line with the job
+  // file when only the index was missed.
+  const recordingErrors = [];
+  const record = (write) => {
+    try {
+      write();
+    } catch (error) {
+      recordingErrors.push(error instanceof Error ? error.message : String(error));
+    }
+  };
+  record(() =>
+    writeJobFile(job.workspaceRoot, job.id, {
+      ...runningRecord,
+      status: completionStatus,
+      threadId: execution.threadId ?? null,
+      turnId: execution.turnId ?? null,
+      pid: null,
+      phase: completionStatus === "completed" ? "done" : "failed",
+      completedAt,
+      ...failure,
+      ...runtime,
+      result: execution.payload,
+      rendered: execution.rendered
+    })
+  );
+  record(() =>
+    upsertJob(job.workspaceRoot, {
+      id: job.id,
+      status: completionStatus,
+      threadId: execution.threadId ?? null,
+      turnId: execution.turnId ?? null,
+      summary: execution.summary,
+      phase: completionStatus === "completed" ? "done" : "failed",
+      pid: null,
+      completedAt,
+      ...failure,
+      ...runtime
+    })
+  );
+  record(() => appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered));
+  if (recordingErrors.length > 0) {
+    process.stderr.write(`[codex] The run finished, but part of its record could not be written: ${recordingErrors.join("; ")}\n`);
+  }
+  return execution;
 }

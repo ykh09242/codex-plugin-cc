@@ -59,3 +59,53 @@ test("clear --delete-threads keeps a thread a kept job still uses, and refuses -
   assert.notEqual(both.status, 0);
   assert.match(both.stderr, /Choose --archive-threads \(reversible with `codex unarchive`\) or --delete-threads \(permanent\), not both\./);
 });
+
+test("a job whose Codex thread could not be archived stays, so the same clear can be run again", () => {
+  const { repo, env, readFakeState } = setUp();
+  const done = JSON.parse(run("node", [SCRIPT, "task", "--json", "first task"], { cwd: repo, env }).stdout);
+  const jobId = JSON.parse(run("node", [SCRIPT, "result", "--json"], { cwd: repo, env }).stdout).job.id;
+  // Stop the runtime the task left, so each clear starts its own Codex with the environment below.
+  run("node", [path.join(ROOT, "plugins", "codex", "scripts", "session-lifecycle-hook.mjs"), "SessionEnd"], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo, session_id: "other-session" })
+  });
+
+  const failed = run("node", [SCRIPT, "clear", jobId, "--archive-threads", "--json"], {
+    cwd: repo,
+    env: { ...env, FAKE_CODEX_THREAD_CLEANUP_FAILS: "1" }
+  });
+  assert.equal(failed.status, 1);
+  const report = JSON.parse(failed.stdout);
+  assert.deepEqual(report.workspaces[0].removed, []);
+  assert.deepEqual(report.workspaces[0].retry, [jobId]);
+  assert.equal(report.archive.failed[0].threadId, done.threadId);
+
+  const text = run("node", [SCRIPT, "clear", jobId, "--archive-threads"], { cwd: repo, env: { ...env, FAKE_CODEX_THREAD_CLEANUP_FAILS: "1" } });
+  assert.match(text.stdout, new RegExp(`kept 1 finished job whose Codex thread could not be archived \\(${jobId}\\); run the same command again once the thread is free`));
+
+  const retried = run("node", [SCRIPT, "clear", jobId, "--archive-threads", "--json"], { cwd: repo, env });
+  assert.equal(retried.status, 0, retried.stderr);
+  const second = JSON.parse(retried.stdout);
+  assert.deepEqual(second.workspaces[0].removed, [jobId]);
+  assert.deepEqual(second.archive.archived, [done.threadId]);
+  assert.deepEqual(readFakeState().archivedThreads, [done.threadId]);
+});
+
+test("clearing another repository's job asks that repository's Codex to archive its thread", () => {
+  const { repo, env, readFakeState } = setUp();
+  const other = makeTempDir();
+  initGitRepo(other);
+  fs.writeFileSync(path.join(other, "README.md"), "other\n");
+  run("git", ["add", "README.md"], { cwd: other });
+  run("git", ["commit", "-m", "init"], { cwd: other });
+
+  const done = JSON.parse(run("node", [SCRIPT, "task", "--json", "work in the other repository"], { cwd: other, env }).stdout);
+  const jobId = JSON.parse(run("node", [SCRIPT, "result", "--json"], { cwd: other, env }).stdout).job.id;
+
+  const cleared = run("node", [SCRIPT, "clear", jobId, "--archive-threads", "--json"], { cwd: repo, env });
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.deepEqual(JSON.parse(cleared.stdout).archive.archived, [done.threadId]);
+  // The thread is open in the runtime of the repository that ran the job; only it may archive it.
+  assert.deepEqual(readFakeState().threadCleanupCwds.map((cwd) => fs.realpathSync.native(cwd)), [fs.realpathSync.native(other)]);
+});

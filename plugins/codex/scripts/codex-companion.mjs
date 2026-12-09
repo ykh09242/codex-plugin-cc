@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import { loadBrokerSession } from "./lib/broker-lifecycle.mjs";
+import { COMMAND_OPTIONS, commandUsageLines, renderUsage } from "./lib/command-options.mjs";
 import {
     archiveCodexThreads,
     deleteCodexThreads,
@@ -48,7 +49,7 @@ import {
   snapshotPatch,
   snapshotWorkingTree
 } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, isProcessAlive, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -125,25 +126,7 @@ const RETIRED_MODEL_ALIASES = new Map([
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
 
 function printUsage() {
-  console.log(
-    [
-      "Usage:",
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--review-gate-max-blocks <n>] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
-      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>|--commit <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--output-schema <file>] [--reasoning-summary <auto|concise|detailed|none>] [--resume-last [job-id]|--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
-      "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
-      "  node scripts/codex-companion.mjs status [job-id] [--all] [--all-workspaces] [--json]",
-      "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
-      "  node scripts/codex-companion.mjs steer [job-id] [--queue] [--model <model>] [--effort <effort>] [--speed <fast|standard>] [message] [--json]",
-      "  node scripts/codex-companion.mjs steer [job-id] --queued|--unqueue <number|all>|--send-now <number|all> [--json]",
-      "  node scripts/codex-companion.mjs steer [job-id] --edit <number> <message> [--json]",
-      "  node scripts/codex-companion.mjs ask [job-id] <question> [--json]",
-      "  node scripts/codex-companion.mjs undo [job-id] [--dry-run] [--json]",
-      "  node scripts/codex-companion.mjs clear [job-id] [--all-workspaces] [--archive-threads] [--json]"
-    ].join("\n")
-  );
+  console.log(renderUsage());
 }
 
 function outputResult(value, asJson) {
@@ -390,14 +373,37 @@ function normalizeArgv(argv) {
   return argv;
 }
 
-function parseCommandInput(argv, config = {}) {
-  return parseArgs(normalizeArgv(argv), {
-    ...config,
-    aliasMap: {
-      C: "cwd",
-      ...(config.aliasMap ?? {})
-    }
-  });
+/**
+ * Parses a subcommand's arguments with the options `COMMAND_OPTIONS` lists for it. A command that
+ * takes no free text refuses an option it does not know and words beyond its job id: taken as
+ * text, a mistyped `--dry-run` was dropped and the command went on to change things.
+ */
+function parseCommandInput(argv, command) {
+  const config = COMMAND_OPTIONS[command];
+  const usage = commandUsageLines(command).map((line) => `  /codex:${line}`).join("\n");
+  const withUsage = (message) => (usage ? `${message}\nUsage:\n${usage}` : message);
+  let parsed;
+  try {
+    parsed = parseArgs(normalizeArgv(argv), {
+      ...config,
+      aliasMap: {
+        C: "cwd"
+      }
+    });
+  } catch (error) {
+    throw new Error(withUsage(error instanceof Error ? error.message : String(error)), { cause: error });
+  }
+  if (config.strict && parsed.positionals.length > config.maxPositionals) {
+    const extra = parsed.positionals.slice(config.maxPositionals).join(" ");
+    throw new Error(
+      withUsage(
+        config.maxPositionals === 0
+          ? `/codex:${command} takes no text; got "${extra}".`
+          : `/codex:${command} takes one job id; got "${extra}" as well.`
+      )
+    );
+  }
+  return parsed;
 }
 
 function warnAboutUnknownOptions(unknownOptions = [], treatedAs) {
@@ -595,10 +601,7 @@ function parseMaxBlocks(value) {
 }
 
 async function handleSetup(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "review-gate-model", "review-gate-effort", "review-gate-max-blocks", "windows-sandbox"],
-    booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
-  });
+  const { options } = parseCommandInput(argv, "setup");
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
     throw new Error("Choose either --enable-review-gate or --disable-review-gate.");
@@ -1450,10 +1453,7 @@ function enqueueBackgroundTask(cwd, job, request) {
 
 async function handleReviewCommand(argv, config) {
   const nativeReview = config.reviewName === "Review";
-  const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["base", "scope", "commit", "model", "effort", "cwd"],
-    booleanOptions: ["json", "background", "wait"]
-  });
+  const { options, positionals, unknownOptions } = parseCommandInput(argv, config.command);
 
   if (nativeReview && unknownOptions.length > 0) {
     throw new Error(
@@ -1509,17 +1509,14 @@ async function handleReviewCommand(argv, config) {
 
 async function handleReview(argv) {
   return handleReviewCommand(argv, {
+    command: "review",
     reviewName: "Review",
     validateRequest: validateNativeReviewRequest
   });
 }
 
 async function handleTask(argv) {
-  const { options, positionals, unknownOptions } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image", "permissions", "output-schema", "reasoning-summary"],
-    repeatableOptions: ["image"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
-  });
+  const { options, positionals, unknownOptions } = parseCommandInput(argv, "task");
   warnAboutUnknownOptions(unknownOptions, "prompt text");
 
   const cwd = resolveCommandCwd(options);
@@ -1632,10 +1629,7 @@ async function handleTask(argv) {
 }
 
 async function handleTransfer(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "source"],
-    booleanOptions: ["json"]
-  });
+  const { options } = parseCommandInput(argv, "transfer");
 
   const cwd = resolveCommandCwd(options);
   const { payload, rendered } = await executeTransfer(cwd, {
@@ -1645,9 +1639,7 @@ async function handleTransfer(argv) {
 }
 
 async function handleTaskWorker(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "job-id"]
-  });
+  const { options } = parseCommandInput(argv, "task-worker");
 
   if (!options["job-id"]) {
     throw new Error("Missing required --job-id for task-worker.");
@@ -1690,10 +1682,7 @@ async function handleTaskWorker(argv) {
 }
 
 async function handleStatus(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "timeout-ms", "poll-interval-ms"],
-    booleanOptions: ["json", "all", "wait", "all-workspaces"]
-  });
+  const { options, positionals } = parseCommandInput(argv, "status");
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
@@ -1735,10 +1724,7 @@ async function handleStatus(argv) {
 }
 
 async function handleResult(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json", "diff"]
-  });
+  const { options, positionals } = parseCommandInput(argv, "result");
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
@@ -1769,10 +1755,7 @@ function readJobDiff(storedJob) {
 }
 
 function handleTaskResumeCandidate(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json"]
-  });
+  const { options } = parseCommandInput(argv, "task-resume-candidate");
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
@@ -1804,10 +1787,7 @@ function handleTaskResumeCandidate(argv) {
 }
 
 async function handleClear(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json", "all-workspaces", "archive-threads", "delete-threads"]
-  });
+  const { options, positionals } = parseCommandInput(argv, "clear");
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
@@ -1831,34 +1811,57 @@ async function handleClear(argv) {
     targets = [other ? { workspaceRoot: other.workspaceRoot, exists: other.exists } : { workspaceRoot: current, exists: true }];
   }
 
-  const results = targets.map((target) =>
-    clearFinishedJobs(target.workspaceRoot, {
-      jobId: reference || null,
-      // The settings and state of a folder that is gone have nothing left to serve.
-      removeStateWhenEmpty: !target.exists
-    })
-  );
+  const clearOptions = (target) => ({
+    jobId: reference || null,
+    // The settings and state of a folder that is gone have nothing left to serve.
+    removeStateWhenEmpty: !target.exists
+  });
 
+  // Codex's threads go first, and the plugin's records after: a job whose thread could not be
+  // archived or deleted stays in the list, so the same command finds it again.
   let archive = null;
   let deletion = null;
+  const heldBack = targets.map(() => new Set());
   if (options["archive-threads"] || options["delete-threads"]) {
-    const keptThreads = new Set(results.flatMap((result) => result.remaining.map((job) => job.threadId)).filter(Boolean));
-    // Only task threads persist in Codex; review threads are ephemeral and already gone.
-    const candidates = [
-      ...new Set(
-        results.flatMap((result) =>
-          result.removed.filter((job) => job.jobClass === "task" && job.threadId).map((job) => job.threadId)
-        )
-      )
-    ];
-    const skipped = candidates.filter((threadId) => keptThreads.has(threadId));
-    const threadIds = candidates.filter((threadId) => !keptThreads.has(threadId));
+    const plans = targets.map((target) => clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), dryRun: true }));
+    const keptThreads = new Set(plans.flatMap((plan) => plan.remaining.map((job) => job.threadId)).filter(Boolean));
+    const outcome = { done: [], failed: [], skipped: [] };
+    const handled = new Set();
+    for (const [index, plan] of plans.entries()) {
+      // Only task threads persist in Codex; review threads are ephemeral and already gone.
+      const candidates = [...new Set(plan.removed.filter((job) => job.jobClass === "task" && job.threadId).map((job) => job.threadId))];
+      outcome.skipped.push(...candidates.filter((threadId) => keptThreads.has(threadId) && !outcome.skipped.includes(threadId)));
+      const threadIds = candidates.filter((threadId) => !keptThreads.has(threadId) && !handled.has(threadId));
+      for (const threadId of threadIds) {
+        handled.add(threadId);
+      }
+      // A thread is open in the runtime of the repository that ran its job, and only that Codex
+      // may archive or delete it: ask from there, not from where this command was typed.
+      const threadCwd = targets[index].exists ? plan.workspaceRoot : cwd;
+      const result = options["delete-threads"]
+        ? await deleteCodexThreads(threadCwd, threadIds)
+        : await archiveCodexThreads(threadCwd, threadIds);
+      outcome.done.push(...(result.deleted ?? result.archived));
+      outcome.failed.push(...result.failed);
+    }
+    const failedThreads = new Set(outcome.failed.map((failure) => failure.threadId));
+    for (const [index, plan] of plans.entries()) {
+      for (const job of plan.removed) {
+        if (job.threadId && failedThreads.has(job.threadId)) {
+          heldBack[index].add(job.id);
+        }
+      }
+    }
     if (options["delete-threads"]) {
-      deletion = { ...(await deleteCodexThreads(cwd, threadIds)), skipped };
+      deletion = { deleted: outcome.done, failed: outcome.failed, skipped: outcome.skipped };
     } else {
-      archive = { ...(await archiveCodexThreads(cwd, threadIds)), skipped };
+      archive = { archived: outcome.done, failed: outcome.failed, skipped: outcome.skipped };
     }
   }
+
+  const results = targets.map((target, index) =>
+    clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), holdBack: heldBack[index] })
+  );
 
   const report = {
     jobId: reference || null,
@@ -1867,6 +1870,7 @@ async function handleClear(argv) {
       exists: targets[index].exists,
       removed: result.removed.map((job) => job.id),
       kept: result.kept.map((job) => job.id),
+      ...(result.heldBack.length > 0 ? { retry: result.heldBack.map((job) => job.id) } : {}),
       stateRemoved: result.stateRemoved
     })),
     archive,
@@ -1879,10 +1883,7 @@ async function handleClear(argv) {
 }
 
 async function handleCancel(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json"]
-  });
+  const { options, positionals } = parseCommandInput(argv, "cancel");
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
@@ -1911,8 +1912,11 @@ async function handleCancel(argv) {
   // jobs and commands still use: on Windows, end the worker without the processes below it.
   const sharedRuntime = interrupt.transport === "broker" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
   terminateProcessTree(job.pid ?? Number.NaN, { tree: !sharedRuntime });
-  appendLogLine(job.logFile, "Cancelled by user.");
+  await waitForProcessExit(job.pid ?? Number.NaN);
 
+  // The job may have finished while the interrupt was on its way: its worker then recorded the
+  // result, which a cancel must not write over. Decide under the state lock, from what is stored
+  // now and not from what this command read before it waited.
   const completedAt = nowIso();
   const nextJob = {
     ...job,
@@ -1922,24 +1926,62 @@ async function handleCancel(argv) {
     completedAt,
     errorMessage: "Cancelled by user."
   };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
+  let finished = null;
+  updateState(workspaceRoot, (state) => {
+    const indexed = state.jobs.find((entry) => entry.id === job.id) ?? null;
+    const stored = readStoredJob(workspaceRoot, job.id);
+    const final = [stored, indexed].find((entry) => entry?.status === "completed" || entry?.status === "failed") ?? null;
+    if (final) {
+      finished = { ...job, ...(indexed ?? {}), status: final.status };
+      if (indexed && indexed.status !== final.status) {
+        // The worker wrote its job file and was stopped before it reached the index.
+        Object.assign(indexed, {
+          status: final.status,
+          phase: final.phase ?? (final.status === "completed" ? "done" : "failed"),
+          pid: null,
+          completedAt: final.completedAt ?? completedAt,
+          updatedAt: completedAt
+        });
+      }
+      return;
+    }
+    writeJobFile(workspaceRoot, job.id, {
+      ...(stored ?? existing),
+      ...nextJob,
+      cancelledAt: completedAt
+    });
+    if (indexed) {
+      Object.assign(indexed, {
+        status: "cancelled",
+        phase: "cancelled",
+        pid: null,
+        errorMessage: "Cancelled by user.",
+        completedAt,
+        updatedAt: completedAt
+      });
+    }
   });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
 
+  if (finished) {
+    appendLogLine(job.logFile, `A cancel arrived as the job finished (${finished.status}); its result is kept.`);
+    const payload = {
+      jobId: job.id,
+      status: finished.status,
+      cancelled: false,
+      title: job.title,
+      turnInterruptAttempted: interrupt.attempted,
+      turnInterrupted: interrupt.interrupted,
+      backgroundStopped: Boolean(interrupt.backgroundStopped)
+    };
+    outputCommandResult(payload, renderCancelReport(finished, { finished: true, backgroundStopped: Boolean(interrupt.backgroundStopped) }), options.json);
+    return;
+  }
+
+  appendLogLine(job.logFile, "Cancelled by user.");
   const payload = {
     jobId: job.id,
     status: "cancelled",
+    cancelled: true,
     title: job.title,
     turnInterruptAttempted: interrupt.attempted,
     turnInterrupted: interrupt.interrupted,
@@ -1952,15 +1994,23 @@ async function handleCancel(argv) {
   outputCommandResult(payload, renderCancelReport(nextJob, { backgroundStopped: Boolean(interrupt.backgroundStopped) }), options.json);
 }
 
+/** Waits a moment for a process that was just told to stop, so nothing it still writes comes after what is read next. */
+async function waitForProcessExit(pid, timeoutMs = 2000) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (isProcessAlive(pid) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 // Rescue job ids start with "task-"; any other first word belongs to the message.
 const TASK_JOB_REFERENCE = /^task-[a-z0-9-]+$/i;
 const ANY_JOB_REFERENCE = /^(task|review)-[a-z0-9-]+$/i;
 
 async function handleAsk(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json"]
-  });
+  const { options, positionals } = parseCommandInput(argv, "ask");
   const cwd = resolveCommandCwd(options);
   // A review's id is taken as a reference too, so the error can say why it cannot be asked.
   const reference = ANY_JOB_REFERENCE.test(positionals[0] ?? "") ? positionals[0] : "";
@@ -2004,10 +2054,7 @@ function describeUndoChange(entry) {
 }
 
 async function handleUndo(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json", "dry-run"]
-  });
+  const { options, positionals } = parseCommandInput(argv, "undo");
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
@@ -2054,10 +2101,7 @@ async function handleUndo(argv) {
 }
 
 async function handleSteer(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "model", "effort", "speed", "unqueue", "edit", "send-now"],
-    booleanOptions: ["json", "queue", "queued"]
-  });
+  const { options, positionals } = parseCommandInput(argv, "steer");
   const queue = Boolean(options.queue);
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
@@ -2215,6 +2259,7 @@ async function main() {
       break;
     case "adversarial-review":
       await handleReviewCommand(argv, {
+        command: "adversarial-review",
         reviewName: "Adversarial Review"
       });
       break;
