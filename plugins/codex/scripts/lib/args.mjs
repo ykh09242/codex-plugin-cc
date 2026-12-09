@@ -7,6 +7,9 @@ export function parseArgs(argv, config = {}) {
     options[key] = repeatableOptions.has(key) ? [...(options[key] ?? []), value] : value;
   };
   const aliasMap = config.aliasMap ?? {};
+  // A strict command takes only its own options and plain words (a job id): an option it does not
+  // know is a mistake to report, not a word to pass along, wherever it stands before a "--".
+  const strict = Boolean(config.strict);
   const options = {};
   const positionals = [];
   // Unrecognized --options seen before any positional text: almost certainly a mistyped or
@@ -41,7 +44,13 @@ export function parseArgs(argv, config = {}) {
       const key = aliasMap[rawKey] ?? rawKey;
 
       if (booleanOptions.has(key)) {
-        options[key] = inlineValue === undefined ? true : inlineValue !== "false";
+        // Only true and false: reading any other value as "on" turned `--delete-threads=no` into
+        // a delete.
+        const inline = inlineValue?.toLowerCase();
+        if (inline !== undefined && inline !== "true" && inline !== "false") {
+          throw new Error(`--${rawKey} is on or off and takes no value; got "${token}". Use --${rawKey}, or --${rawKey}=false to turn it off.`);
+        }
+        options[key] = inline !== "false";
         continue;
       }
 
@@ -57,6 +66,9 @@ export function parseArgs(argv, config = {}) {
         continue;
       }
 
+      if (strict) {
+        throw new Error(`Unknown option ${separator === -1 ? token : `--${rawKey}`}.`);
+      }
       if (positionals.length === 0) {
         unknownOptions.push(token);
       }
@@ -82,6 +94,9 @@ export function parseArgs(argv, config = {}) {
       continue;
     }
 
+    if (strict) {
+      throw new Error(`Unknown option ${token}.`);
+    }
     positionals.push(token);
   }
 

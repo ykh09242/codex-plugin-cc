@@ -44,3 +44,22 @@ test("parseArgs reports only unrecognized options that come before any text", ()
   assert.deepEqual(parseArgs(["fix", "--bogus"]).unknownOptions, []);
   assert.deepEqual(parseArgs(["--", "--bogus"]).unknownOptions, []);
 });
+
+test("an on/off option takes only true or false as an inline value", () => {
+  const config = { booleanOptions: ["dry-run", "delete-threads"] };
+  assert.deepEqual(parseArgs(["--dry-run"], config).options, { "dry-run": true });
+  assert.deepEqual(parseArgs(["--dry-run=true"], config).options, { "dry-run": true });
+  assert.deepEqual(parseArgs(["--dry-run=FALSE"], config).options, { "dry-run": false });
+  assert.throws(() => parseArgs(["--delete-threads=no"], config), /--delete-threads is on or off and takes no value; got "--delete-threads=no"/);
+  assert.throws(() => parseArgs(["--dry-run=0"], config), /takes no value/);
+});
+
+test("a strict command refuses an option it does not know, wherever it stands", () => {
+  const config = { valueOptions: ["cwd"], booleanOptions: ["dry-run"], aliasMap: { C: "cwd" }, strict: true };
+  assert.throws(() => parseArgs(["--dryrun"], config), /Unknown option --dryrun\./);
+  assert.throws(() => parseArgs(["task-1", "--dryrun"], config), /Unknown option --dryrun\./);
+  assert.throws(() => parseArgs(["task-1", "--dry=1"], config), /Unknown option --dry\./);
+  assert.throws(() => parseArgs(["task-1", "-n"], config), /Unknown option -n\./);
+  assert.deepEqual(parseArgs(["task-1", "--dry-run", "-C", "x"], config).options, { "dry-run": true, cwd: "x" });
+  assert.deepEqual(parseArgs(["--", "--odd-id"], config).positionals, ["--odd-id"]);
+});

@@ -16,6 +16,7 @@ import {
   resolveStateFile,
   saveState,
   upsertJob,
+  withStateLock,
   writeJobFile
 } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -219,4 +220,128 @@ test("state files record their workspace so every workspace can be listed", () =
       process.env.CLAUDE_PLUGIN_DATA = previousPluginDataDir;
     }
   }
+});
+
+test("a write waits for a lock a live process still holds instead of going ahead without it", async () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  fs.mkdirSync(stateDir, { recursive: true });
+  const lockPath = path.join(stateDir, "state.lock");
+  const stateFile = resolveStateFile(workspace);
+  const sawFile = path.join(workspace, "state-at-release.txt");
+  // A holder that keeps the lock longer than the five seconds a writer used to wait, then notes
+  // whether anything was written under its lock, and lets go.
+  const holder = spawn(
+    process.execPath,
+    [
+      "-e",
+      `const fs = require("node:fs");
+       const [lockPath, stateFile, sawFile] = process.argv.slice(1);
+       fs.writeFileSync(lockPath, String(process.pid));
+       process.stdout.write("held\\n");
+       setTimeout(() => {
+         fs.writeFileSync(sawFile, fs.existsSync(stateFile) ? "written" : "untouched");
+         fs.rmSync(lockPath, { force: true });
+       }, 6500);`,
+      lockPath,
+      stateFile,
+      sawFile
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] }
+  );
+  await new Promise((resolve) => holder.stdout.once("data", resolve));
+
+  upsertJob(workspace, { id: "job-behind-live-lock", status: "completed" });
+  await new Promise((resolve) => holder.once("exit", resolve));
+
+  assert.equal(fs.readFileSync(sawFile, "utf8"), "untouched");
+  assert.deepEqual(loadState(workspace).jobs.map((job) => job.id), ["job-behind-live-lock"]);
+});
+
+test("releasing the state lock leaves a lock another process took over in the meantime", () => {
+  const workspace = makeTempDir();
+  const lockPath = path.join(resolveStateDir(workspace), "state.lock");
+  const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+  try {
+    withStateLock(workspace, () => {
+      // What a process that judged this lock stale would do: remove it and take its own.
+      fs.writeFileSync(lockPath, `${other.pid}:taken-over`, "utf8");
+    });
+    assert.equal(fs.readFileSync(lockPath, "utf8"), `${other.pid}:taken-over`);
+  } finally {
+    other.kill();
+    fs.rmSync(lockPath, { force: true });
+  }
+});
+
+test("a state file that cannot be read stops the update instead of deleting every job", () => {
+  const workspace = makeTempDir();
+  upsertJob(workspace, { id: "job-kept", status: "completed", logFile: null });
+  writeJobFile(workspace, "job-kept", { id: "job-kept", status: "completed", result: "answer" });
+  const stateFile = resolveStateFile(workspace);
+  const before = fs.readFileSync(stateFile, "utf8");
+
+  // What Windows does while a virus scanner or a rename holds the file.
+  const originalRead = fs.readFileSync;
+  fs.readFileSync = (target, ...rest) => {
+    if (target === stateFile) {
+      throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+    }
+    return originalRead(target, ...rest);
+  };
+  try {
+    assert.throws(() => upsertJob(workspace, { id: "job-new", status: "running" }), /state file/i);
+    assert.throws(() => loadState(workspace), /state file/i);
+  } finally {
+    fs.readFileSync = originalRead;
+  }
+
+  assert.equal(fs.readFileSync(stateFile, "utf8"), before);
+  assert.equal(fs.existsSync(resolveJobFile(workspace, "job-kept")), true);
+});
+
+test("a state file that is briefly unreadable while it is being saved costs no job its files", () => {
+  const workspace = makeTempDir();
+  upsertJob(workspace, { id: "job-old", status: "completed", logFile: null });
+  writeJobFile(workspace, "job-old", { id: "job-old", status: "completed", result: "answer" });
+  const stateFile = resolveStateFile(workspace);
+
+  // The read that loads the state for the update fails through all its retries; the reads after
+  // it work again. Taking the failed read for "no jobs yet" deleted job-old's files on the save.
+  const originalRead = fs.readFileSync;
+  let failures = 0;
+  fs.readFileSync = (target, ...rest) => {
+    if (target === stateFile && failures < 6) {
+      failures += 1;
+      throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+    }
+    return originalRead(target, ...rest);
+  };
+  try {
+    upsertJob(workspace, { id: "job-new", status: "running" });
+  } catch {
+    // Refusing the update is fine; losing job-old is not.
+  } finally {
+    fs.readFileSync = originalRead;
+  }
+
+  assert.equal(fs.existsSync(resolveJobFile(workspace, "job-old")), true);
+  assert.equal(loadState(workspace).jobs.some((job) => job.id === "job-old"), true);
+});
+
+test("a state file that is not valid JSON is set aside, and the jobs' files stay", () => {
+  const workspace = makeTempDir();
+  upsertJob(workspace, { id: "job-old", status: "completed", logFile: null });
+  writeJobFile(workspace, "job-old", { id: "job-old", status: "completed", result: "answer" });
+  const stateFile = resolveStateFile(workspace);
+  fs.writeFileSync(stateFile, "{ not json", "utf8");
+
+  assert.deepEqual(loadState(workspace).jobs, []);
+  upsertJob(workspace, { id: "job-new", status: "running" });
+
+  assert.deepEqual(loadState(workspace).jobs.map((job) => job.id), ["job-new"]);
+  assert.equal(fs.existsSync(resolveJobFile(workspace, "job-old")), true);
+  const setAside = fs.readdirSync(path.dirname(stateFile)).filter((name) => name.startsWith("state.json.corrupt"));
+  assert.equal(setAside.length, 1);
+  assert.equal(fs.readFileSync(path.join(path.dirname(stateFile), setAside[0]), "utf8"), "{ not json");
 });

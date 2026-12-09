@@ -420,13 +420,22 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const allJobs = reconcileStaleJobs(workspaceRoot);
-  const jobs = sortJobsNewestFirst(reference ? allJobs : filterJobsForCurrentSession(allJobs));
-  const selected = matchJobReference(
-    jobs,
-    reference,
-    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
-  );
+  const isFinished = (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled";
 
+  if (reference) {
+    // A named job is looked up among all of them, so one that has not finished is reported as
+    // still running instead of as unknown.
+    const named = matchJobReference(sortJobsNewestFirst(allJobs), reference);
+    if (isFinished(named)) {
+      return { workspaceRoot, job: named };
+    }
+    throw new Error(
+      `Job ${named.id} is still ${named.status}. Check /codex:status ${named.id} and try again once it finishes.`
+    );
+  }
+
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(allJobs));
+  const selected = matchJobReference(jobs, reference, isFinished);
   if (selected) {
     return { workspaceRoot, job: selected };
   }
@@ -434,10 +443,6 @@ export function resolveResultJob(cwd, reference) {
   const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
   if (active) {
     throw new Error(`Job ${active.id} is still ${active.status}. Check /codex:status and try again once it finishes.`);
-  }
-
-  if (reference) {
-    throw new Error(`No finished job found for "${reference}". Run /codex:status to inspect active jobs.`);
   }
 
   throw new Error("No finished Codex jobs found for this repository yet.");
@@ -657,15 +662,24 @@ export function findJobWorkspace(cwd, reference) {
  * Removes finished job records, their job files and logs from one workspace. Queued and running
  * jobs are kept. With `jobId`, only that job (an id or unique prefix) is considered. A workspace
  * whose folder no longer exists loses its whole state directory once no job is left in it.
+ * `holdBack` names finished jobs to leave for now (their Codex thread could not be cleaned up, and
+ * the job is what a retry finds it by); `dryRun` changes nothing and reports what would happen.
+ * Returns `{ workspaceRoot, removed, kept, heldBack, remaining, stateRemoved }`.
  */
 export function clearFinishedJobs(workspaceRoot, options = {}) {
   const jobs = reconcileStaleJobs(workspaceRoot);
+  const holdBack = options.holdBack ?? new Set();
   const selected = options.jobId ? [matchJobReference(jobs, options.jobId)] : jobs;
-  const removable = new Set(selected.filter((job) => !isActiveStatus(job.status)).map((job) => job.id));
+  const finished = selected.filter((job) => !isActiveStatus(job.status));
+  const removable = new Set(finished.filter((job) => !holdBack.has(job.id)).map((job) => job.id));
+  const heldBack = finished.filter((job) => holdBack.has(job.id));
   const kept = selected.filter((job) => isActiveStatus(job.status));
   const removed = [];
   let remaining = [];
-  if (removable.size > 0) {
+  if (options.dryRun) {
+    removed.push(...jobs.filter((job) => removable.has(job.id)));
+    remaining = jobs.filter((job) => !removable.has(job.id));
+  } else if (removable.size > 0) {
     updateState(workspaceRoot, (state) => {
       removed.push(...state.jobs.filter((job) => removable.has(job.id) && !isActiveStatus(job.status)));
       const removedIds = new Set(removed.map((job) => job.id));
@@ -677,10 +691,10 @@ export function clearFinishedJobs(workspaceRoot, options = {}) {
   }
 
   let stateRemoved = false;
-  if (options.removeStateWhenEmpty && remaining.length === 0) {
+  if (!options.dryRun && options.removeStateWhenEmpty && remaining.length === 0) {
     removeWorkspaceState(workspaceRoot);
     stateRemoved = true;
   }
 
-  return { workspaceRoot, removed, kept, remaining, stateRemoved };
+  return { workspaceRoot, removed, kept, heldBack, remaining, stateRemoved };
 }

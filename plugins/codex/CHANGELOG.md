@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- The plugin's job list no longer loses jobs when two commands write it at once or its file cannot be read for a moment. A command used to stop waiting for the list's lock after five seconds and write without it while the other command was still at work; it now waits for a holder that is alive, takes over only a lock whose owner is gone or stuck past 30 seconds, and removes only a lock that is still its own. A state file that exists but cannot be opened (Windows or a virus scanner holding it) was taken for an empty one, and the next save then deleted every job's record, log, diff and undo files; the command now stops with the reason and changes nothing, and a state file that is not valid JSON is set aside as `state.json.corrupt-…` with the jobs' own files left in place
+- `/codex:cancel` no longer writes "cancelled" over a job that finished while the cancel was on its way: it looks again once the job's process has stopped, keeps the result the job recorded, and says the job finished first (`cancelled: false` in `--json`)
+- A finished run stays finished when the last line of its log, or its entry in the job list, cannot be written: the run used to be reported and recorded as failed although its answer was saved
+- `/codex:result <job-id>` for a job that is still queued or running says so instead of "No job found"
+- `/codex:undo`, `/codex:clear`, `/codex:cancel`, `/codex:status`, `/codex:result`, `/codex:setup` and `/codex:transfer` stop at an option they do not know or a second job id, with their usage, instead of ignoring it: `/codex:undo <job> --dryrun` used to undo for real. An on/off option takes only `true` or `false` after `=`, so `--delete-threads=no` no longer deletes
+- `/codex:clear --archive-threads` and `--delete-threads` clean up Codex's threads before the plugin's records and keep the job of a thread that could not be archived or deleted, so the same command can be run again; the record used to be gone by then, with only the thread id left to go by. A job from another repository has its thread cleaned up by that repository's Codex runtime, which is the one that has it open, instead of the runtime of the folder the command was typed in
+- `--help` lists every option the commands take (`status --wait`, `result --diff`, `setup --windows-sandbox`, `clear --delete-threads` were missing); the usage lines and the parser now read the same list, and a test keeps them in step
+
 ## 1.5.1
 
 - `/codex:review` and `/codex:adversarial-review` start about a third fewer git processes: the command no longer works out its target twice, and a diff small enough to put in the prompt is read once instead of once to size it and again to include it (an adversarial review of the working tree went from 16 git runs to 11). `/codex:status` reads the end of each job log for its progress lines instead of the whole log, which grows to megabytes in a long job and was read for every running and failed job, every two seconds under `--wait`

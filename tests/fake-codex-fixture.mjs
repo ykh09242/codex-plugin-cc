@@ -645,6 +645,12 @@ rl.on("line", (line) => {
       }
 
       case "thread/delete": {
+        state.threadCleanupCwds = (state.threadCleanupCwds || []).concat(process.cwd());
+        saveState(state);
+        if (process.env.FAKE_CODEX_THREAD_CLEANUP_FAILS) {
+          send({ id: message.id, error: { code: -32600, message: "thread " + message.params.threadId + " has an active writer" } });
+          break;
+        }
         const index = state.threads.findIndex((candidate) => candidate.id === message.params.threadId);
         if (index === -1) {
           send({ id: message.id, error: { code: -32600, message: "thread not found: " + message.params.threadId } });
@@ -658,6 +664,12 @@ rl.on("line", (line) => {
       }
 
       case "thread/archive": {
+        state.threadCleanupCwds = (state.threadCleanupCwds || []).concat(process.cwd());
+        saveState(state);
+        if (process.env.FAKE_CODEX_THREAD_CLEANUP_FAILS) {
+          send({ id: message.id, error: { code: -32600, message: "thread " + message.params.threadId + " has an active writer" } });
+          break;
+        }
         const thread = state.threads.find((candidate) => candidate.id === message.params.threadId);
         if (!thread) {
           send({ id: message.id, error: { code: -32600, message: "thread not found: " + message.params.threadId } });
