@@ -860,11 +860,14 @@ async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
 
-  const target = resolveReviewTarget(request.cwd, {
-    base: request.base,
-    scope: request.scope,
-    commit: request.commit
-  });
+  // The command already resolved it; finding it again cost a dozen git processes.
+  const target =
+    request.target ??
+    resolveReviewTarget(request.cwd, {
+      base: request.base,
+      scope: request.scope,
+      commit: request.commit
+    });
   const focusText = request.focusText?.trim() ?? "";
   const reviewName = request.reviewName ?? "Review";
   if (reviewName === "Review") {
@@ -1490,6 +1493,7 @@ async function handleReviewCommand(argv, config) {
     (progress) =>
       executeReviewRun({
         cwd,
+        target,
         base: options.base,
         scope: options.scope,
         commit: options.commit,
