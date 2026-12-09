@@ -133,6 +133,9 @@ export function startedBeforeLastBoot(startedAt, { now = Date.now(), uptimeSecon
  * job started after the system last did. Without the second check, a job that a restart cut off
  * stays "running" for as long as some other process has its number, and stopping the job stops
  * that process.
+ *
+ * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null } | null | undefined} job
+ * @param {{ isAlive?: (pid: number) => boolean, now?: number, uptimeSeconds?: number }} [options]
  */
 export function isJobWorkerAlive(job, { isAlive = isProcessAlive, now, uptimeSeconds } = {}) {
   return isAlive(job?.pid) && !startedBeforeLastBoot(job?.startedAt ?? job?.createdAt, { now, uptimeSeconds });
