@@ -2030,17 +2030,16 @@ async function getCodexAuthStatusFromClient(client, cwd) {
   }
 }
 
-// One answer per folder for the life of a command: commands checked twice or more per run (the
-// command, then the run it starts), and each check starts Codex twice, which on Windows, through
-// its .cmd shim and a shell, costs a good part of a second every time.
-const availabilityByCwd = new Map();
+// One answer for the life of a command: commands checked twice or more per run (the command, then
+// the run it starts), and each check starts Codex twice, which on Windows, through its .cmd shim
+// and a shell, costs a good part of a second every time. Not one per folder: a command asks from
+// the folder it ran in and from the repository's root, which on Windows can also be spelled with
+// short (8.3) names, and the PATH that finds Codex is the same for all of them.
+let codexAvailability = null;
 
 export function getCodexAvailability(cwd) {
-  const key = path.resolve(cwd ?? process.cwd());
-  if (!availabilityByCwd.has(key)) {
-    availabilityByCwd.set(key, checkCodexAvailability(cwd));
-  }
-  return availabilityByCwd.get(key);
+  codexAvailability ??= checkCodexAvailability(cwd);
+  return codexAvailability;
 }
 
 function checkCodexAvailability(cwd) {
