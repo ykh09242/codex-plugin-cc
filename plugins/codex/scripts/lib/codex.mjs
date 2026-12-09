@@ -24,7 +24,11 @@
  *   pendingCollaborations: Set<string>,
  *   activeSubagentTurns: Set<string>,
  *   completionTimer: ReturnType<typeof setTimeout> | null,
+ *   readLatestTurn: (() => Promise<{ id: string, status: string, error?: unknown } | null>) | null,
  *   lastAgentMessage: string,
+ *   lastAgentMessageId: string | null,
+ *   partialAnswers: Array<{ id: string | null, text: string }>,
+ *   earlierAnswer: string,
  *   reviewText: string,
  *   reasoningSummary: string[],
  *   error: unknown,
@@ -35,10 +39,12 @@
  *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
  *   settingsChange: { model?: string, effort?: string, serviceTier?: string | null } | null,
+ *   nextTurnSettings: { model?: string, effort?: string, serviceTier?: string | null } | null,
  *   hookRuns: Array<{ event: string, status: string, message: string | null, source: string | null }>,
  *   compactions: number,
  *   autoReviews: AutoReviewDecision[],
  *   guardianMessages: string[],
+ *   guardianMessagesUsed: number,
  *   plan: Array<{ step: string, status: string }> | null,
  *   questions: Array<{ header: string | null, question: string, options: string[], assumed: boolean }>,
  *   proposedPlan: string | null,
@@ -508,7 +514,14 @@ function createTurnCaptureState(threadId, options = {}) {
     pendingCollaborations: new Set(),
     activeSubagentTurns: new Set(),
     completionTimer: null,
+    // Asks Codex for the thread's latest turn; set by the capture that owns the client.
+    readLatestTurn: null,
     lastAgentMessage: "",
+    lastAgentMessageId: null,
+    // The parts of the current turn's answer Codex sent ahead of its last message.
+    partialAnswers: [],
+    // The answer of the last earlier turn of this run that gave one.
+    earlierAnswer: "",
     reviewText: "",
     reasoningSummary: [],
     error: null,
@@ -519,10 +532,13 @@ function createTurnCaptureState(threadId, options = {}) {
     tokenUsageByThread: new Map(),
     modelReroute: null,
     settingsChange: null,
+    // Settings changed for the turns Codex starts next, which the running turn does not use.
+    nextTurnSettings: null,
     hookRuns: [],
     compactions: 0,
     autoReviews: [],
     guardianMessages: [],
+    guardianMessagesUsed: 0,
     plan: null,
     questions: [],
     proposedPlan: null,
@@ -539,6 +555,49 @@ function createTurnCaptureState(threadId, options = {}) {
     lastGoalTurn: null,
     onProgress: options.onProgress ?? null
   };
+}
+
+/**
+ * The current turn's answer: the parts Codex marked as answer text while it worked
+ * (`partial_answer`), in order, then its last message. A last message that already contains a
+ * part shows it once.
+ */
+function composeTurnAnswer(state) {
+  const last = state.lastAgentMessage ?? "";
+  const parts = state.partialAnswers.filter((part) => part.text.trim());
+  if (parts.length === 0) {
+    return last;
+  }
+  if (parts.some((part) => part.id === state.lastAgentMessageId)) {
+    return parts.map((part) => part.text).join("\n\n");
+  }
+  return [...parts.filter((part) => !last.includes(part.text.trim())).map((part) => part.text), last].filter((text) => text.trim()).join("\n\n");
+}
+
+/**
+ * A later turn of the same run begins (a goal's next turn, a queued follow-up): its answer, its
+ * plan and its outcome are its own. What the turn before it answered is kept apart, for a turn
+ * that ends without an answer.
+ */
+function beginLaterTurn(state, turnId) {
+  const answer = [composeTurnAnswer(state).trim(), state.proposedPlan ?? ""].filter(Boolean).join("\n\n");
+  if (answer) {
+    state.earlierAnswer = answer;
+  }
+  state.lastAgentMessage = "";
+  state.lastAgentMessageId = null;
+  state.partialAnswers = [];
+  state.proposedPlan = null;
+  state.finalAnswerSeen = false;
+  state.error = null;
+  state.turnId = turnId ?? state.turnId;
+  if (state.nextTurnSettings) {
+    // Settings changed for the thread's next turns are this turn's.
+    const fields = describeChangedSettings(state.nextTurnSettings);
+    state.settingsChange = { ...state.settingsChange, ...state.nextTurnSettings };
+    state.nextTurnSettings = null;
+    emitProgress(state.onProgress, `This turn runs with the settings changed earlier: ${fields.summary}.`, null, fields.job);
+  }
 }
 
 // After a goal turn ends with the goal still active, Codex starts the next one at once; this long
@@ -576,7 +635,7 @@ function recordGoal(state, goal) {
   }
 }
 
-function startGoalTurn(state) {
+function startGoalTurn(state, turnId) {
   if (state.goalIdleTimer) {
     clearTimeout(state.goalIdleTimer);
     state.goalIdleTimer = null;
@@ -584,9 +643,10 @@ function startGoalTurn(state) {
   if (!state.goalTurnActive) {
     state.goalTurnActive = true;
     state.goalTurnCount += 1;
-    // A later turn's answer replaces an earlier one, and an earlier turn's error no longer counts.
-    state.finalAnswerSeen = false;
-    state.error = null;
+    beginLaterTurn(state, turnId);
+  } else {
+    // The run's first turn: the one it reports until Codex starts another.
+    state.turnId = turnId ?? state.turnId;
   }
 }
 
@@ -631,10 +691,7 @@ function startFollowUpTurn(state, turnId) {
   }
   state.awaitingFollowUp = false;
   state.followUpTurns += 1;
-  state.turnId = turnId ?? state.turnId;
-  // The follow-up's answer replaces the earlier one, and an earlier turn's error no longer counts.
-  state.finalAnswerSeen = false;
-  state.error = null;
+  beginLaterTurn(state, turnId);
 }
 
 function recordPlan(state, params) {
@@ -678,11 +735,18 @@ function describeAutoReviewAction(action) {
 
 function recordAutoReview(state, params) {
   const review = params?.review ?? {};
+  const status = review.status ?? "unknown";
+  // A warning names no decision. One that arrived since the last decision can explain a request
+  // the reviewer turned down without a reason of its own; an approval has none to borrow, and a
+  // warning seen before an earlier decision belongs to that one.
+  const freshWarnings = state.guardianMessages.slice(state.guardianMessagesUsed);
+  state.guardianMessagesUsed = state.guardianMessages.length;
+  const ownRationale = typeof review.rationale === "string" && review.rationale.trim() ? review.rationale : null;
   const decision = {
-    status: review.status ?? "unknown",
+    status,
     riskLevel: review.riskLevel ?? null,
     action: describeAutoReviewAction(params?.action),
-    rationale: review.rationale ?? state.guardianMessages.at(-1) ?? null
+    rationale: ownRationale ?? (status === "approved" ? null : freshWarnings.at(-1) ?? null)
   };
   state.autoReviews.push(decision);
   emitLogEvent(state.onProgress, {
@@ -780,30 +844,64 @@ function completeTurn(state, turn = null, options = {}) {
   state.resolveCompletion(state);
 }
 
-function scheduleInferredCompletion(state) {
+// A main turn whose completion Codex never reports (seen after subagent work) is taken as over
+// once its final answer has arrived and Codex confirms the turn is no longer running.
+const INFERRED_COMPLETION_DELAY_MS = 250;
+const INFERRED_COMPLETION_RECHECK_MAX_MS = 5000;
+
+function inferredCompletionBlocked(state) {
   if (state.goalMode || state.completed || state.finalTurn || !state.finalAnswerSeen) {
-    return;
+    return true;
   }
   if (state.pendingFollowUps > 0 || state.awaitingFollowUp) {
-    return;
+    return true;
   }
+  return state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0;
+}
 
-  if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
+function scheduleInferredCompletion(state, delayMs = INFERRED_COMPLETION_DELAY_MS) {
+  if (inferredCompletionBlocked(state)) {
     return;
   }
 
   clearCompletionTimer(state);
   state.completionTimer = setTimeout(() => {
     state.completionTimer = null;
-    if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
-      return;
-    }
-    if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
-      return;
-    }
-    completeTurn(state, null, { inferred: true });
-  }, 250);
+    void confirmInferredCompletion(state, delayMs);
+  }, delayMs);
   state.completionTimer.unref?.();
+}
+
+/**
+ * The final answer is not the turn's end: a Stop hook can still run, Codex can still fail the
+ * turn, and a message queued meanwhile starts another turn. So before the run takes a turn as
+ * over without having heard so, it asks Codex: a turn still in progress is waited for, and one
+ * that ended is reported the way Codex recorded it (failed, interrupted) rather than as done.
+ */
+async function confirmInferredCompletion(state, lastDelayMs) {
+  if (inferredCompletionBlocked(state)) {
+    return;
+  }
+  let latest;
+  try {
+    latest = state.readLatestTurn ? await state.readLatestTurn() : undefined;
+  } catch {
+    // A Codex that cannot say (an older one): as before, the final answer ends the turn.
+    latest = undefined;
+  }
+  // The turn's end, a later message or a follow-up may have arrived while Codex answered.
+  if (inferredCompletionBlocked(state) || state.completionTimer) {
+    return;
+  }
+  const sameTurn = Boolean(latest) && (!state.turnId || latest.id === state.turnId);
+  if (sameTurn && latest.status === "inProgress") {
+    scheduleInferredCompletion(state, Math.min(INFERRED_COMPLETION_RECHECK_MAX_MS, Math.max(1000, lastDelayMs * 2)));
+    return;
+  }
+  if (sameTurn && latest.error && !state.error) {
+    state.error = latest.error;
+  }
+  completeTurn(state, sameTurn ? { id: latest.id, status: latest.status, error: latest.error ?? null } : null, { inferred: true });
 }
 
 function belongsToTurn(state, message) {
@@ -880,6 +978,15 @@ function recordItem(state, item, lifecycle, threadId = null) {
     if (item.text) {
       if (!threadId || threadId === state.threadId) {
         state.lastAgentMessage = item.text;
+        state.lastAgentMessageId = item.id ?? null;
+        if (lifecycle === "completed" && item.phase === "partial_answer") {
+          const part = state.partialAnswers.find((entry) => entry.id === (item.id ?? null) && entry.id !== null);
+          if (part) {
+            part.text = item.text;
+          } else {
+            state.partialAnswers.push({ id: item.id ?? null, text: item.text });
+          }
+        }
         if (lifecycle === "completed" && item.phase === "final_answer") {
           state.finalAnswerSeen = true;
           scheduleInferredCompletion(state);
@@ -1010,7 +1117,7 @@ function applyTurnNotification(state, message) {
       registerThread(state, message.params.threadId);
       state.threadTurnIds.set(message.params.threadId, message.params.turn.id);
       if (state.goalMode && (message.params.threadId ?? null) === state.threadId) {
-        startGoalTurn(state);
+        startGoalTurn(state, message.params.turn?.id ?? null);
       } else if (state.awaitingFollowUp && (message.params.threadId ?? null) === state.threadId) {
         startFollowUpTurn(state, message.params.turn?.id ?? null);
       }
@@ -1085,6 +1192,13 @@ function applyTurnNotification(state, message) {
     case "guardianWarning":
       if (message.params?.message) {
         state.guardianMessages.push(message.params.message);
+        // Kept in the log as its own entry, whichever decision it turns out to explain.
+        emitLogEvent(state.onProgress, {
+          message: `Auto-review warning: ${shorten(message.params.message, 96)}`,
+          stderrMessage: null,
+          logTitle: "Auto-review warning",
+          logBody: message.params.message
+        });
       }
       break;
     case "item/autoApprovalReview/completed":
@@ -1127,10 +1241,16 @@ function applyTurnNotification(state, message) {
       break;
     case SETTINGS_CHANGED_NOTIFICATION:
       if ((message.params.threadId ?? null) === state.threadId) {
-        const changed = Object.fromEntries(Object.entries(message.params).filter(([key]) => key !== "threadId"));
-        state.settingsChange = { ...state.settingsChange, ...changed };
+        const { threadId: _threadId, scope, ...changed } = message.params;
         const fields = describeChangedSettings(changed);
-        emitProgress(state.onProgress, `Settings changed by user: ${fields.summary}.`, null, fields.job);
+        if (scope === "thread") {
+          // The running turn keeps its own unless Codex also changed it, which it says separately.
+          state.nextTurnSettings = { ...state.nextTurnSettings, ...changed };
+          emitProgress(state.onProgress, `Settings changed by user for the turns Codex starts next: ${fields.summary}.`);
+        } else {
+          state.settingsChange = { ...state.settingsChange, ...changed };
+          emitProgress(state.onProgress, `Settings changed by user for the running turn: ${fields.summary}.`, null, fields.job);
+        }
       }
       break;
     case FOLLOW_UP_DROPPED_NOTIFICATION:
@@ -1162,6 +1282,10 @@ function applyTurnNotification(state, message) {
 
 async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
+  state.readLatestTurn = async () => {
+    const response = await client.request("thread/turns/list", { threadId: state.threadId, limit: 1, sortDirection: "desc" });
+    return response?.data?.[0] ?? null;
+  };
   const previousHandler = client.notificationHandler;
   let startResponded = false;
   // The completion may fail before anything awaits it (the start request failing first).
@@ -1663,7 +1787,11 @@ async function readModelCatalogForConfig(client, cwd) {
 
 /** Reads the catalog and the configured models, then checks the request (see checkModelRequest). */
 async function checkModelRequestWithClient(client, cwd, request) {
-  const catalog = await readModelCatalogForConfig(client, cwd);
+  return checkModelRequestInCatalog(await readModelCatalogForConfig(client, cwd), request);
+}
+
+/** Checks a request against a catalog read with `readModelCatalogForConfig`. */
+function checkModelRequestInCatalog(catalog, request) {
   const configured = catalog.configured;
   if (!catalog.available) {
     return { warnings: [], serviceTier: resolveSpeed(null, request.speed ?? null), target: null, configured };
@@ -1861,11 +1989,11 @@ async function readRateLimitsFromClient(client) {
 }
 
 /** Every page of a paginated list request, up to ten. */
-async function listAllPages(client, method, params) {
+async function listAllPages(client, method, params, request = (name, body) => client.request(name, body)) {
   const items = [];
   let cursor = null;
   for (let page = 0; page < 10; page += 1) {
-    const response = await client.request(method, { ...params, ...(cursor ? { cursor } : {}) });
+    const response = await request(method, { ...params, ...(cursor ? { cursor } : {}) });
     items.push(...(response?.data ?? []));
     cursor = response?.nextCursor ?? null;
     if (!cursor) {
@@ -2295,6 +2423,38 @@ async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKE
 }
 
 /**
+ * Takes every message still queued on a thread off its queue and returns their texts. A queued
+ * message belongs to the job that was running when it was queued: Codex keeps the queue when a
+ * turn is interrupted, and starts what is left as turns of its own the next time the thread is
+ * resumed, where no job follows them. Best effort; it never throws.
+ */
+async function dropQueuedFollowUps(client, threadId, retry = undefined) {
+  if (!threadId) {
+    return [];
+  }
+  const dropped = [];
+  try {
+    // The job's own worker can hold the shared runtime for a moment as its turn ends.
+    const whenFree = (method, params) => requestWhenBrokerFree(client, method, params, retry);
+    for (const submission of await listAllPages(client, "thread/queue/list", { threadId }, whenFree)) {
+      const response = await whenFree("thread/queue/delete", { threadId, queuedSubmissionId: submission.id });
+      if (response?.deleted) {
+        dropped.push(queuedSubmissionText(submission));
+      }
+    }
+  } catch {
+    // An older Codex without queues, or a runtime that is gone: nothing is queued there.
+  }
+  return dropped;
+}
+
+/** "1 queued follow-up message" or "3 queued follow-up messages", with their texts in quotes. */
+export function describeDroppedFollowUps(texts) {
+  const quoted = texts.map((text) => `"${shorten(text, 96)}"`).join(", ");
+  return `${texts.length} queued follow-up message${texts.length === 1 ? "" : "s"} (${quoted})`;
+}
+
+/**
  * Stops what the given jobs still run in the shared runtime at `endpoint`: their goals, their
  * turns and the commands they left in the background. For jobs whose Claude session ended while
  * the runtime stays up for another session's jobs: their workers are gone, and nothing else would
@@ -2322,6 +2482,8 @@ export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
         if (turnId) {
           await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId }, SESSION_END_RETRY).catch(() => {});
         }
+        // Messages queued for the job would otherwise start as turns of their own on a later resume.
+        await dropQueuedFollowUps(client, threadId, SESSION_END_RETRY);
       }
       // Its own thread, and the threads (its subagents' too) a finished --keep-processes job left commands running in.
       for (const id of new Set([...(active && threadId ? [threadId] : []), ...(job.keptProcessThreads ?? [])])) {
@@ -2362,8 +2524,14 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       // Otherwise Codex would start the goal's next turn as soon as this one stops.
       await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
     }
+    // Codex keeps the queue of an interrupted turn: what the job had not started yet would start
+    // on its own when the thread is resumed, outside any job. Emptied before the interrupt, so
+    // that this command can say what it removed (the job's own worker tidies the queue too once
+    // it hears its turn end), and once more after it for a message queued in between.
+    const droppedFollowUps = await dropQueuedFollowUps(client, threadId, { timeoutMs: 1000 });
     const runningTurnId = (await readRunningTurnId(client, threadId)) ?? turnId;
     await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId: runningTurnId });
+    droppedFollowUps.push(...(await dropQueuedFollowUps(client, threadId)));
     // The commands the job started in the background would otherwise keep running in the shared
     // runtime until the session ends.
     const backgroundStopped =
@@ -2378,6 +2546,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       attempted: true,
       interrupted: true,
       backgroundStopped,
+      droppedFollowUps,
       transport: endpoint ? "owned" : client.transport,
       detail: `Interrupted ${runningTurnId} on ${threadId}.`
     };
@@ -2447,10 +2616,12 @@ function queuedSubmissionText(submission) {
  * that list, or a queued id:
  * - `drop` removes them (`thread/queue/delete`)
  * - `edit: { target, message }` replaces one's text (`thread/queue/update`)
- * - `sendNow` sends them into the turn that is running, in order, the way `/codex:steer` sends a
- *   message (`turn/steer`), and then takes them off the queue. Codex only starts a queued message
- *   as a turn of its own when the thread is idle (`thread/queue/start` refuses while a turn runs).
- * Returns `{ ok, detail, queued: [{ id, text }], dropped, edited, sent }`.
+ * - `sendNow` takes them off the queue and sends them into the turn that is running, in order, the
+ *   way `/codex:steer` sends a message (`turn/steer`). Codex only starts a queued message as a
+ *   turn of its own when the thread is idle (`thread/queue/start` refuses while a turn runs).
+ *   Taking a message off the queue is what gives a command the right to send it: of two commands
+ *   naming the same message, Codex lets one delete it, and the other reports it as `gone`.
+ * Returns `{ ok, detail, queued: [{ id, text }], dropped, edited, sent, gone }`.
  */
 export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit = null, sendNow = null, endpoint = null }) {
   if (!threadId) {
@@ -2472,16 +2643,18 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
     let queued = await list();
     const dropped = [];
     const sent = [];
+    // Named by the command, but no longer queued when it came to them.
+    const gone = [];
     let edited = null;
     const target = drop ?? edit?.target ?? sendNow;
     if (target !== null && target !== undefined) {
       const targets = pickQueuedFollowUps(queued, target);
       if (targets.error) {
-        return { ok: false, detail: targets.error, queued, dropped, edited, sent };
+        return { ok: false, detail: targets.error, queued, dropped, edited, sent, gone };
       }
       if (edit) {
         if (targets.entries.length !== 1) {
-          return { ok: false, detail: "--edit changes one queued message; give its number", queued, dropped, edited, sent };
+          return { ok: false, detail: "--edit changes one queued message; give its number", queued, dropped, edited, sent, gone };
         }
         const response = await client.request("thread/queue/update", {
           threadId,
@@ -2502,26 +2675,62 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
             queued,
             dropped,
             edited,
-            sent
+            sent,
+            gone
           };
         }
         for (const entry of targets.entries) {
-          await client.request("turn/steer", { threadId, expectedTurnId: runningTurnId, input: inputs.get(entry.id) ?? buildTurnInput(entry.text) });
-          const response = await client.request("thread/queue/delete", { threadId, queuedSubmissionId: entry.id });
-          // Not deleted: the turn ended meanwhile and Codex already started the message as its own turn.
-          sent.push({ ...entry, alsoStartedAsTurn: !response?.deleted });
+          const input = inputs.get(entry.id) ?? buildTurnInput(entry.text);
+          const claimed = await client.request("thread/queue/delete", { threadId, queuedSubmissionId: entry.id });
+          if (!claimed?.deleted) {
+            // Another command sent or removed it first, or Codex already started it as a turn.
+            gone.push(entry);
+            continue;
+          }
+          try {
+            await client.request("turn/steer", { threadId, expectedTurnId: runningTurnId, input });
+            sent.push(entry);
+          } catch (error) {
+            // It left the queue only to be sent. While the turn still runs it can go back, at
+            // the end of the queue; once the turn has ended, queueing it would start a turn no
+            // job follows, so the command hands it back to the user instead.
+            let restored = false;
+            if (await readRunningTurnId(client, threadId)) {
+              restored = await client
+                .request("thread/queue/add", { threadId, clientUserMessageId: crypto.randomUUID(), input })
+                .then(
+                  () => true,
+                  () => false
+                );
+            }
+            return {
+              ok: false,
+              detail: `${readableCodexErrorMessage(error)}. ${
+                restored
+                  ? `"${entry.text}" is back in the queue, as its last message`
+                  : `"${entry.text}" was not sent and is no longer queued; send it again`
+              }`,
+              queued: await list().catch(() => queued),
+              dropped,
+              edited,
+              sent,
+              gone
+            };
+          }
         }
       } else {
         for (const entry of targets.entries) {
           const response = await client.request("thread/queue/delete", { threadId, queuedSubmissionId: entry.id });
           if (response?.deleted) {
             dropped.push(entry);
+          } else {
+            gone.push(entry);
           }
         }
       }
       queued = await list();
     }
-    return { ok: true, detail: null, queued, dropped, edited, sent };
+    return { ok: true, detail: null, queued, dropped, edited, sent, gone };
   } catch (error) {
     if (isBrokerBusyError(error)) {
       return {
@@ -2722,8 +2931,9 @@ function describeTurnSettingsRefusal(error) {
  * runs on. `thread/settings/update` sets them for the turns Codex starts next (a goal's next turn,
  * a queued follow-up); `turn/settings/update` also changes the turn that is running, from its next
  * step, when Codex allows it. The change is checked against the model catalog first, which throws
- * when it asks for a model, effort or speed Codex does not offer. Returns
- * `{ changed, detail, speed, warnings, runningTurn: { applied, detail } }`.
+ * when it asks for a model, effort or speed Codex does not offer. The two requests succeed or
+ * fail on their own, so each is reported; `changed` is false only when neither took. Returns
+ * `{ changed, detail, speed, warnings, runningTurn: { applied, detail }, nextTurns: { applied, detail } }`.
  */
 export async function changeAppServerSettings(cwd, { threadId, model = null, effort = null, speed = null, currentModel = null, endpoint = null }) {
   if (!threadId) {
@@ -2763,13 +2973,26 @@ export async function changeAppServerSettings(cwd, { threadId, model = null, eff
         runningTurn = { applied: false, detail: describeTurnSettingsRefusal(error) };
       }
     }
-    await client.request("thread/settings/update", { threadId, ...settings });
+    let nextTurns = { applied: true, detail: null };
+    try {
+      await client.request("thread/settings/update", { threadId, ...settings });
+    } catch (error) {
+      if (!runningTurn.applied) {
+        // Nothing changed: report it the way a refused request is reported.
+        throw error;
+      }
+      nextTurns = {
+        applied: false,
+        detail: isBrokerBusyError(error) ? "the shared Codex runtime was busy with another request" : readableCodexErrorMessage(error)
+      };
+    }
     return {
       changed: true,
       detail: null,
       speed: check.serviceTier?.label ?? null,
       warnings: check.warnings ?? [],
-      runningTurn
+      runningTurn,
+      nextTurns
     };
   } catch (error) {
     if (error?.requestError) {
@@ -3020,6 +3243,96 @@ async function resolvePermissionProfile(client, cwd, requested) {
   return match.id;
 }
 
+const SANDBOX_MODE_TYPES = { "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" };
+const BUILTIN_PROFILE_SANDBOX_TYPES = { ":read-only": "readOnly", ":workspace": "workspaceWrite", ":danger-full-access": "dangerFullAccess" };
+
+/**
+ * How the permissions a thread response reports differ from the ones the request asked for:
+ * `{ access, approval }`, each a description or null. Codex does not always say (an older one
+ * reports no profile, and a profile of the user's own has no sandbox type to compare): what it
+ * does not say counts as matching.
+ */
+function describePermissionMismatch(response, { sandbox = null, permissions = null, approvalPolicy = "never" } = {}) {
+  const actualType = typeof response?.sandbox?.type === "string" ? response.sandbox.type : null;
+  const actualProfile = typeof response?.activePermissionProfile?.id === "string" ? response.activePermissionProfile.id : null;
+  const actual = actualProfile ? `the ${actualProfile} permission profile` : `a ${actualType} sandbox`;
+  let access = null;
+  if (permissions) {
+    const expectedType = BUILTIN_PROFILE_SANDBOX_TYPES[permissions] ?? null;
+    if (actualProfile ? actualProfile !== permissions : Boolean(expectedType && actualType && actualType !== expectedType)) {
+      access = `${actual} instead of the ${permissions} profile`;
+    }
+  } else {
+    const mode = sandbox ?? "read-only";
+    const expectedType = SANDBOX_MODE_TYPES[mode] ?? null;
+    if (expectedType && actualType && actualType !== expectedType) {
+      access = `${actual} instead of the ${mode} sandbox`;
+    }
+  }
+  const actualPolicy = typeof response?.approvalPolicy === "string" ? response.approvalPolicy : null;
+  const approval = actualPolicy && actualPolicy !== approvalPolicy ? `the ${actualPolicy} approval policy instead of ${approvalPolicy}` : null;
+  return { access, approval };
+}
+
+/**
+ * Resumes a thread and makes sure it runs with the permissions the run asked for. Codex applies a
+ * resume's sandbox, profile and approval policy only to a thread it loads anew: one it still has
+ * loaded (resumed earlier in the same runtime, such as a read-only planning job now continued with
+ * --write) keeps what it was loaded with and answers with that. The run then lets go of the
+ * thread and resumes it again; if Codex still keeps the old permissions (another client has the
+ * thread open, or a turn is running on it), the run stops before it starts a turn, rather than
+ * working with other permissions than it reports.
+ */
+async function resumeThreadWithPermissions(client, threadId, cwd, resumeOptions, warn) {
+  const requested = {
+    sandbox: resumeOptions.sandbox ?? null,
+    permissions: resumeOptions.permissions ?? null,
+    approvalPolicy: resumeOptions.approvalPolicy ?? "never"
+  };
+  let response = await resumeThread(client, threadId, cwd, resumeOptions);
+  let mismatch = describePermissionMismatch(response, requested);
+  if (!mismatch.access && !mismatch.approval) {
+    return response;
+  }
+  // Letting go of a thread whose turn is running would cut that turn off from whoever follows it.
+  const turnRunning = Boolean(await readRunningTurnId(client, threadId));
+  if (!turnRunning) {
+    const released = await client.request("thread/unsubscribe", { threadId }).then(
+      () => true,
+      () => false
+    );
+    if (released) {
+      response = await resumeThread(client, threadId, cwd, resumeOptions);
+      mismatch = describePermissionMismatch(response, requested);
+    }
+  }
+  if (mismatch.access) {
+    const why = turnRunning
+      ? "a turn is still running on the thread, and Codex changes a thread's permissions only once it is idle. Nothing was started. Wait for that turn or cancel it"
+      : "the thread is still open with the permissions it was started with, most likely because another Codex client has it open. Nothing was started. Close that client";
+    throw new Error(
+      `Codex kept thread ${threadId} on ${mismatch.access}: ${why}, or continue in a copy that takes the new permissions with --fork.`
+    );
+  }
+  if (mismatch.approval) {
+    warn(`Codex kept thread ${threadId} on ${mismatch.approval}; the thread is still open elsewhere with the settings it was started with.`);
+  }
+  return response;
+}
+
+/** Codex's limit on a goal's objective, counted in characters (Unicode code points) as Codex counts them. */
+export const GOAL_OBJECTIVE_MAX_CHARS = 4000;
+
+/** Throws when `objective` is longer than Codex accepts for a goal, before anything is started for it. */
+export function checkGoalObjective(objective) {
+  const length = [...String(objective ?? "")].length;
+  if (length > GOAL_OBJECTIVE_MAX_CHARS) {
+    throw new Error(
+      `A goal's objective can be at most 4,000 characters, and this one has ${length.toLocaleString("en-US")}. Shorten it, or put the details in a file the objective names.`
+    );
+  }
+}
+
 /**
  * The collaboration mode a task turn sets, or null to keep the thread's. `--plan` runs the turn in
  * Codex's plan mode, which explores without editing and answers with a proposed plan; the mode
@@ -3057,7 +3370,24 @@ export async function runAppServerTurn(cwd, options = {}) {
         runtimeEndpoint: client.endpoint
       });
     }
-    const modelCheck = await checkModelRequestWithClient(client, cwd, { model: options.model, effort: options.effort, speed: options.speed });
+    const prompt = options.prompt?.trim() || options.defaultPrompt || "";
+    if (options.goal && prompt) {
+      checkGoalObjective(prompt);
+    }
+    const runWarnings = [];
+    const warn = (warning) => {
+      runWarnings.push(warning);
+      emitProgress(options.onProgress, `Warning: ${warning}`);
+    };
+    const catalog = await readModelCatalogForConfig(client, cwd);
+    const modelRequest = { model: options.model, effort: options.effort, speed: options.speed };
+    // A thread that is resumed or copied runs on the model it was left with unless the run names
+    // one, so the effort and speed asked for are checked once Codex has said which model that is:
+    // checked against the configured model, a combination the thread's model takes was refused.
+    const checkAfterThread = Boolean((options.resumeThreadId || options.forkThreadId) && !options.model);
+    let modelCheck = checkAfterThread
+      ? { warnings: [], serviceTier: null, target: null, configured: catalog.configured }
+      : checkModelRequestInCatalog(catalog, modelRequest);
     for (const warning of modelCheck.warnings) {
       emitProgress(options.onProgress, `Warning: ${warning}`);
     }
@@ -3082,14 +3412,28 @@ export async function runAppServerTurn(cwd, options = {}) {
       });
     } else if (options.resumeThreadId) {
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
-      threadResponse = await resumeThread(client, options.resumeThreadId, cwd, {
-        model: options.model,
-        sandbox: options.sandbox,
-        permissions,
-        ...approvalOptions,
-        config,
-        ephemeral: false
-      });
+      // Codex starts what is queued on a thread as it loads the thread: turns this run did not
+      // ask for, running alongside the one it is about to start.
+      const leftover = await dropQueuedFollowUps(client, options.resumeThreadId);
+      if (leftover.length > 0) {
+        warn(
+          `Removed ${describeDroppedFollowUps(leftover)} that an earlier job left on this thread: Codex would have started ${leftover.length === 1 ? "it" : "them"} on its own as the thread was resumed. Send ${leftover.length === 1 ? "it" : "them"} again if still wanted.`
+        );
+      }
+      threadResponse = await resumeThreadWithPermissions(
+        client,
+        options.resumeThreadId,
+        cwd,
+        {
+          model: options.model,
+          sandbox: options.sandbox,
+          permissions,
+          ...approvalOptions,
+          config,
+          ephemeral: false
+        },
+        warn
+      );
     } else {
       emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
       threadResponse = await startThread(client, cwd, {
@@ -3103,6 +3447,12 @@ export async function runAppServerTurn(cwd, options = {}) {
       });
     }
     const threadId = threadResponse.thread.id;
+    if (checkAfterThread) {
+      modelCheck = checkModelRequestInCatalog(catalog, { ...modelRequest, fallbackModel: threadResponse.model || null });
+      for (const warning of modelCheck.warnings) {
+        emitProgress(options.onProgress, `Warning: ${warning}`);
+      }
+    }
     // The thread reports the model and effort it resolved from the request and the user's config;
     // an effort passed to turn/start overrides the thread's for this turn.
     const model = threadResponse.model || options.model || null;
@@ -3118,7 +3468,6 @@ export async function runAppServerTurn(cwd, options = {}) {
       ...(speed ? { speed } : {})
     });
 
-    const prompt = options.prompt?.trim() || options.defaultPrompt || "";
     if (!prompt) {
       throw new Error("A prompt is required for this Codex run.");
     }
@@ -3156,13 +3505,27 @@ export async function runAppServerTurn(cwd, options = {}) {
           outputSchema: options.outputSchema ?? null
         });
         if (goal) {
-          const goalSet = await client.request("thread/goal/set", {
-            threadId,
-            objective: prompt,
-            status: "active",
-            ...(goal.tokenBudget ? { tokenBudget: goal.tokenBudget } : {}),
-            origin: "user"
-          });
+          let goalSet;
+          try {
+            goalSet = await client.request("thread/goal/set", {
+              threadId,
+              objective: prompt,
+              status: "active",
+              ...(goal.tokenBudget ? { tokenBudget: goal.tokenBudget } : {}),
+              origin: "user"
+            });
+          } catch (error) {
+            // The turn has started without its goal: left alone it would run as a plain task
+            // nobody follows, since this run ends here.
+            const startedTurnId = response.turn?.id ?? (await readRunningTurnId(client, threadId));
+            if (startedTurnId) {
+              await client.request("turn/interrupt", { threadId, turnId: startedTurnId }).catch(() => {});
+            }
+            throw new Error(
+              `Codex did not accept the goal (${readableCodexErrorMessage(error)}), so the turn started for it was stopped. Run the task without --goal, or fix what the message names.`,
+              { cause: error }
+            );
+          }
           acceptedGoal = goalSet?.goal ?? { objective: prompt, status: "active", tokenBudget: goal.tokenBudget ?? null };
           emitProgress(
             options.onProgress,
@@ -3196,6 +3559,12 @@ export async function runAppServerTurn(cwd, options = {}) {
         // The last goal update is enough.
       }
     }
+    // A message still queued when the run ends (its turn was interrupted, or Codex never started
+    // it) would start as a turn of its own the next time the thread is resumed.
+    const droppedFollowUps = await dropQueuedFollowUps(client, threadId, { timeoutMs: 1000 });
+    if (droppedFollowUps.length > 0) {
+      emitProgress(options.onProgress, `Removed ${describeDroppedFollowUps(droppedFollowUps)} that Codex had not started when the run ended.`);
+    }
     const settled = await settleBackgroundTerminals(client, [...turnState.threadIds], {
       keep: Boolean(options.keepProcesses)
     });
@@ -3214,7 +3583,10 @@ export async function runAppServerTurn(cwd, options = {}) {
       // Settings changed by /codex:steer while the job ran are the ones it ends with.
       ...applySettingsChange({ model: turnState.modelReroute?.toModel ?? model, effort, speed }, turnState.settingsChange),
       tokenUsage: summarizeTokenUsage(turnState),
-      warnings: collectRunWarnings(modelCheck.warnings, client.warnings),
+      // The settings /codex:steer left for the thread's next turns, when this run's last turn kept its own.
+      nextTurnSettings: turnState.nextTurnSettings ? describeChangedSettings(turnState.nextTurnSettings).job : null,
+      warnings: collectRunWarnings(modelCheck.warnings, runWarnings, client.warnings),
+      droppedFollowUps,
       autoReviews: turnState.autoReviews,
       questions: turnState.questions,
       proposedPlan: turnState.proposedPlan,
@@ -3226,8 +3598,12 @@ export async function runAppServerTurn(cwd, options = {}) {
       followUpTurns: turnState.followUpTurns,
       hookRuns: turnState.hookRuns,
       compactions: turnState.compactions,
-      permissions,
-      finalMessage: turnState.lastAgentMessage,
+      // The profile Codex says the thread runs with, which is the one asked for unless Codex names another.
+      permissions: permissions ? threadResponse.activePermissionProfile?.id ?? permissions : null,
+      // A structured answer is the last message alone; any other answer includes the parts sent ahead of it.
+      finalMessage: options.outputSchema ? turnState.lastAgentMessage : composeTurnAnswer(turnState),
+      // What an earlier turn of the run answered, for a last turn that ended without an answer.
+      earlierMessage: turnState.earlierAnswer,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
       error: turnState.error,

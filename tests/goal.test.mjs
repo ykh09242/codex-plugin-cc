@@ -110,3 +110,54 @@ test("--goal checks its budget and needs an objective", () => {
   assert.notEqual(noObjective.status, 0);
   assert.match(noObjective.stderr, /--goal needs an objective/);
 });
+
+test("--goal takes an objective of 4,000 characters, counted the way Codex counts them", () => {
+  const { repo, env, readFakeState } = setUp("goal-run");
+  // 4,000 characters, though more than 4,000 UTF-16 units: Codex counts characters.
+  const objective = `${"가".repeat(3990)}${"😀".repeat(10)}`;
+  assert.equal([...objective].length, 4000);
+  assert.ok(objective.length > 4000);
+
+  const result = run("node", [SCRIPT, "task", "--goal", "--json", objective], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFakeState().goalSets[0].objective, objective);
+});
+
+test("--goal refuses a longer objective before anything starts", () => {
+  const { repo, env, readFakeState } = setUp("goal-run");
+  const objective = "x".repeat(4001);
+
+  const foreground = run("node", [SCRIPT, "task", "--goal", objective], { cwd: repo, env });
+  assert.notEqual(foreground.status, 0);
+  assert.match(foreground.stderr, /A goal's objective can be at most 4,000 characters, and this one has 4,001\. Shorten it, or put the details in a file the objective names\./);
+
+  const background = run("node", [SCRIPT, "task", "--background", "--goal-budget", "200k", objective], { cwd: repo, env });
+  assert.notEqual(background.status, 0);
+  assert.match(background.stderr, /at most 4,000 characters/);
+
+  // No job was created and no turn was started for it.
+  const status = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout);
+  assert.deepEqual([...status.running, ...status.recent], []);
+  assert.equal(status.latestFinished, null);
+  let fakeState = {};
+  try {
+    fakeState = readFakeState();
+  } catch {
+    // The fake Codex was never asked anything.
+  }
+  assert.equal(fakeState.turnStartCount, undefined);
+});
+
+test("a goal Codex refuses after the turn started stops that turn", () => {
+  const { repo, env, readFakeState } = setUp("goal-slow");
+  const result = run("node", [SCRIPT, "task", "--goal", "ship it"], { cwd: repo, env: { ...env, FAKE_CODEX_GOAL_SET_FAILS: "1" } });
+  assert.notEqual(result.status, 0);
+  assert.match(
+    result.stderr,
+    /Codex did not accept the goal \(goals are disabled by your Codex requirements\), so the turn started for it was stopped\. Run the task without --goal, or fix what the message names\./
+  );
+  const state = readFakeState();
+  assert.deepEqual(state.interrupts, [{ threadId: state.lastTurnStart.threadId, turnId: state.lastTurnStart.turnId }]);
+  // The turn did not go on as a plain task nobody follows.
+  assert.equal(state.goalTurns, undefined);
+});

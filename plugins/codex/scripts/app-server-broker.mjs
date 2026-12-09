@@ -368,12 +368,16 @@ async function main() {
               queuedFollowUps = Math.max(0, queuedFollowUps - 1);
               send(activeStreamSocket, { method: FOLLOW_UP_DROPPED_NOTIFICATION, params: { threadId } });
             }
-            if (message.method === "thread/settings/update" && activeStreamSocket && activeStreamThreadIds?.has(threadId)) {
-              // The running job reports the model, effort and speed it ends with.
+            // The running job reports the model, effort and speed it runs with. The two requests
+            // take or fail on their own: one changes the turn that is running, the other the turns
+            // Codex starts next, and the job is told which.
+            const settingsScope =
+              message.method === "thread/settings/update" ? "thread" : message.method === "turn/settings/update" && result?.status === "applied" ? "turn" : null;
+            if (settingsScope && activeStreamSocket && activeStreamThreadIds?.has(threadId)) {
               const changed = Object.fromEntries(
                 CHANGED_SETTING_FIELDS.filter((field) => message.params[field] !== undefined).map((field) => [field, message.params[field]])
               );
-              send(activeStreamSocket, { method: SETTINGS_CHANGED_NOTIFICATION, params: { threadId, ...changed } });
+              send(activeStreamSocket, { method: SETTINGS_CHANGED_NOTIFICATION, params: { threadId, scope: settingsScope, ...changed } });
             }
           } catch (error) {
             send(socket, {

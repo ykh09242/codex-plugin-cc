@@ -67,7 +67,9 @@ test("steer changes the model, effort and speed of the running turn and the job 
   assert.equal(state.steers, undefined);
 
   // The running job hears of the change and reports it right away, and again when it ends.
-  await waitFor(() => fs.readFileSync(running.logFile, "utf8").includes("Settings changed by user: model gpt-6.2-astra, effort high, fast speed."));
+  await waitFor(() =>
+    fs.readFileSync(running.logFile, "utf8").includes("Settings changed by user for the running turn: model gpt-6.2-astra, effort high, fast speed.")
+  );
   const live = await waitFor(() => {
     const job = readJob(repo, env, jobId);
     return job.model === "gpt-6.2-astra" ? job : null;
@@ -140,7 +142,8 @@ test("steer sets the next turns when Codex keeps the running turn's settings, an
       speed: "standard",
       runningTurn: "notApplied",
       runningTurnDetail:
-        "Codex changes a turn that is already running only when its step_model_switching feature (under development) is on"
+        "Codex changes a turn that is already running only when its step_model_switching feature (under development) is on",
+      nextTurns: "applied"
     }
   });
 
@@ -155,8 +158,79 @@ test("steer sets the next turns when Codex keeps the running turn's settings, an
   assert.match(text.stdout, /The running turn keeps its settings \(Codex changes a turn that is already running only when its step_model_switching feature \(under development\) is on\); Codex uses the new ones from the next turn it starts\./);
   assert.match(text.stdout, new RegExp(`This job runs one turn, so they reach Codex with a follow-up: /codex:steer ${jobId} --queue <message>`));
 
-  await waitFor(() => fs.readFileSync(running.logFile, "utf8").includes("Settings changed by user: model gpt-6.2-astra."));
-  assert.match(fs.readFileSync(running.logFile, "utf8"), /Settings changed by user: effort low, standard speed\./);
+  await waitFor(() => fs.readFileSync(running.logFile, "utf8").includes("Settings changed by user for the turns Codex starts next: model gpt-6.2-astra."));
+  assert.match(fs.readFileSync(running.logFile, "utf8"), /Settings changed by user for the turns Codex starts next: effort low, standard speed\./);
+  // The turn that is running was not changed, so the job still reports what it runs with.
+  assert.equal(readJob(repo, env, jobId).model, running.model);
 
   run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("a change that reaches the running turn but not the next turns is reported as that", async () => {
+  const { repo, env, jobId, readFakeState } = await startJob("interruptible-long-task", { FAKE_CODEX_THREAD_SETTINGS_FAIL: "1" });
+
+  const changed = run("node", [SCRIPT, "steer", jobId, "--model", "gpt-6.2-astra", "--json"], { cwd: repo, env });
+  assert.equal(changed.status, 0, changed.stderr);
+  assert.deepEqual(JSON.parse(changed.stdout).settings, {
+    model: "gpt-6.2-astra",
+    runningTurn: "applied",
+    nextTurns: "notApplied",
+    nextTurnsDetail: "failed to persist thread settings"
+  });
+  assert.equal(readFakeState().turnSettingsUpdates.length, 1);
+  assert.equal(readFakeState().threadSettingsUpdates, undefined);
+
+  // The job runs on the new model from here, and says so.
+  const live = await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.model === "gpt-6.2-astra" ? job : null;
+  });
+  assert.match(fs.readFileSync(live.logFile, "utf8"), /Settings changed by user for the running turn: model gpt-6\.2-astra\./);
+
+  const text = run("node", [SCRIPT, "steer", jobId, "--effort", "high"], { cwd: repo, env });
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(
+    text.stdout,
+    /Codex uses them from the running turn's next step\. The turns it starts after this one keep the earlier settings \(failed to persist thread settings\); send the change again to set those too\./
+  );
+
+  run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("a change that only reaches the next turns leaves the job on the settings its turn ran with", async () => {
+  const { repo, env, jobId, running } = await startJob("queue-task", { FAKE_CODEX_STEP_SWITCHING: "off" });
+
+  const changed = run("node", [SCRIPT, "steer", jobId, "--model", "gpt-6.2-astra", "--effort", "high"], { cwd: repo, env });
+  assert.equal(changed.status, 0, changed.stderr);
+
+  const done = await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.status === "completed" ? job : null;
+  });
+  // The one turn the job ran kept its model: reporting the new one would misstate the run.
+  assert.equal(done.model, running.model);
+  assert.notEqual(done.model, "gpt-6.2-astra");
+  const stored = JSON.parse(run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env }).stdout).storedJob;
+  assert.deepEqual(stored.result.nextTurnSettings, { model: "gpt-6.2-astra", effort: "high" });
+  const text = run("node", [SCRIPT, "result", jobId], { cwd: repo, env });
+  assert.match(
+    text.stdout,
+    /This run's last turn kept its settings; the next turn on this thread \(\/codex:rescue --resume\) uses the ones set with \/codex:steer: model gpt-6\.2-astra, effort high\./
+  );
+});
+
+test("a change for the next turns takes effect in the job's follow-up turn", async () => {
+  const { repo, env, jobId } = await startJob("queue-task", { FAKE_CODEX_STEP_SWITCHING: "off" });
+
+  const changed = run("node", [SCRIPT, "steer", jobId, "--model", "gpt-6.2-astra", "--queue", "then", "update", "the", "docs"], { cwd: repo, env });
+  assert.equal(changed.status, 0, changed.stderr);
+
+  const done = await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.status === "completed" ? job : null;
+  });
+  assert.equal(done.model, "gpt-6.2-astra");
+  assert.match(fs.readFileSync(done.logFile, "utf8"), /This turn runs with the settings changed earlier: model gpt-6\.2-astra\./);
+  const stored = JSON.parse(run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env }).stdout).storedJob;
+  assert.equal(stored.result.nextTurnSettings, undefined);
 });

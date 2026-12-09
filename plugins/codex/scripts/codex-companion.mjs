@@ -27,6 +27,7 @@ import {
     queueAppServerFollowUp,
     steerAppServerTurn,
     changeAppServerSettings,
+    checkGoalObjective,
     manageQueuedFollowUps,
     askAppServerThread,
     noteUndoInThread,
@@ -236,7 +237,17 @@ function resolveTaskPermissions(options) {
   return profile;
 }
 
+/**
+ * Whether a permission profile is Codex's built-in read-only one. Codex reserves the `:` prefix
+ * for its own profiles, so a profile of the user's named `read-only` is a different one, which may
+ * well allow edits.
+ */
 function isReadOnlyProfile(profile) {
+  return profile === ":read-only";
+}
+
+/** `read-only` without the prefix: the user's own profile of that name if there is one, else the built-in. */
+function mayBeReadOnlyProfile(profile) {
   return profile === ":read-only" || profile === "read-only";
 }
 
@@ -359,6 +370,8 @@ function resolveTaskGoal(options, prompt) {
   if (!String(prompt ?? "").trim()) {
     throw new Error("--goal needs an objective: say what Codex should achieve.");
   }
+  // Codex refuses a longer objective, and by then the run's first turn has started.
+  checkGoalObjective(String(prompt).trim());
   return { tokenBudget };
 }
 
@@ -1152,8 +1165,10 @@ async function executeTaskRun(request) {
   const sandbox = permissions ? null : request.sandbox ?? resolveTaskSandbox({ write: request.write });
   // Codex reports the edits it makes with its patch tool, not the ones its shell commands make, so
   // a run that can write compares the working tree before and after instead.
-  const readOnly = permissions ? isReadOnlyProfile(permissions) : sandbox === "read-only";
-  const before = readOnly ? null : snapshotWorkingTree(workspaceRoot);
+  // A profile named `read-only` without the prefix is only known to be the built-in one once
+  // Codex has resolved it, so its run is snapshotted like one that can write.
+  const readOnlyRequested = permissions ? isReadOnlyProfile(permissions) : sandbox === "read-only";
+  const before = readOnlyRequested ? null : snapshotWorkingTree(workspaceRoot);
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     forkThreadId: forkSource?.threadId ?? null,
@@ -1185,7 +1200,10 @@ async function executeTaskRun(request) {
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
-  const snapshot = recordWorkingTreeChanges(workspaceRoot, before, request.jobId, result.fileChangeList);
+  // What Codex ran with decides, not the name it was asked for.
+  const readOnly = permissions ? isReadOnlyProfile(result.permissions ?? permissions) : sandbox === "read-only";
+  const write = permissions ? !readOnly : Boolean(request.write);
+  const snapshot = recordWorkingTreeChanges(workspaceRoot, readOnly ? null : before, request.jobId, result.fileChangeList);
   const codexDiffFile = snapshot || readOnly ? null : recordCodexTurnDiff(workspaceRoot, result.turnDiff, request.jobId);
   const diffFile = snapshot?.diffFile ?? codexDiffFile;
   const diffSource = snapshot?.diffFile ? "workingTree" : codexDiffFile ? "codex" : null;
@@ -1197,11 +1215,15 @@ async function executeTaskRun(request) {
   const structured = request.outputSchema ? readStructuredOutput(result) : null;
   // Under --output-schema the answer is JSON; show it indented.
   const rawOutput = structured?.value != null ? JSON.stringify(structured.value, null, 2) : composeTaskOutput(result);
+  // What an earlier turn of the run answered, when its last turn ended without an answer.
+  const earlierOutput = !rawOutput.trim() && typeof result.earlierMessage === "string" ? result.earlierMessage.trim() : "";
   const errorMessage = describeRunFailure(result, taskMetadata.title);
   const failureMessage = errorMessage ?? result.stderr ?? "";
   const rendered = renderTaskResult(
     {
       rawOutput,
+      earlierOutput,
+      failed: result.status !== 0,
       failureMessage,
       reasoningSummary: result.reasoningSummary,
       fileChanges,
@@ -1218,12 +1240,14 @@ async function executeTaskRun(request) {
       structuredOutputError: structured?.error ?? null,
       goal: result.goal ?? null,
       goalTurns: result.goalTurns ?? null,
+      droppedFollowUps: result.droppedFollowUps ?? [],
+      nextTurnSettings: result.nextTurnSettings ?? null,
       warnings: result.warnings
     },
     {
       title: taskMetadata.title,
       jobId: request.jobId ?? null,
-      write: Boolean(request.write)
+      write
     }
   );
   const payload = {
@@ -1231,6 +1255,7 @@ async function executeTaskRun(request) {
     threadId: result.threadId,
     ...runtimeFields(result),
     rawOutput,
+    ...(earlierOutput ? { earlierOutput } : {}),
     touchedFiles,
     fileChanges,
     diffFile,
@@ -1245,6 +1270,9 @@ async function executeTaskRun(request) {
     ...(result.compactions > 0 ? { compactions: result.compactions } : {}),
     ...(structured ? { structuredOutput: structured.value, ...(structured.error ? { structuredOutputError: structured.error } : {}) } : {}),
     ...(result.goal ? { goal: result.goal, goalTurns: result.goalTurns } : {}),
+    ...(result.permissions ? { permissions: result.permissions } : {}),
+    ...(result.droppedFollowUps?.length > 0 ? { droppedFollowUps: result.droppedFollowUps } : {}),
+    ...(result.nextTurnSettings ? { nextTurnSettings: result.nextTurnSettings } : {}),
     warnings: result.warnings ?? [],
     reasoningSummary: result.reasoningSummary,
     ...(request.reasoningSummary ? { reasoningSummaryMode: request.reasoningSummary } : {})
@@ -1264,7 +1292,8 @@ async function executeTaskRun(request) {
       : shorten(firstMeaningfulLine(rawOutput, `${taskMetadata.title} finished.`), 160),
     jobTitle: taskMetadata.title,
     jobClass: "task",
-    write: Boolean(request.write)
+    write,
+    ...(result.permissions ? { permissions: result.permissions } : {})
   };
 }
 
@@ -1591,7 +1620,8 @@ async function handleTask(argv) {
   const permissions = resolveTaskPermissions(options);
   // With a permission profile the profile decides what Codex may write; --write changes nothing.
   const sandbox = permissions ? null : resolveTaskSandbox({ write: Boolean(options.write), sandbox: options.sandbox ?? null });
-  const write = permissions ? !isReadOnlyProfile(permissions) : sandbox !== "read-only";
+  // For `read-only` without the prefix this is a first guess, corrected once Codex has resolved the name.
+  const write = permissions ? !mayBeReadOnlyProfile(permissions) : sandbox !== "read-only";
   const access = resolveTaskAccess(sandbox, options);
   const goal = resolveTaskGoal(options, prompt);
   const plan = Boolean(options.plan);
@@ -1957,6 +1987,10 @@ async function handleCancel(argv) {
         : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
     );
   }
+  const droppedFollowUps = interrupt.droppedFollowUps ?? [];
+  for (const text of droppedFollowUps) {
+    appendLogLine(job.logFile, `Follow-up removed with the cancel, before Codex started it: ${text}`);
+  }
 
   // A worker whose Codex runs in the shared broker may have started that broker, which other
   // jobs and commands still use: on Windows, end the worker without the processes below it.
@@ -2037,9 +2071,14 @@ async function handleCancel(argv) {
       title: job.title,
       turnInterruptAttempted: interrupt.attempted,
       turnInterrupted: interrupt.interrupted,
-      backgroundStopped: Boolean(interrupt.backgroundStopped)
+      backgroundStopped: Boolean(interrupt.backgroundStopped),
+      ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {})
     };
-    outputCommandResult(payload, renderCancelReport(finished, { finished: true, backgroundStopped: Boolean(interrupt.backgroundStopped) }), options.json);
+    outputCommandResult(
+      payload,
+      renderCancelReport(finished, { finished: true, backgroundStopped: Boolean(interrupt.backgroundStopped), droppedFollowUps }),
+      options.json
+    );
     return;
   }
 
@@ -2051,13 +2090,18 @@ async function handleCancel(argv) {
     title: job.title,
     turnInterruptAttempted: interrupt.attempted,
     turnInterrupted: interrupt.interrupted,
-    backgroundStopped: Boolean(interrupt.backgroundStopped)
+    backgroundStopped: Boolean(interrupt.backgroundStopped),
+    ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {})
   };
   if (interrupt.backgroundStopped) {
     appendLogLine(job.logFile, "Stopped the background processes the job started.");
   }
 
-  outputCommandResult(payload, renderCancelReport(nextJob, { backgroundStopped: Boolean(interrupt.backgroundStopped) }), options.json);
+  outputCommandResult(
+    payload,
+    renderCancelReport(nextJob, { backgroundStopped: Boolean(interrupt.backgroundStopped), droppedFollowUps }),
+    options.json
+  );
 }
 
 /**
@@ -2269,7 +2313,8 @@ async function handleSteer(argv) {
       queued: outcome.queued,
       ...(unqueue !== null ? { dropped: outcome.dropped } : {}),
       ...(editTarget !== null ? { edited: outcome.edited } : {}),
-      ...(sendNow !== null ? { sent: outcome.sent } : {})
+      ...(sendNow !== null ? { sent: outcome.sent } : {}),
+      ...(outcome.gone?.length > 0 ? { gone: outcome.gone } : {})
     };
     outputCommandResult(
       payload,
@@ -2299,6 +2344,8 @@ async function handleSteer(argv) {
       ...(change.speed ? { speed: change.speed } : {}),
       runningTurn: change.runningTurn.applied ? "applied" : "notApplied",
       ...(change.runningTurn.detail ? { runningTurnDetail: change.runningTurn.detail } : {}),
+      nextTurns: change.nextTurns.applied ? "applied" : "notApplied",
+      ...(change.nextTurns.detail ? { nextTurnsDetail: change.nextTurns.detail } : {}),
       ...(change.warnings.length > 0 ? { warnings: change.warnings } : {})
     };
   }

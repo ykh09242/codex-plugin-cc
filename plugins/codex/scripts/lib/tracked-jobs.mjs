@@ -282,6 +282,12 @@ export async function runTrackedJob(job, runner, options = {}) {
   const runtime = pickRuntime(execution);
   // A session's end reads this to stop what the job left running, and to keep the runtime up for it.
   const kept = execution.keptProcessThreads?.length > 0 ? { keptProcessThreads: execution.keptProcessThreads } : {};
+  // What Codex resolved a permission profile's name to, and whether that profile can edit files:
+  // the job was created with the name as typed and a guess.
+  const resolved = {
+    ...(typeof execution.permissions === "string" && execution.permissions ? { permissions: execution.permissions } : {}),
+    ...(typeof execution.write === "boolean" && execution.jobClass === "task" ? { write: execution.write } : {})
+  };
   // The run is over and has its result. A record of it that cannot be written (a file Windows or
   // a virus scanner holds, a full disk) must not turn it into a failed run: each record below is
   // tried on its own, and the next command that lists jobs brings the index in line with the job
@@ -306,6 +312,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       ...failure,
       ...runtime,
       ...kept,
+      ...resolved,
       result: execution.payload,
       rendered: execution.rendered
     })
@@ -322,7 +329,8 @@ export async function runTrackedJob(job, runner, options = {}) {
       completedAt,
       ...failure,
       ...runtime,
-      ...kept
+      ...kept,
+      ...resolved
     })
   );
   record(() => appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered));
