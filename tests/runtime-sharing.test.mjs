@@ -31,6 +31,7 @@ async function startBroker(behavior, extraEnv = {}) {
     stdio: "ignore",
     windowsHide: true
   });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
   assert.ok(await waitForBrokerEndpoint(endpoint, 15000), "the broker did not start");
   return {
     repo,
@@ -38,7 +39,13 @@ async function startBroker(behavior, extraEnv = {}) {
     endpoint,
     stop: async () => {
       await sendBrokerShutdown(endpoint);
-      child.kill();
+      // The broker answers first, then closes Codex and removes its pid file: let it go by itself.
+      // A kill right after the answer ends it at once on Windows, and the pid file it leaves
+      // names a number the system soon gives to another process.
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5000))]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+      }
     }
   };
 }
