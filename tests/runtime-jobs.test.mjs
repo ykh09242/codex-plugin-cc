@@ -1107,6 +1107,94 @@ test("session end stops the ending session's running jobs and keeps every job's 
   assert.equal(JSON.parse(status.stdout).job.status, "cancelled");
 });
 
+test("session end keeps what a job's worker recorded before it was stopped", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const stateDir = resolveStateDir(repo);
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const jobFile = (id) => path.join(jobsDir, `${id}.json`);
+  const writeJob = (id, record) => fs.writeFileSync(jobFile(id), `${JSON.stringify({ id, ...record }, null, 2)}\n`, "utf8");
+  // Each of these is still running by the list: its worker ended between its own file and the list.
+  writeJob("task-done", { status: "completed", phase: "done", completedAt: "2026-03-18T15:40:00.000Z", rendered: "The answer.\n" });
+  writeJob("task-failed", {
+    status: "failed",
+    phase: "failed",
+    completedAt: "2026-03-18T15:41:00.000Z",
+    errorMessage: "Codex ran out of usage.",
+    rendered: "Codex ran out of usage.\n"
+  });
+  // A failure recorded once the session was ending is the ending itself: stopping one job's
+  // worker can take the runtime of another job's turn with it.
+  writeJob("task-cut-off", {
+    status: "failed",
+    phase: "failed",
+    completedAt: "2099-01-01T00:00:00.000Z",
+    errorMessage: "The Codex runtime stopped.",
+    rendered: "The Codex runtime stopped.\n",
+    threadId: "thr-cut-off"
+  });
+  // A job the list knows and no file tells of gets its record from the list.
+  const listed = (id, minute) => ({
+    id,
+    status: "running",
+    title: "Codex Task",
+    sessionId: "sess-current",
+    createdAt: `2026-03-18T15:${minute}:00.000Z`,
+    updatedAt: `2026-03-18T15:${minute}:30.000Z`
+  });
+  fs.writeFileSync(
+    path.join(stateDir, "state.json"),
+    `${JSON.stringify(
+      {
+        version: 1,
+        config: { stopReviewGate: false },
+        jobs: [listed("task-done", 30), listed("task-failed", 31), listed("task-cut-off", 32), listed("task-unfiled", 33)]
+      },
+      null,
+      2
+    )}\n`,
+    "utf8"
+  );
+
+  const result = run("node", [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env: { ...process.env, CODEX_COMPANION_SESSION_ID: "sess-current" },
+    input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "sess-current", cwd: repo })
+  });
+  assert.equal(result.status, 0, result.stderr);
+
+  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  const byId = (id) => state.jobs.find((job) => job.id === id);
+  const stored = (id) => JSON.parse(fs.readFileSync(jobFile(id), "utf8"));
+
+  assert.equal(byId("task-done").status, "completed");
+  assert.equal(byId("task-done").phase, "done");
+  assert.equal(byId("task-done").completedAt, "2026-03-18T15:40:00.000Z");
+  assert.equal(stored("task-done").status, "completed");
+  assert.equal(stored("task-done").rendered, "The answer.\n");
+
+  assert.equal(byId("task-failed").status, "failed");
+  assert.equal(byId("task-failed").errorMessage, "Codex ran out of usage.");
+  assert.equal(stored("task-failed").status, "failed");
+  assert.equal(stored("task-failed").rendered, "Codex ran out of usage.\n");
+
+  assert.equal(byId("task-cut-off").status, "cancelled");
+  assert.equal(byId("task-cut-off").errorMessage, "Stopped when the Claude Code session ended.");
+  assert.equal(stored("task-cut-off").status, "cancelled");
+  assert.equal(stored("task-cut-off").errorMessage, "Stopped when the Claude Code session ended.");
+  assert.equal(stored("task-cut-off").threadId, "thr-cut-off");
+  assert.equal("rendered" in stored("task-cut-off"), false);
+
+  assert.equal(byId("task-unfiled").status, "cancelled");
+  assert.equal(stored("task-unfiled").status, "cancelled");
+  assert.equal(stored("task-unfiled").title, "Codex Task");
+});
+
 test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

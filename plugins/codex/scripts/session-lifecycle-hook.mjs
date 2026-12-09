@@ -103,13 +103,22 @@ async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
 }
 
 const SESSION_ENDED_MESSAGE = "Stopped when the Claude Code session ended.";
-const FINISHED_STATUSES = new Set(["completed", "failed", "cancelled"]);
 
 function readStoredJob(workspaceRoot, jobId) {
   try {
     return readJobFile(resolveJobFile(workspaceRoot, jobId));
   } catch {
     return null;
+  }
+}
+
+/** Waits a moment for workers that were just stopped, so nothing they still write comes after what is read next. */
+function waitForWorkersToExit(pids, timeoutMs = 150) {
+  const deadline = Date.now() + timeoutMs;
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const running = () => pids.some((pid) => pid !== process.pid && isProcessAlive(pid));
+  while (running() && Date.now() < deadline) {
+    Atomics.wait(cell, 0, 0, 10);
   }
 }
 
@@ -137,20 +146,10 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
 
   const stoppedLogs = [];
   updateState(workspaceRoot, (state) => {
-    const timestamp = nowIso();
-    for (const job of state.jobs.filter(endsWithSession)) {
-      const stored = readStoredJob(workspaceRoot, job.id);
-      // What a finished --keep-processes job left running stops with its session: in the runtime
-      // that stops now, or through stopJobsInSharedRuntime in one that stays. A record that still
-      // named those threads would have every later session's end ask the runtime about them.
-      const kept = keptProcessThreads(job).length > 0 ? { keptProcessThreads: [] } : {};
-      if (!isActiveJob(job)) {
-        Object.assign(job, kept);
-        if (keptProcessThreads(stored).length > 0) {
-          writeJobFile(workspaceRoot, job.id, { ...stored, ...kept });
-        }
-        continue;
-      }
+    const ending = state.jobs.filter(endsWithSession);
+    const active = ending.filter(isActiveJob);
+    const stopStartedAt = Date.now();
+    for (const job of active) {
       try {
         // On Windows a tree kill also ends the shared runtime when this job's worker started it;
         // another session's jobs still run there.
@@ -158,26 +157,56 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
       } catch {
         // Ignore teardown failures during session shutdown.
       }
-      if (FINISHED_STATUSES.has(stored?.status)) {
-        // The worker wrote its result and was stopped before that reached the list: it stands.
-        Object.assign(job, kept, {
-          status: stored.status,
-          phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
-          pid: null,
-          completedAt: stored.completedAt ?? timestamp,
-          updatedAt: timestamp,
-          ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {})
-        });
+    }
+    waitForWorkersToExit(active.map((job) => job.pid));
+
+    // What a worker recorded before it was stopped stands, as it does for /codex:cancel. A failure
+    // recorded after the stopping began does not: stopping one job's worker can take the runtime
+    // of another job's turn with it, and that job then failed because the session ended.
+    const finishedOnItsOwn = (stored) => {
+      if (stored?.status === "completed") {
+        return true;
+      }
+      if (stored?.status !== "failed" && stored?.status !== "cancelled") {
+        return false;
+      }
+      const recordedAt = Date.parse(stored.completedAt ?? "");
+      return Number.isFinite(recordedAt) && recordedAt < stopStartedAt;
+    };
+
+    const timestamp = nowIso();
+    for (const job of ending) {
+      const stored = readStoredJob(workspaceRoot, job.id);
+      // What a finished --keep-processes job left running stops with its session: in the runtime
+      // that stops now, or through stopJobsInSharedRuntime in one that stays. A record that still
+      // named those threads would have every later session's end ask the runtime about them, and
+      // keep the runtime up for a session that is over.
+      const kept = keptProcessThreads(job).length > 0 || keptProcessThreads(stored).length > 0 ? { keptProcessThreads: [] } : {};
+      if (!isActiveJob(job) || finishedOnItsOwn(stored)) {
+        if (isActiveJob(job)) {
+          // The worker wrote its result and was stopped before that reached the list.
+          Object.assign(job, {
+            status: stored.status,
+            phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
+            pid: null,
+            completedAt: stored.completedAt ?? timestamp,
+            updatedAt: timestamp,
+            ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {})
+          });
+        }
+        Object.assign(job, kept);
+        if (stored && keptProcessThreads(stored).length > 0) {
+          writeJobFile(workspaceRoot, job.id, { ...stored, ...kept });
+        }
         continue;
       }
       const patch = { ...kept, status: "cancelled", phase: "cancelled", pid: null, completedAt: timestamp, errorMessage: SESSION_ENDED_MESSAGE };
       Object.assign(job, patch, { updatedAt: timestamp });
-      if (stored) {
-        // What the worker recorded of the run stays; the text it rendered for a failed run does not.
-        const { rendered: _rendered, ...recorded } = stored;
-        writeJobFile(workspaceRoot, job.id, { ...recorded, ...patch, cancelledAt: timestamp });
-      }
-      stoppedLogs.push(job.logFile ?? null);
+      // What the worker recorded of the run stays (its output so far, the files it changed); the
+      // text it rendered for a failed run does not.
+      const { rendered: _rendered, ...recorded } = stored ?? job;
+      writeJobFile(workspaceRoot, job.id, { ...recorded, ...patch, cancelledAt: timestamp });
+      stoppedLogs.push(job.logFile ?? stored?.logFile ?? null);
     }
   });
   for (const logFile of stoppedLogs) {
