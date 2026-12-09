@@ -202,9 +202,20 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
     if (stderr && stderrMessage) {
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
-    appendLogLine(logFile, event.message);
-    appendLogBlock(logFile, event.logTitle, event.logBody);
-    onEvent?.(event);
+    // Progress is reported from inside Codex's notification handler, where a throw would crash
+    // the run: a log or job file another process holds (Windows, a virus scanner) or a full disk
+    // may cost a progress line, not the run and its result.
+    try {
+      appendLogLine(logFile, event.message);
+      appendLogBlock(logFile, event.logTitle, event.logBody);
+    } catch {
+      // See above.
+    }
+    try {
+      onEvent?.(event);
+    } catch {
+      // See above.
+    }
   };
 }
 

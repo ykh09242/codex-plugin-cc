@@ -28,6 +28,14 @@ function isActiveStatus(status) {
   return status === "queued" || status === "running";
 }
 
+/**
+ * A review the stop gate ran through the task runtime. It is a task job, but not one to resume,
+ * fork or ask by default. Older records only carry the gate's title.
+ */
+export function isStopGateJob(job) {
+  return job?.stopGate === true || job?.title === "Codex Stop Gate Review";
+}
+
 function readJobFileOrNull(workspaceRoot, jobId) {
   try {
     const jobFile = resolveJobFile(workspaceRoot, jobId);
@@ -450,7 +458,7 @@ export function resolveAskableJob(cwd, reference, options = {}) {
     }
     return { workspaceRoot, job: matchJobReference(jobs, reference) };
   }
-  const sessionJobs = filterJobsForCurrentSession(jobs, options);
+  const sessionJobs = filterJobsForCurrentSession(jobs, options).filter((job) => !isStopGateJob(job));
   const active = sessionJobs.filter((job) => isActiveStatus(job.status));
   if (active.length > 1) {
     throw new Error("Multiple rescue jobs are running. Pass a job id to /codex:ask.");

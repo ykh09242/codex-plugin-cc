@@ -305,10 +305,15 @@ export function loadState(cwd) {
   }
 }
 
+/**
+ * The newest MAX_JOBS jobs, and every queued or running one whatever its age: dropping one of
+ * those deleted its job file and log while its worker still wrote to them, and its result was
+ * never found again. A goal run that goes on for hours is easily older than 50 shorter jobs.
+ */
 function pruneJobs(jobs) {
-  return [...jobs]
-    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .slice(0, MAX_JOBS);
+  const newestFirst = [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
+  const kept = new Set(newestFirst.slice(0, MAX_JOBS));
+  return newestFirst.filter((job) => kept.has(job) || job.status === "queued" || job.status === "running");
 }
 
 function removeFileIfExists(filePath) {
