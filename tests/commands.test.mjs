@@ -7,8 +7,10 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
 
+// The same text whatever line endings the checkout has: a Windows clone with autocrlf turns them
+// into CRLF, and the patterns below are written for the LF the repository stores.
 function read(relativePath) {
-  return fs.readFileSync(path.join(PLUGIN_ROOT, relativePath), "utf8");
+  return fs.readFileSync(path.join(PLUGIN_ROOT, relativePath), "utf8").replace(/\r\n/g, "\n");
 }
 
 test("review command uses AskUserQuestion and background Bash while staying review-only", () => {
@@ -165,7 +167,12 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /If the user asks for a concrete model name such as `gpt-6\.2-astra` or `gpt-6-luna`, pass it through with `--model`/i);
   assert.doesNotMatch(agent, /spark|gpt-5/);
   assert.match(agent, /Return the stdout of the `codex-companion` command exactly as-is/i);
-  assert.match(agent, /If the Bash call fails or Codex cannot be invoked, return nothing/i);
+  // A failed command's error says what to fix (a bad option value, a missing file), so it is passed on.
+  assert.match(agent, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
+  assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
+  assert.doesNotMatch(agent, /return nothing/i);
+  assert.doesNotMatch(runtimeSkill, /return nothing/i);
+  assert.match(rescue, /When the command failed, the subagent returns its error output instead\. Show that to the user verbatim too/);
   assert.match(agent, /codex-prompting/);
   assert.match(agent, /only to tighten the user's request into a better Codex prompt/i);
   assert.match(agent, /Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work/i);
@@ -180,7 +187,6 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /Strip it before calling `task`/i);
   assert.match(runtimeSkill, /`--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`/i);
   assert.match(runtimeSkill, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
-  assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return nothing/i);
   assert.match(readme, /`codex:codex-rescue` subagent/i);
   assert.match(readme, /if you do not pass `--model` or `--effort`, Codex chooses its own defaults/i);
   assert.match(readme, /--model gpt-6\.2-astra --effort high/i);
@@ -285,6 +291,16 @@ test("clear command runs the companion and keeps active jobs", () => {
   assert.match(clear, /Running jobs are kept on purpose/);
   const status = read("commands/status.md");
   assert.match(status, /--all-workspaces/);
+});
+
+test("status command keeps what the CLI reports beside this session's job table", () => {
+  const status = read("commands/status.md");
+  // The table is for this session's runs; jobs elsewhere and the runtime and gate lines stay.
+  assert.match(status, /Keep what the command output says beside those runs, unchanged and outside that table/);
+  assert.match(status, /`Session runtime:` and `Review gate:` lines/);
+  assert.match(status, /`Also running:` table of jobs in other sessions and repositories/);
+  assert.match(status, /`\/codex:status --all-workspaces`/);
+  assert.doesNotMatch(status, /extra prose outside the table/);
 });
 
 test("skills and command docs name no retired models", () => {

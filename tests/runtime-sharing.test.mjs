@@ -31,6 +31,7 @@ async function startBroker(behavior, extraEnv = {}) {
     stdio: "ignore",
     windowsHide: true
   });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
   assert.ok(await waitForBrokerEndpoint(endpoint, 15000), "the broker did not start");
   return {
     repo,
@@ -38,7 +39,13 @@ async function startBroker(behavior, extraEnv = {}) {
     endpoint,
     stop: async () => {
       await sendBrokerShutdown(endpoint);
-      child.kill();
+      // The broker answers first, then closes Codex and removes its pid file: let it go by itself.
+      // A kill right after the answer ends it at once on Windows, and the pid file it leaves
+      // names a number the system soon gives to another process.
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5000))]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+      }
     }
   };
 }
@@ -105,10 +112,27 @@ async function openClient(endpoint) {
   };
   const initialized = await request("initialize", { clientInfo: { name: "test", title: "test", version: "0" }, capabilities: { experimentalApi: true } });
   assert.ok(initialized.result, JSON.stringify(initialized));
+  client.initialized = initialized.result;
   return client;
 }
 
 const text = (value) => [{ type: "text", text: value }];
+
+test("the broker answers initialize with every field Codex's own answer has", async () => {
+  const broker = await startBroker("review-ok");
+  try {
+    const client = await openClient(broker.endpoint);
+    // Its own name, and the Codex home and platform of the Codex it fronts.
+    assert.equal(client.initialized.userAgent, "codex-companion-broker");
+    assert.equal(typeof client.initialized.codexHome, "string");
+    assert.ok(path.isAbsolute(client.initialized.codexHome), client.initialized.codexHome);
+    assert.equal(client.initialized.platformFamily, process.platform === "win32" ? "windows" : "unix");
+    assert.match(client.initialized.platformOs, /^(windows|macos|linux)$/);
+    client.socket.destroy();
+  } finally {
+    await broker.stop();
+  }
+});
 
 test("a client that left before Codex answered its turn start does not take the stream from the next client", async () => {
   const broker = await startBroker("slow-task");

@@ -307,9 +307,12 @@ async function main() {
         }
 
         if (message.id !== undefined && message.method === "initialize") {
+          // The whole answer the protocol defines: the Codex home and platform are the ones of
+          // the Codex this broker fronts, under the broker's own name.
           send(socket, {
             id: message.id,
             result: {
+              ...(appClient.serverInfo ?? {}),
               userAgent: "codex-companion-broker"
             }
           });
