@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, initTaskRepo } from "./runtime-helpers.mjs";
+import { SCRIPT, deadPid, initTaskRepo, resolveStateDirFor } from "./runtime-helpers.mjs";
 
 function readProbes(binDir) {
   const file = path.join(binDir, "fake-codex-state.json.probes");
@@ -41,5 +41,30 @@ test("a run without Codex installed still says how to install it", () => {
 
   const result = run("node", [SCRIPT, "task", "fix the bug"], { cwd: repo, env });
   assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Codex CLI is not installed/);
+});
+
+test("a runtime record left by a runtime that is gone does not stand in for the check", () => {
+  const repo = initTaskRepo();
+  const emptyBin = makeTempDir();
+  const env = { ...buildEnv(emptyBin), PATH: path.dirname(process.execPath), CLAUDE_PLUGIN_DATA: makeTempDir() };
+  // A runtime that crashed, or a machine that restarted, leaves its record behind.
+  const stateDir = resolveStateDirFor(repo, env);
+  fs.mkdirSync(stateDir, { recursive: true });
+  const sessionDir = makeTempDir();
+  fs.writeFileSync(
+    path.join(stateDir, "broker.json"),
+    JSON.stringify({
+      endpoint: process.platform === "win32" ? "pipe:\\\\.\\pipe\\codex-plugin-test-gone" : `unix:${path.join(sessionDir, "broker.sock")}`,
+      pid: deadPid(),
+      pidFile: path.join(sessionDir, "broker.pid"),
+      logFile: path.join(sessionDir, "broker.log"),
+      sessionDir
+    })
+  );
+
+  const result = run("node", [SCRIPT, "task", "fix the bug"], { cwd: repo, env });
+  assert.notEqual(result.status, 0);
+  // Not `spawn codex ENOENT`.
   assert.match(result.stderr, /Codex CLI is not installed/);
 });

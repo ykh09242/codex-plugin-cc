@@ -74,7 +74,7 @@ import {
   SETTINGS_CHANGED_NOTIFICATION
 } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
-import { binaryAvailable } from "./process.mjs";
+import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -2070,7 +2070,11 @@ function checkCodexAvailability(cwd) {
  * threads) use getCodexAvailability instead.
  */
 export function getRunAvailability(cwd) {
-  if (process.env[BROKER_ENDPOINT_ENV] || loadBrokerSession(cwd)?.endpoint) {
+  const session = loadBrokerSession(cwd);
+  const endpoint = process.env[BROKER_ENDPOINT_ENV] ?? session?.endpoint ?? null;
+  // The record outlives a runtime that crashed or a machine that restarted: then it says nothing
+  // about whether Codex is still installed, and the run starts Codex itself.
+  if (endpoint && session?.endpoint === endpoint && isProcessAlive(session.pid)) {
     return { available: true, detail: "shared Codex runtime" };
   }
   return getCodexAvailability(cwd);
