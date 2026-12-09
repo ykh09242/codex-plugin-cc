@@ -8,6 +8,7 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import {
   BROKER_BUSY_RPC_CODE,
+  BROKER_ERROR_SOURCE,
   CodexAppServerClient,
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
@@ -53,6 +54,8 @@ function send(socket, message) {
 // message for after it (and listing, editing or removing those messages), pausing the goal that keeps starting new turns, stopping the background
 // processes it started, asking it a side question that stays out of its thread, or changing its
 // model, effort or speed (with the model catalog and config reads that check such a change).
+// Listing and stopping a thread's background processes is also how a run that just ended cleans
+// up after itself, by which time the next run's turn may already be streaming.
 const TURN_CONTROL_METHODS = new Set([
   "turn/interrupt",
   "turn/steer",
@@ -61,6 +64,7 @@ const TURN_CONTROL_METHODS = new Set([
   "thread/queue/update",
   "thread/queue/delete",
   "thread/goal/clear",
+  "thread/backgroundTerminals/list",
   "thread/backgroundTerminals/clean",
   "thread/turns/list",
   "thread/sample",
@@ -98,7 +102,8 @@ async function main() {
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint"]
+    valueOptions: ["cwd", "pid-file", "endpoint"],
+    booleanOptions: ["exit-with-owner"]
   });
 
   if (!options.endpoint) {
@@ -223,6 +228,18 @@ async function main() {
     }
   }
 
+  // A turn whose client disconnected before Codex answered its start request.
+  function abandonStartedTurn(message, result) {
+    const turnId = result?.turn?.id ?? null;
+    const threadId = result?.reviewThreadId ?? message.params?.threadId ?? null;
+    if (isGoalStart(message) && threadId) {
+      void appClient.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
+    }
+    if (STREAMING_METHODS.has(message.method) && threadId && turnId) {
+      void appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+    }
+  }
+
   let shuttingDown = false;
   async function shutdown(server) {
     shuttingDown = true;
@@ -259,11 +276,20 @@ async function main() {
 
     socket.on("data", async (chunk) => {
       buffer += chunk;
-      let newlineIndex = buffer.indexOf("\n");
-      while (newlineIndex !== -1) {
+      // Each pass takes the next whole line as the buffer stands then: a request is awaited below,
+      // and more data, or the client's disconnect, can arrive in the meantime.
+      for (;;) {
+        if (!sockets.has(socket)) {
+          // Requests a client sent before it left must not take the broker for a dead connection.
+          buffer = "";
+          return;
+        }
+        const newlineIndex = buffer.indexOf("\n");
+        if (newlineIndex === -1) {
+          return;
+        }
         const line = buffer.slice(0, newlineIndex);
         buffer = buffer.slice(newlineIndex + 1);
-        newlineIndex = buffer.indexOf("\n");
 
         if (!line.trim()) {
           continue;
@@ -314,9 +340,11 @@ async function main() {
           ((activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
           !allowTurnControlDuringActiveStream
         ) {
+          // Codex uses the same code when it is overloaded: the source says this refusal is the
+          // broker's own, which is the one a client may answer by running elsewhere.
           send(socket, {
             id: message.id,
-            error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Shared Codex broker is busy.")
+            error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Shared Codex broker is busy.", { source: BROKER_ERROR_SOURCE, reason: "busy" })
           });
           continue;
         }
@@ -350,7 +378,7 @@ async function main() {
           } catch (error) {
             send(socket, {
               id: message.id,
-              error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
+              error: buildJsonRpcError(error.rpcCode ?? -32000, error.message, error.data?.data)
             });
           }
           continue;
@@ -362,6 +390,13 @@ async function main() {
 
         try {
           const result = await appClient.request(message.method, message.params ?? {});
+          if (!sockets.has(socket)) {
+            // The client left while Codex was answering. It must not get the stream: another
+            // client may hold it by now, and would stop hearing from its own turn. Nobody is left
+            // to follow the turn this request started either, so stop it.
+            abandonStartedTurn(message, result);
+            continue;
+          }
           send(socket, { id: message.id, result });
           if (isStreaming) {
             activeStreamSocket = socket;
@@ -381,7 +416,7 @@ async function main() {
         } catch (error) {
           send(socket, {
             id: message.id,
-            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
+            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message, error.data?.data)
           });
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;
@@ -418,6 +453,22 @@ async function main() {
     await shutdown(server);
     process.exit(1);
   });
+
+  if (options["exit-with-owner"]) {
+    // A runtime started for one job: its owner holds the other end of stdin, which closes when
+    // the owner exits, however that happens.
+    const stopWithOwner = async () => {
+      if (shuttingDown) {
+        return;
+      }
+      await shutdown(server);
+      process.exit(0);
+    };
+    process.stdin.on("end", stopWithOwner);
+    process.stdin.on("close", stopWithOwner);
+    process.stdin.on("error", stopWithOwner);
+    process.stdin.resume();
+  }
 
   process.on("SIGTERM", async () => {
     await shutdown(server);

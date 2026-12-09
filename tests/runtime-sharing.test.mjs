@@ -1,0 +1,419 @@
+// How the repository's shared Codex runtime is shared: between clients that come and go, between
+// jobs that run at once, and between Claude sessions that end at different times.
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+
+import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { makeTempDir, run } from "./helpers.mjs";
+import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, initTaskRepo, readFakeState, resolveStateDirFor, waitFor } from "./runtime-helpers.mjs";
+import { CodexAppServerClient, isBrokerBusyError, isCodexOverloadError } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+import { isBrokerProcess, sendBrokerShutdown, waitForBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
+
+const BROKER_SCRIPT = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
+const BUSY = -32001;
+
+async function startBroker(behavior, extraEnv = {}) {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, behavior);
+  const env = { ...buildEnv(binDir), ...extraEnv };
+  const dir = makeTempDir("cxb-");
+  const endpoint = createBrokerEndpoint(dir);
+  const child = spawn(process.execPath, [BROKER_SCRIPT, "serve", "--endpoint", endpoint, "--cwd", repo, "--pid-file", path.join(dir, "broker.pid")], {
+    cwd: repo,
+    env,
+    stdio: "ignore",
+    windowsHide: true
+  });
+  assert.ok(await waitForBrokerEndpoint(endpoint, 15000), "the broker did not start");
+  return {
+    repo,
+    binDir,
+    endpoint,
+    stop: async () => {
+      await sendBrokerShutdown(endpoint);
+      child.kill();
+    }
+  };
+}
+
+/** A bare JSON-RPC client of the broker: requests resolve with the whole reply, error or not. */
+async function openClient(endpoint) {
+  const socket = net.createConnection({ path: parseBrokerEndpoint(endpoint).path });
+  socket.setEncoding("utf8");
+  socket.on("error", () => {});
+  let buffer = "";
+  let nextId = 1;
+  const pending = new Map();
+  const notifications = [];
+  socket.on("data", (chunk) => {
+    buffer += chunk;
+    for (let index = buffer.indexOf("\n"); index !== -1; index = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      if (!line.trim()) {
+        continue;
+      }
+      const message = JSON.parse(line);
+      if (message.id !== undefined && !message.method) {
+        pending.get(message.id)?.(message);
+        pending.delete(message.id);
+      } else {
+        notifications.push(message);
+      }
+    }
+  });
+  await new Promise((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+  const request = (method, params) =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      socket.write(`${JSON.stringify({ id, method, params })}\n`);
+    });
+  // A request that only waits its turn: the broker takes one client's request at a time.
+  const requestWhenFree = async (method, params) => {
+    for (;;) {
+      const reply = await request(method, params);
+      if (reply.error?.code !== BUSY) {
+        return reply;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  const client = {
+    socket,
+    request,
+    requestWhenFree,
+    turnCompleted: (threadId) =>
+      waitFor(() => notifications.find((message) => message.method === "turn/completed" && message.params.threadId === threadId) ?? null, {
+        timeoutMs: 5000
+      }),
+    startThread: async (cwd) => {
+      const reply = await requestWhenFree("thread/start", { cwd });
+      assert.ok(reply.result?.thread?.id, JSON.stringify(reply));
+      return reply.result.thread.id;
+    }
+  };
+  const initialized = await request("initialize", { clientInfo: { name: "test", title: "test", version: "0" }, capabilities: { experimentalApi: true } });
+  assert.ok(initialized.result, JSON.stringify(initialized));
+  return client;
+}
+
+const text = (value) => [{ type: "text", text: value }];
+
+test("a client that left before Codex answered its turn start does not take the stream from the next client", async () => {
+  const broker = await startBroker("slow-task");
+  try {
+    const first = await openClient(broker.endpoint);
+    const firstThread = await first.startThread(broker.repo);
+    void first.request("turn/start", { threadId: firstThread, input: text("answer the start late") });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    first.socket.destroy();
+
+    const second = await openClient(broker.endpoint);
+    const secondThread = await second.startThread(broker.repo);
+    const started = await second.requestWhenFree("turn/start", { threadId: secondThread, input: text("quick work") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    // Codex answers the first client's start now, while the second client's turn runs.
+    await second.turnCompleted(secondThread);
+
+    const third = await openClient(broker.endpoint);
+    await third.startThread(broker.repo);
+    // Nobody is left to follow the turn the first client started: it is stopped.
+    await waitFor(() => (readFakeState(broker.binDir).interrupts ?? []).some((entry) => entry.threadId === firstThread));
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a run that just ended can list and stop its background commands while the next run's turn streams", async () => {
+  const broker = await startBroker("slow-task");
+  try {
+    const ended = await openClient(broker.endpoint);
+    const endedThread = await ended.startThread(broker.repo);
+    await ended.request("turn/start", { threadId: endedThread, input: text("start the dev server") });
+    await ended.turnCompleted(endedThread);
+
+    const next = await openClient(broker.endpoint);
+    const nextThread = await next.startThread(broker.repo);
+    const started = await next.requestWhenFree("turn/start", { threadId: nextThread, input: text("next work") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+
+    const listed = await ended.request("thread/backgroundTerminals/list", { threadId: endedThread });
+    assert.equal(listed.error, undefined, JSON.stringify(listed.error));
+    assert.deepEqual(listed.result.data.map((entry) => entry.command), ["npm run dev"]);
+    const cleaned = await ended.request("thread/backgroundTerminals/clean", { threadId: endedThread });
+    assert.equal(cleaned.error, undefined, JSON.stringify(cleaned.error));
+    await next.turnCompleted(nextThread);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("the broker says a refusal is its own, and Codex's overload is not taken for it", async () => {
+  const broker = await startBroker("slow-task");
+  try {
+    const holder = await openClient(broker.endpoint);
+    const thread = await holder.startThread(broker.repo);
+    await holder.request("turn/start", { threadId: thread, input: text("work") });
+    const other = await openClient(broker.endpoint);
+    const refused = await other.request("thread/start", { cwd: broker.repo });
+    assert.equal(refused.error?.code, BUSY);
+    assert.deepEqual(refused.error.data, { source: "codex-companion-broker", reason: "busy" });
+    await holder.turnCompleted(thread);
+  } finally {
+    await broker.stop();
+  }
+
+  const asError = (error) => ({ rpcCode: error.code, data: error });
+  assert.equal(isBrokerBusyError(asError({ code: BUSY, message: "Shared Codex broker is busy.", data: { source: "codex-companion-broker", reason: "busy" } })), true);
+  // A broker of an older plugin version, still running in this session.
+  assert.equal(isBrokerBusyError(asError({ code: BUSY, message: "Shared Codex broker is busy." })), true);
+  const overload = asError({ code: BUSY, message: "Server overloaded; retry later." });
+  assert.equal(isBrokerBusyError(overload), false);
+  assert.equal(isCodexOverloadError(overload), true);
+  assert.equal(isCodexOverloadError(asError({ code: -32000, message: "nope" })), false);
+});
+
+test("a Codex that is overloaded for a moment is asked again instead of the run starting a second time", () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "goal-run");
+  // Codex has accepted the turn when it turns the goal away.
+  const env = { ...buildEnv(binDir), CLAUDE_PLUGIN_DATA: makeTempDir(), FAKE_CODEX_OVERLOAD_ONCE: "thread/goal/set" };
+
+  const result = run("node", [SCRIPT, "task", "--goal", "ship the parser fix"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Goal: Codex marked the goal complete/);
+
+  const state = readFakeState(binDir);
+  assert.equal(state.overloads, 1);
+  assert.equal(state.turnStartCount, 1, "the turn was started again");
+  assert.equal(state.appServerStarts, 1, "the run was moved to a second Codex");
+  assert.equal(state.goalSets.length, 1);
+});
+
+test("connecting gives up when the runtime takes the connection and never answers", { timeout: 15000 }, async () => {
+  const endpoint = createBrokerEndpoint(makeTempDir("cxb-"));
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+  });
+  await new Promise((resolve) => server.listen(parseBrokerEndpoint(endpoint).path, resolve));
+  try {
+    const started = Date.now();
+    const outcome = await Promise.race([
+      CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: endpoint, connectTimeoutMs: 100 }).then(
+        () => "connected",
+        (error) => error
+      ),
+      new Promise((resolve) => setTimeout(() => resolve("still waiting"), 3000))
+    ]);
+    assert.equal(outcome?.code, "ETIMEDOUT", String(outcome));
+    assert.ok(Date.now() - started < 2500);
+  } finally {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    server.close();
+  }
+});
+
+function endSession(repo, env, sessionId) {
+  const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo, session_id: sessionId })
+  });
+  assert.equal(ended.status, 0, ended.stderr);
+}
+
+function readJob(repo, env, jobId) {
+  return JSON.parse(run("node", [SCRIPT, "status", jobId, "--json"], { cwd: repo, env }).stdout).job;
+}
+
+async function launchRunningJob(repo, env) {
+  const launched = run("node", [SCRIPT, "task", "--background", "--json", "slow work"], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  return waitFor(
+    () => {
+      const job = readJob(repo, env, jobId);
+      return job.status === "running" && job.turnId ? job : null;
+    },
+    { timeoutMs: 20000 }
+  );
+}
+
+async function endpointGone(endpoint) {
+  await waitFor(async () => !(await waitForBrokerEndpoint(endpoint, 150)), { timeoutMs: 10000 });
+}
+
+function setUpSessions(behavior = "interruptible-long-task") {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, behavior);
+  const base = { ...buildEnv(binDir), CLAUDE_PLUGIN_DATA: makeTempDir() };
+  return {
+    repo,
+    binDir,
+    base,
+    envA: { ...base, CODEX_COMPANION_SESSION_ID: "sess-a" },
+    envB: { ...base, CODEX_COMPANION_SESSION_ID: "sess-b" },
+    brokerFile: path.join(resolveStateDirFor(repo, base), "broker.json")
+  };
+}
+
+test("a session's end does not stop whatever process has a gone runtime's process id by now", async () => {
+  const { repo, base, brokerFile } = setUpSessions();
+  // The runtime crashed some time ago, leaving its record; the system gave its number away since.
+  const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const sessionDir = makeTempDir("cxb-");
+  fs.mkdirSync(path.dirname(brokerFile), { recursive: true });
+  fs.writeFileSync(
+    brokerFile,
+    JSON.stringify({
+      endpoint: createBrokerEndpoint(sessionDir),
+      pidFile: path.join(sessionDir, "broker.pid"),
+      logFile: path.join(sessionDir, "broker.log"),
+      sessionDir,
+      pid: bystander.pid
+    })
+  );
+  try {
+    endSession(repo, base, "sess-a");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(bystander.exitCode, null);
+    assert.equal(bystander.signalCode, null);
+    assert.ok(isProcessAlive(bystander.pid));
+    assert.equal(fs.existsSync(brokerFile), false);
+  } finally {
+    bystander.kill("SIGKILL");
+  }
+});
+
+test("a process is the runtime only when its command line is the broker serving that endpoint", () => {
+  const endpoint = "unix:/tmp/cxc-1/broker.sock";
+  const seen = (commandLine, platform = "linux") => ({ platform, runPs: () => commandLine });
+  assert.equal(isBrokerProcess(123, endpoint, seen(`node /p/scripts/app-server-broker.mjs serve --endpoint ${endpoint} --cwd /r`)), true);
+  assert.equal(isBrokerProcess(123, endpoint, seen("node /p/scripts/app-server-broker.mjs serve --endpoint unix:/tmp/cxc-2/broker.sock")), false);
+  assert.equal(isBrokerProcess(123, endpoint, seen("vim notes.txt")), false);
+  assert.equal(isBrokerProcess(123, endpoint, seen("")), false);
+  assert.equal(isBrokerProcess(123, endpoint, seen(`node app-server-broker.mjs serve --endpoint ${endpoint}`, "win32")), false);
+  assert.equal(isBrokerProcess(Number.NaN, endpoint, seen(`node app-server-broker.mjs serve --endpoint ${endpoint}`)), false);
+});
+
+test("a runtime that no longer answers at its socket is still stopped by its session's end", { skip: process.platform === "win32" }, async () => {
+  const { repo, base, envA, brokerFile } = setUpSessions("task-ok");
+  const result = run("node", [SCRIPT, "task", "--json", "hello"], { cwd: repo, env: envA });
+  assert.equal(result.status, 0, result.stderr);
+  const broker = JSON.parse(fs.readFileSync(brokerFile, "utf8"));
+  assert.ok(isProcessAlive(broker.pid));
+  // A temp folder cleaner took the socket file; the process is still there.
+  fs.rmSync(parseBrokerEndpoint(broker.endpoint).path, { force: true });
+
+  endSession(repo, base, "sess-a");
+  await waitFor(() => !isProcessAlive(broker.pid), { timeoutMs: 10000 });
+});
+
+function keepDevServer(repo, env) {
+  const result = run("node", [SCRIPT, "task", "--write", "--keep-processes", "--json", "start the dev server and finish at once"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.deepEqual(payload.backgroundProcesses.running.map((entry) => entry.command), ["npm run dev"]);
+  return payload;
+}
+
+const cleanedThreads = (binDir) => readFakeState(binDir).backgroundCleaned ?? [];
+
+test("a session's end stops what its finished --keep-processes job left running, while the runtime stays up for another session's job", async () => {
+  const { repo, binDir, base, envA, envB, brokerFile } = setUpSessions();
+  const kept = keepDevServer(repo, envA);
+  const other = await launchRunningJob(repo, envB);
+
+  endSession(repo, base, "sess-a");
+
+  assert.ok(cleanedThreads(binDir).includes(kept.threadId), "the dev server of the session that ended still runs");
+  assert.ok(fs.existsSync(brokerFile));
+  assert.equal(readJob(repo, envB, other.id).status, "running");
+
+  assert.equal(run("node", [SCRIPT, "cancel", other.id, "--json"], { cwd: repo, env: envB }).status, 0);
+  endSession(repo, base, "sess-b");
+});
+
+test("another session's end leaves the runtime, and the dev server in it, to the session that kept it", async () => {
+  const { repo, binDir, base, envA, brokerFile } = setUpSessions();
+  const kept = keepDevServer(repo, envA);
+  const broker = JSON.parse(fs.readFileSync(brokerFile, "utf8"));
+
+  endSession(repo, base, "sess-b");
+
+  assert.ok(fs.existsSync(brokerFile), "the runtime was stopped under the other session's dev server");
+  assert.ok(await waitForBrokerEndpoint(broker.endpoint, 1000));
+  assert.equal(cleanedThreads(binDir).includes(kept.threadId), false);
+
+  // The session that kept it ends: now it goes, with the runtime.
+  endSession(repo, base, "sess-a");
+  assert.equal(fs.existsSync(brokerFile), false);
+  await endpointGone(broker.endpoint);
+});
+
+test("a kept command that has ended by itself no longer holds the runtime for its session", async () => {
+  const { repo, binDir, base, envA, brokerFile } = setUpSessions();
+  const kept = keepDevServer(repo, envA);
+  const broker = JSON.parse(fs.readFileSync(brokerFile, "utf8"));
+  // The dev server exited, or was stopped by hand.
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  state.threads.find((thread) => thread.id === kept.threadId).backgroundTerminals = [];
+  fs.writeFileSync(statePath, JSON.stringify(state));
+
+  endSession(repo, base, "sess-b");
+
+  assert.equal(fs.existsSync(brokerFile), false);
+  await endpointGone(broker.endpoint);
+});
+
+test("a job that started while the shared runtime was taken can be asked, steered and stopped like any other", async () => {
+  const { repo, binDir, base, envA } = setUpSessions();
+  const first = await launchRunningJob(repo, envA);
+  const second = await launchRunningJob(repo, envA);
+  assert.equal(first.runtimeEndpoint ?? null, null);
+  assert.ok(second.runtimeEndpoint, "the second job does not say where its Codex runs");
+
+  const asked = run("node", [SCRIPT, "ask", second.id, "--json", "how far along are you?"], { cwd: repo, env: envA });
+  assert.equal(asked.status, 0, asked.stderr);
+  assert.equal(JSON.parse(asked.stdout).answer, "Side answer: how far along are you?");
+
+  const steered = run("node", [SCRIPT, "steer", second.id, "--json", "look at the tests first"], { cwd: repo, env: envA });
+  assert.equal(steered.status, 0, steered.stderr);
+  assert.deepEqual(
+    readFakeState(binDir).steers.map((entry) => entry.threadId),
+    [second.threadId]
+  );
+
+  // Both turns go on.
+  assert.equal(readJob(repo, envA, first.id).status, "running");
+  assert.equal(readJob(repo, envA, second.id).status, "running");
+
+  const cancelled = run("node", [SCRIPT, "cancel", second.id, "--json"], { cwd: repo, env: envA });
+  assert.equal(cancelled.status, 0, cancelled.stderr);
+  assert.equal(JSON.parse(cancelled.stdout).turnInterrupted, true);
+  assert.ok((readFakeState(binDir).interrupts ?? []).some((entry) => entry.threadId === second.threadId && entry.turnId === second.turnId));
+  // Its runtime goes with it; the shared one and the first job stay.
+  await endpointGone(second.runtimeEndpoint);
+  assert.equal(readJob(repo, envA, first.id).status, "running");
+
+  assert.equal(run("node", [SCRIPT, "cancel", first.id, "--json"], { cwd: repo, env: envA }).status, 0);
+  endSession(repo, base, "sess-a");
+});

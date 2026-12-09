@@ -32,6 +32,7 @@ function normalizeProgressEvent(value) {
       model: typeof value.model === "string" && value.model.trim() ? value.model.trim() : null,
       effort: typeof value.effort === "string" && value.effort.trim() ? value.effort.trim() : null,
       speed: typeof value.speed === "string" && value.speed.trim() ? value.speed.trim() : null,
+      runtimeEndpoint: typeof value.runtimeEndpoint === "string" && value.runtimeEndpoint.trim() ? value.runtimeEndpoint.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
       logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
@@ -48,6 +49,7 @@ function normalizeProgressEvent(value) {
     model: null,
     effort: null,
     speed: null,
+    runtimeEndpoint: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
     logBody: null
@@ -151,6 +153,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     if (normalized.speed && normalized.speed !== lastSpeed) {
       lastSpeed = normalized.speed;
       patch.speed = normalized.speed;
+      changed = true;
+    }
+
+    if (normalized.runtimeEndpoint && patch.runtimeEndpoint !== normalized.runtimeEndpoint) {
+      // A runtime of the job's own: commands that act on the running job connect to it there.
+      patch.runtimeEndpoint = normalized.runtimeEndpoint;
       changed = true;
     }
 
@@ -272,6 +280,8 @@ export async function runTrackedJob(job, runner, options = {}) {
   const failure =
     completionStatus === "failed" && execution.errorMessage ? { errorMessage: execution.errorMessage } : {};
   const runtime = pickRuntime(execution);
+  // A session's end reads this to stop what the job left running, and to keep the runtime up for it.
+  const kept = execution.keptProcessThreads?.length > 0 ? { keptProcessThreads: execution.keptProcessThreads } : {};
   // The run is over and has its result. A record of it that cannot be written (a file Windows or
   // a virus scanner holds, a full disk) must not turn it into a failed run: each record below is
   // tried on its own, and the next command that lists jobs brings the index in line with the job
@@ -295,6 +305,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       completedAt,
       ...failure,
       ...runtime,
+      ...kept,
       result: execution.payload,
       rendered: execution.rendered
     })
@@ -310,7 +321,8 @@ export async function runTrackedJob(job, runner, options = {}) {
       pid: null,
       completedAt,
       ...failure,
-      ...runtime
+      ...runtime,
+      ...kept
     })
   );
   record(() => appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered));
