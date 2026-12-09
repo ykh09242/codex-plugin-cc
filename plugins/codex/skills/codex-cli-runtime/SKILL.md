@@ -18,15 +18,15 @@ Execution rules:
 - Prefer the helper over hand-rolled `git`, direct Codex CLI strings, or any other Bash activity.
 - Do not call `setup`, `review`, `adversarial-review`, `status`, `result`, or `cancel` from `codex:codex-rescue`.
 - Use `task` for every rescue request, including diagnosis, planning, research, and explicit fix requests.
-- You may use the `codex-prompting` skill to rewrite the user's request into a tighter Codex prompt before the single `task` call.
+- You may use the `codex-prompting` skill to shape the user's request into a block-structured Codex prompt before the single `task` call, keeping their words.
 - That prompt drafting is the only Claude-side work allowed. Do not inspect the repo, solve the task yourself, or add independent analysis outside the forwarded prompt text.
 - Leave `--effort` unset unless the user explicitly requests a specific effort.
 - Leave model unset by default. Add `--model` only when the user explicitly asks for one.
-- Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
+- Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior, only wants review, diagnosis, or research without edits, or passed `--plan`.
 
 Command selection:
 - Use exactly one `task` invocation per rescue handoff.
-- If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only. Strip it before calling `task`, and do not treat it as part of the natural-language task text.
+- If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only. Strip it before calling `task`, and do not treat it as part of the natural-language task text. Never add `--background` to `task` or use the `Bash` tool's `run_in_background` yourself.
 - If the forwarded request includes `--model`, pass it through to `task` unchanged.
 - If the forwarded request includes `--effort`, pass it through to `task`.
 - If the forwarded request includes `--sandbox <read-only|workspace-write|danger-full-access>`, pass it through to `task` instead of adding `--write`. Never add `--sandbox danger-full-access` on your own.
@@ -48,8 +48,8 @@ Command selection:
 - `task --resume-last`: internal helper for "keep going", "resume", "apply the top fix", or "dig deeper" after a previous rescue run.
 
 Safety rules:
-- Default to write-capable Codex work in `codex:codex-rescue` unless the user explicitly asks for read-only behavior.
-- Preserve the user's task text as-is apart from stripping routing flags.
+- Default to write-capable Codex work in `codex:codex-rescue` under the same conditions as above: not when the user asks for read-only behavior, only wants review, diagnosis, or research without edits, or passed `--plan`.
+- Keep everything the user asked for and every constraint they gave, apart from the routing flags you strip. Putting the text into `codex-prompting` blocks is allowed; dropping, paraphrasing or answering any of it is not.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
 - The one exception is a `task` command that Claude Code moved to the background because it outlasted the `Bash` call. It has no result yet: do not report one, do not run `task` again, and do not watch it with commands of your own. Wait for it and print its output file the way the subagent's "When the task outlasts the call" rules say, with the `command-output` helper and no loop of your own. The same rules cover a result that was too long to show and was saved to a file.
 - Return the stdout of the `task` command exactly as-is.

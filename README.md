@@ -143,6 +143,8 @@ Use it when you want Codex to:
 
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
+>
+> In an interactive Claude Code session (terminal, desktop app, VS Code) the rescue subagent runs in the background whatever you pass: Claude says that Codex is working and shows the result when it arrives, so `--wait` does not hold the conversation there. `--wait` takes effect where Claude can wait for a subagent: `claude -p`, the Agent SDK, or a session started with `CLAUDE_CODE_FORK_SUBAGENT=0` or `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
 
 It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget`, `--speed`, `--plan`, `--keep-processes`, `--image`, `--permissions`, `--output-schema` and `--reasoning-summary`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 

@@ -172,8 +172,31 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /--resume/);
   assert.match(agent, /--fresh/);
   assert.match(agent, /thin forwarding wrapper/i);
-  assert.match(agent, /prefer foreground for a small, clearly bounded rescue request/i);
-  assert.match(agent, /If the user did not explicitly choose `--background` or `--wait` and the task looks complicated, open-ended, multi-step, or likely to keep Codex running for a long time, prefer background execution/i);
+  // Whether the subagent runs in the foreground is not the forwarder's choice, and "prefer
+  // background execution" named no way to do it: `task --background` returns a job id in place of
+  // Codex's answer, and the Bash tool's own background mode is not covered by the waiting rules.
+  assert.match(agent, /Do not add `--background` to `task` and do not use the `Bash` tool's `run_in_background`, however long the task looks/);
+  assert.doesNotMatch(agent, /prefer background execution|prefer foreground/);
+  assert.match(runtimeSkill, /Never add `--background` to `task` or use the `Bash` tool's `run_in_background` yourself/);
+  // The body is the subagent's own prompt: what tells the main conversation when to use it is the
+  // description, which lacked the limit the body gave.
+  assert.match(agent, /^description: Proactively use when Claude Code is stuck.*Not for asks Claude can finish quickly on its own\./m);
+  assert.doesNotMatch(agent, /Selection guidance/);
+  // The forwarder takes everything from the request it is handed, so it starts without the
+  // CLAUDE.md files, and with an effort of its own: the session's does not reach another model.
+  assert.match(agent, /^effort: medium$/m);
+  assert.match(agent, /^omitClaudeMd: true$/m);
+  assert.doesNotMatch(agent, /^maxTurns:/m);
+  // An interactive session starts every subagent in the background, so `--wait` and the foreground
+  // default cannot hold there; the launch then returns no result, and the report comes later.
+  assert.match(rescue, /Foreground and background are yours to choose only where the `Agent` tool has a `run_in_background` parameter/);
+  assert.match(rescue, /If it returns saying that the subagent was launched or is running in the background, there is no result yet/);
+  assert.match(rescue, /do not guess the result, do not wait or check with commands of your own, and do not start the subagent again/);
+  assert.match(rescue, /A report that only says Codex is still running, or that there is no result yet, is not the result either/);
+  // One rule for the task text, where "tighten it" and "preserve it as-is" stood side by side.
+  assert.match(agent, /Keep everything the user asked for and every constraint they gave, apart from the routing flags you strip/);
+  assert.match(runtimeSkill, /Keep everything the user asked for and every constraint they gave, apart from the routing flags you strip/);
+  assert.doesNotMatch(agent, /Preserve the user's task text as-is/);
   assert.match(agent, /Use exactly one `Bash` call/i);
   assert.match(agent, /task --write <<'CODEX_TASK'\n<task text>\nCODEX_TASK/);
   assert.match(agent, /Never choose `--sandbox danger-full-access` yourself/i);
@@ -204,11 +227,11 @@ test("rescue command absorbs continue semantics", () => {
   assert.doesNotMatch(runtimeSkill, /return nothing/i);
   assert.match(rescue, /When the command failed, the subagent returns its error output instead\. Show that to the user verbatim too/);
   assert.match(agent, /codex-prompting/);
-  assert.match(agent, /only to tighten the user's request into a better Codex prompt/i);
+  assert.match(agent, /only to shape the user's request into a better-structured Codex prompt before forwarding it: blocks around their words, not a shorter or reworded request/i);
   assert.match(agent, /Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work/i);
   assert.match(runtimeSkill, /only job is to invoke `task` once and return that stdout unchanged/i);
   assert.match(runtimeSkill, /Do not call `setup`, `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
-  assert.match(runtimeSkill, /use the `codex-prompting` skill to rewrite the user's request into a tighter Codex prompt/i);
+  assert.match(runtimeSkill, /use the `codex-prompting` skill to shape the user's request into a block-structured Codex prompt before the single `task` call, keeping their words/i);
   assert.match(runtimeSkill, /That prompt drafting is the only Claude-side work allowed/i);
   assert.match(runtimeSkill, /Leave `--effort` unset unless the user explicitly requests a specific effort/i);
   assert.match(runtimeSkill, /Leave model unset by default/i);
@@ -344,6 +367,13 @@ test("internal docs use task terminology for rescue runs", () => {
   assert.match(runtimeSkill, /Use `task` for every rescue request/i);
   assert.match(runtimeSkill, /task --resume-last/i);
   assert.match(promptingSkill, /Use `task` when the task is diagnosis/i);
+  // The forwarder preloads this file only: it may not call the review commands or open the reference files.
+  assert.match(promptingSkill, /The `codex:codex-rescue` subagent does not call them: it forwards to `task` only/);
+  assert.doesNotMatch(promptingSkill, /Use built-in `review` or `adversarial-review` commands/);
+  assert.match(promptingSkill, /the `codex:codex-rescue` subagent works from this file alone and does not open them/);
+  for (const block of ["completeness_contract", "verification_loop", "missing_context_gating", "grounding_rules", "citation_rules", "action_safety", "dig_deeper_nudge", "research_mode", "default_follow_through_policy"]) {
+    assert.ok(promptingSkill.includes(`\n- \`${block}\`: `), `${block} has no one-line description`);
+  }
   assert.match(promptRecipes, /Codex task prompts/i);
   assert.match(promptRecipes, /Use these as starting templates for Codex task prompts/i);
   assert.match(promptRecipes, /## Diagnosis/);

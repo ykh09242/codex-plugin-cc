@@ -33,13 +33,13 @@ When to add blocks:
 - Large tasks that split into independent parts: say "use subagents as needed" in `<task>` and let Codex decide how to divide the work.
 
 How to choose prompt shape:
-- Use built-in `review` or `adversarial-review` commands when the job is reviewing local git changes. Those prompts already carry the review contract.
+- Reviewing local git changes is the job of `/codex:review` and `/codex:adversarial-review`, which the user runs from the main conversation and whose prompts already carry the review contract. The `codex:codex-rescue` subagent does not call them: it forwards to `task` only.
 - Use `task` when the task is diagnosis, planning, research, or implementation and you need to control the prompt more directly.
 - Use `task --resume-last` for follow-up instructions on the same Codex thread. Send only the delta instruction instead of restating the whole prompt unless the direction changed materially.
 
 Working rules:
 - Prefer explicit prompt contracts over vague nudges.
-- Use stable XML tag names that match the block names from the reference file.
+- Use stable XML tag names: the block names listed in this file.
 - Do not raise reasoning or complexity first. Tighten the prompt and verification rules before escalating. Reasoning effort is the user's choice through `--effort`; do not add it yourself.
 - Ask Codex for brief, outcome-based progress updates only when the task is long-running or tool-heavy.
 - Keep claims anchored to observed evidence. If something is a hypothesis, say so.
@@ -50,6 +50,17 @@ Prompt assembly checklist:
 3. Decide whether Codex should keep going by default or stop for missing high-risk details.
 4. Add verification, grounding, and safety tags only where the task needs them.
 5. Remove redundant instructions before sending the prompt.
+
+What each block asks of Codex, in one line, for writing a block without the reference files (the `codex:codex-rescue` subagent works from this file alone and does not open them):
+- `completeness_contract`: resolve the task fully, follow-on fixes and edge cases included, before stopping.
+- `verification_loop`: check the result against the requirements and the changed files or tool output before finalizing, and revise when a check fails.
+- `missing_context_gating`: do not guess repository facts; retrieve them with tools or say exactly what remains unknown.
+- `grounding_rules`: ground every claim in the given context or tool output, and label a hypothesis as one.
+- `citation_rules`: back important claims with references to the sources inspected, primary ones first.
+- `action_safety`: keep changes scoped to the task, avoid unrelated refactors, call out a risky or irreversible action first, and stop started processes and remove temporary files before finishing.
+- `dig_deeper_nudge`: after the first plausible issue, check second-order failures, empty states, retries, stale state and rollback paths.
+- `research_mode`: separate observed facts, inferences and open questions; go broad first, then deep where the evidence changes the recommendation.
+- `default_follow_through_policy`: take the most reasonable low-risk reading and keep going; ask only when a missing detail changes correctness, safety or an irreversible action.
 
 Reusable blocks live in [references/prompt-blocks.md](references/prompt-blocks.md).
 Concrete end-to-end templates live in [references/codex-prompt-recipes.md](references/codex-prompt-recipes.md).
