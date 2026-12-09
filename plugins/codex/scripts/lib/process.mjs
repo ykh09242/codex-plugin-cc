@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import os from "node:os";
 import process from "node:process";
 
 /**
@@ -100,6 +101,41 @@ export function isProcessAlive(pid) {
   } catch (error) {
     return error?.code === "EPERM";
   }
+}
+
+// A restart takes longer than this, and it allows for a clock that was set in between.
+const BOOT_MARGIN_MS = 30000;
+
+function systemUptimeSeconds() {
+  try {
+    return os.uptime();
+  } catch {
+    // Some sandboxes refuse it: then nothing is concluded from it.
+    return Number.NaN;
+  }
+}
+
+/**
+ * Whether something that started at `startedAt` (an ISO time) started before the system last
+ * did. A process cannot outlive a restart, while its process id can be in use again by one that
+ * has nothing to do with it.
+ */
+export function startedBeforeLastBoot(startedAt, { now = Date.now(), uptimeSeconds = systemUptimeSeconds() } = {}) {
+  const started = Date.parse(startedAt ?? "");
+  if (!Number.isFinite(started) || !Number.isFinite(uptimeSeconds) || uptimeSeconds <= 0) {
+    return false;
+  }
+  return started < now - uptimeSeconds * 1000 - BOOT_MARGIN_MS;
+}
+
+/**
+ * Whether the worker a job record names can still be running: its process id is in use, and the
+ * job started after the system last did. Without the second check, a job that a restart cut off
+ * stays "running" for as long as some other process has its number, and stopping the job stops
+ * that process.
+ */
+export function isJobWorkerAlive(job, { isAlive = isProcessAlive, now, uptimeSeconds } = {}) {
+  return isAlive(job?.pid) && !startedBeforeLastBoot(job?.startedAt ?? job?.createdAt, { now, uptimeSeconds });
 }
 
 function looksLikeMissingProcessMessage(text) {

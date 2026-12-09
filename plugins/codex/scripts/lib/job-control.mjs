@@ -2,7 +2,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { isProcessAlive } from "./process.mjs";
+import { isJobWorkerAlive } from "./process.mjs";
 import {
   getConfig,
   listJobs,
@@ -56,10 +56,10 @@ function describeLostJob(job) {
  * the job file and the index), that status is kept instead.
  */
 export function reconcileStaleJobs(workspaceRoot, options = {}) {
-  const isAlive = options.isAlive ?? isProcessAlive;
   const jobs = listJobs(workspaceRoot);
+  // A job that started before the system last did is lost too, whatever process has its number now.
   const lost = jobs.filter(
-    (job) => isActiveStatus(job.status) && Number.isInteger(job.pid) && job.pid > 0 && job.pid !== process.pid && !isAlive(job.pid)
+    (job) => isActiveStatus(job.status) && Number.isInteger(job.pid) && job.pid > 0 && job.pid !== process.pid && !isJobWorkerAlive(job, options)
   );
   if (lost.length === 0) {
     return jobs;

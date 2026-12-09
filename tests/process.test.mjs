@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import process from "node:process";
 
-import { spawnInvocation, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import { isJobWorkerAlive, spawnInvocation, startedBeforeLastBoot, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 
 const PROCESS_MODULE_URL = new URL("../plugins/codex/scripts/lib/process.mjs", import.meta.url).href;
 
@@ -167,4 +167,31 @@ test("terminateProcessTree treats missing POSIX processes as already stopped", (
 
   assert.equal(outcome.attempted, true);
   assert.equal(outcome.delivered, false);
+});
+
+test("something that started before the system last did cannot be running any more", () => {
+  const now = Date.parse("2026-12-09T12:00:00.000Z");
+  // The system started at 11:00.
+  const before = (startedAt) => startedBeforeLastBoot(startedAt, { now, uptimeSeconds: 3600 });
+  assert.equal(before("2026-12-09T10:00:00.000Z"), true);
+  assert.equal(before("2026-12-09T11:30:00.000Z"), false);
+  // Within what a restart takes and a reset clock can account for, nothing is concluded.
+  assert.equal(before("2026-12-09T10:59:45.000Z"), false);
+  assert.equal(before("2026-12-09T10:59:15.000Z"), true);
+  // No start time, or no uptime to go by: nothing is concluded.
+  assert.equal(before(undefined), false);
+  assert.equal(before("not a time"), false);
+  assert.equal(startedBeforeLastBoot("2026-12-09T10:00:00.000Z", { now, uptimeSeconds: Number.NaN }), false);
+  assert.equal(startedBeforeLastBoot("2026-12-09T10:00:00.000Z", { now, uptimeSeconds: 0 }), false);
+});
+
+test("a job's worker counts as running only while its process id is in use and the job started after the system did", () => {
+  const options = { now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 3600, isAlive: (pid) => pid === 4242 };
+  assert.equal(isJobWorkerAlive({ pid: 4242, startedAt: "2026-12-09T11:30:00.000Z" }, options), true);
+  // The process id is in use, but by a process that started after the restart that ended the job.
+  assert.equal(isJobWorkerAlive({ pid: 4242, startedAt: "2026-12-09T09:00:00.000Z" }, options), false);
+  // A queued job has no start time yet: when it was created is what counts.
+  assert.equal(isJobWorkerAlive({ pid: 4242, createdAt: "2026-12-09T09:00:00.000Z" }, options), false);
+  assert.equal(isJobWorkerAlive({ pid: 4242 }, options), true);
+  assert.equal(isJobWorkerAlive({ pid: 1, startedAt: "2026-12-09T11:30:00.000Z" }, options), false);
 });

@@ -235,8 +235,8 @@ async function setUpSilentRuntime(t, jobs) {
     status: "running",
     jobClass: "task",
     title: "Codex Task",
-    createdAt: "2026-12-09T01:00:00.000Z",
-    updatedAt: "2026-12-09T01:00:00.000Z",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
     ...job
   }));
   fs.writeFileSync(stateFile, `${JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs: written }, null, 2)}\n`);

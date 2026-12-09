@@ -743,9 +743,10 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
             summary: "Investigate flaky test",
             pid: sleeper.pid,
             logFile,
-            createdAt: "2026-03-18T15:30:00.000Z",
-            startedAt: "2026-03-18T15:30:01.000Z",
-            updatedAt: "2026-03-18T15:30:02.000Z"
+            // A job from before the system last started counts as lost, whatever has its pid now.
+            createdAt: new Date().toISOString(),
+            startedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
           }
         ]
       },
@@ -1016,8 +1017,9 @@ test("session end stops the ending session's running jobs and keeps every job's 
             sessionId: "sess-current",
             pid: sleeper.pid,
             logFile: runningLog,
-            createdAt: "2026-03-18T15:32:00.000Z",
-            updatedAt: "2026-03-18T15:33:00.000Z"
+            // A job from before the system last started is not signaled: see the test below.
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
           },
           {
             id: "task-kept",
@@ -1139,21 +1141,15 @@ test("session end keeps what a job's worker recorded before it was stopped", () 
     threadId: "thr-cut-off"
   });
   // A job the list knows and no file tells of gets its record from the list.
-  const listed = (id, minute) => ({
-    id,
-    status: "running",
-    title: "Codex Task",
-    sessionId: "sess-current",
-    createdAt: `2026-03-18T15:${minute}:00.000Z`,
-    updatedAt: `2026-03-18T15:${minute}:30.000Z`
-  });
+  const startedAt = new Date().toISOString();
+  const listed = (id) => ({ id, status: "running", title: "Codex Task", sessionId: "sess-current", createdAt: startedAt, updatedAt: startedAt });
   fs.writeFileSync(
     path.join(stateDir, "state.json"),
     `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
-        jobs: [listed("task-done", 30), listed("task-failed", 31), listed("task-cut-off", 32), listed("task-unfiled", 33)]
+        jobs: [listed("task-done"), listed("task-failed"), listed("task-cut-off"), listed("task-unfiled")]
       },
       null,
       2
@@ -1193,6 +1189,66 @@ test("session end keeps what a job's worker recorded before it was stopped", () 
   assert.equal(byId("task-unfiled").status, "cancelled");
   assert.equal(stored("task-unfiled").status, "cancelled");
   assert.equal(stored("task-unfiled").title, "Codex Task");
+});
+
+test("a job from before the system last started is recorded as lost, and whatever has its process id now is left alone", async (t) => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const stateDir = resolveStateDir(repo);
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  // The machine restarted under a running job. Its record still says "running", and the system
+  // has given its process id to a program that has nothing to do with it.
+  const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => bystander.kill("SIGKILL"));
+  const cutOff = (id, sessionId) => ({
+    id,
+    status: "running",
+    title: "Codex Task",
+    jobClass: "task",
+    sessionId,
+    pid: bystander.pid,
+    createdAt: "2020-01-01T00:00:00.000Z",
+    startedAt: "2020-01-01T00:00:01.000Z",
+    updatedAt: "2020-01-01T00:00:02.000Z"
+  });
+  fs.writeFileSync(
+    path.join(stateDir, "state.json"),
+    `${JSON.stringify(
+      { version: 1, config: { stopReviewGate: false }, jobs: [cutOff("task-ended-with", "sess-current"), cutOff("task-cancelled", "sess-current")] },
+      null,
+      2
+    )}\n`,
+    "utf8"
+  );
+  const env = { ...process.env, CODEX_COMPANION_SESSION_ID: "sess-current" };
+  const stillRuns = () => bystander.exitCode === null && bystander.signalCode === null;
+
+  // The session is resumed and ends: its jobs are stopped, but this one has no worker to stop.
+  const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "sess-current", cwd: repo })
+  });
+  assert.equal(ended.status, 0, ended.stderr);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(stillRuns(), "the session's end stopped a process that is not the job's");
+
+  // Neither does a cancel reach it: the job is no longer running.
+  const cancelled = run("node", [SCRIPT, "cancel", "task-cancelled", "--json"], { cwd: repo, env });
+  assert.notEqual(cancelled.status, 0);
+  assert.match(cancelled.stderr, /task-cancelled is no longer running \(failed\)/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(stillRuns(), "the cancel stopped a process that is not the job's");
+
+  const status = run("node", [SCRIPT, "status", "task-ended-with", "--json"], { cwd: repo, env });
+  assert.equal(status.status, 0, status.stderr);
+  const job = JSON.parse(status.stdout).job;
+  assert.equal(job.status, "failed");
+  assert.match(job.errorMessage, /exited before the job recorded a result/);
 });
 
 test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {

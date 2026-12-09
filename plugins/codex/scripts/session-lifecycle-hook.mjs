@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { isProcessAlive, terminateProcessTree } from "./lib/process.mjs";
+import { isJobWorkerAlive, isProcessAlive, startedBeforeLastBoot, terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -113,7 +113,7 @@ function within(ms, promise, fallback) {
  */
 async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
   const others = jobs.filter((job) => !sessionId || job.sessionId !== sessionId);
-  if (others.some((job) => isActiveJob(job) && isProcessAlive(job.pid))) {
+  if (others.some((job) => isActiveJob(job) && isJobWorkerAlive(job))) {
     return true;
   }
   const keptThreads = others.filter((job) => !isActiveJob(job)).flatMap(keptProcessThreads);
@@ -164,7 +164,12 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
     return;
   }
 
-  const endsWithSession = (job) => job.sessionId === sessionId && (isActiveJob(job) || keptProcessThreads(job).length > 0);
+  // A job from before the system last started has no worker left, and the process id its record
+  // names may be another process's by now: it is not signaled here. The next command that lists
+  // jobs records it as lost.
+  const cutOffByRestart = (job) => isActiveJob(job) && startedBeforeLastBoot(job.startedAt ?? job.createdAt);
+  const endsWithSession = (job) =>
+    job.sessionId === sessionId && !cutOffByRestart(job) && (isActiveJob(job) || keptProcessThreads(job).length > 0);
   if (!loadState(workspaceRoot).jobs.some(endsWithSession)) {
     return;
   }
