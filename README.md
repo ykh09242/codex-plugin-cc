@@ -231,8 +231,11 @@ Examples:
 ```bash
 /codex:status
 /codex:status task-abc123
+/codex:status task-abc123 --wait
 /codex:status --all-workspaces
 ```
+
+With a job ID, `--wait` waits for that job to finish before it reports. Left to itself, the wait ends inside the time Claude Code gives the command a slash command runs: after 100 seconds by default (the Bash tool's two minutes less a margin; it follows `BASH_DEFAULT_TIMEOUT_MS` if you set that, up to four minutes) it reports the job as still running, and you run it again to keep waiting. `--timeout-ms <ms>` sets the wait yourself. When that is longer than Claude Code lets the command run, Claude Code moves the command to the background, and Claude waits for it there and shows the status when it ends.
 
 Use it to:
 

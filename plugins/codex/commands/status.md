@@ -19,3 +19,11 @@ If the user did not pass a job ID:
 If the user did pass a job ID:
 - Present the full command output to the user.
 - Do not summarize or condense it.
+
+If the output is a notice that Claude Code moved the command to the background and not a status report (a `--wait` with a `--timeout-ms` longer than a command may run in the foreground):
+- The wait is still running and there is no status yet. Do not run `status` again, and do not watch the wait with commands of your own (no `sleep`, no reading or polling of the output file).
+- Wait for it with this `Bash` call, where `<output file>` is the file the notice names. It prints the status as soon as the command has exited, and it answers `Still running` when that takes longer than one call may wait: run it again each time it does, one call after another.
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "<output file>"
+```
+- Present what it prints to the user in full.

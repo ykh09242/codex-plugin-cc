@@ -326,6 +326,10 @@ test("transfer, result, and cancel commands are exposed as deterministic runtime
   assert.match(transfer, /disable-model-invocation:\s*true/);
   assert.match(transfer, /codex-companion\.mjs" transfer "\$ARGUMENTS"/);
   assert.match(transfer, /codex resume <session-id>/);
+  // The command runs while the slash command loads, for two minutes at most: a slow import is
+  // moved to the background, and the output is then a notice of that and not the result.
+  assert.match(transfer, /Do not run it again while it is, and do not watch it with commands of your own/);
+  assert.match(transfer, /codex-companion\.mjs" command-output --wait "<output file>"/);
   assert.match(result, /disable-model-invocation:\s*true/);
   assert.match(result, /codex-companion\.mjs" result "\$ARGUMENTS"/);
   assert.match(cancel, /disable-model-invocation:\s*true/);
@@ -447,6 +451,10 @@ test("status command keeps what the CLI reports beside this session's job table"
   assert.match(status, /`Also running:` table of jobs in other sessions and repositories/);
   assert.match(status, /`\/codex:status --all-workspaces`/);
   assert.doesNotMatch(status, /extra prose outside the table/);
+  // A --wait with a long --timeout-ms outlasts the two minutes the command gets while the slash
+  // command loads, and what comes back is a notice that it was moved to the background.
+  assert.match(status, /Do not run `status` again, and do not watch the wait with commands of your own/);
+  assert.match(status, /codex-companion\.mjs" command-output --wait "<output file>"/);
 });
 
 test("skills and command docs name no retired models", () => {

@@ -499,6 +499,52 @@ test("status --wait reports a timeout in text output when the job is still activ
   assert.equal(result.status > 0, true);
 });
 
+test("status --wait without --timeout-ms ends inside the time Claude Code gives the command", () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(stateDir, "state.json"),
+    `${JSON.stringify({
+      version: 1,
+      config: { stopReviewGate: false },
+      jobs: [
+        {
+          id: "task-done",
+          status: "completed",
+          title: "Codex Task",
+          jobClass: "task",
+          summary: "Investigate flaky test",
+          createdAt: "2026-03-18T15:30:00.000Z",
+          startedAt: "2026-03-18T15:30:01.000Z",
+          completedAt: "2026-03-18T15:31:00.000Z",
+          updatedAt: "2026-03-18T15:31:00.000Z"
+        }
+      ]
+    })}\n`,
+    "utf8"
+  );
+  // The job is over, so the command answers at once and says how long it would have waited.
+  const waitMs = (args, callTimeoutMs) => {
+    const result = run("node", [SCRIPT, "status", "task-done", "--wait", ...args, "--json"], {
+      cwd: workspace,
+      env: { ...process.env, BASH_DEFAULT_TIMEOUT_MS: callTimeoutMs }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).timeoutMs;
+  };
+
+  // /codex:status runs the command while the slash command loads, with the Bash tool's default
+  // two minutes. A wait that outlasts them is moved to the background, or stopped where background
+  // tasks are off, and the user gets no status either way.
+  assert.equal(waitMs([], ""), 100000);
+  assert.equal(waitMs([], "60000"), 40000);
+  // Where a command may run for longer: four minutes at most, as before.
+  assert.equal(waitMs([], "600000"), 240000);
+  // A wait the user asked for is the user's.
+  assert.equal(waitMs(["--timeout-ms", "300000"], ""), 300000);
+});
+
 test("result returns the stored output for the latest finished job by default", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);

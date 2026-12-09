@@ -114,7 +114,8 @@ import {
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
-const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
+// The longest `status --wait` waits when no --timeout-ms says; see defaultStatusWaitMs.
+const LONGEST_DEFAULT_STATUS_WAIT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const VALID_SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
@@ -867,8 +868,20 @@ function findLatestResumableTaskJob(jobs) {
   );
 }
 
+/**
+ * How long `status --wait` waits when no --timeout-ms says. /codex:status runs the command while
+ * the slash command loads, where Claude Code gives a command the Bash tool's default time: two
+ * minutes unless BASH_DEFAULT_TIMEOUT_MS says otherwise. A wait that outlasts it is moved to the
+ * background, or stopped where background tasks are off, and neither shows the user a status. So
+ * the wait ends inside that time and reports a job that is still running. Where a command may run
+ * for longer it takes four minutes at most, as it always did.
+ */
+function defaultStatusWaitMs(env = process.env) {
+  return Math.min(LONGEST_DEFAULT_STATUS_WAIT_MS, defaultOutputWaitMs(env));
+}
+
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
-  const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
+  const timeoutMs = Math.max(0, Number(options.timeoutMs) || defaultStatusWaitMs());
   const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
   const deadline = Date.now() + timeoutMs;
   let snapshot = buildSingleJobSnapshot(cwd, reference);
