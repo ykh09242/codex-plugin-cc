@@ -5,8 +5,6 @@ Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex
 This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
 they already have.
 
-<video src="./docs/plugin-demo.webm" controls muted playsinline autoplay></video>
-
 ## What You Get
 
 - `/codex:review` for a normal read-only Codex review
@@ -71,6 +69,20 @@ One simple first run is:
 /codex:status
 /codex:result
 ```
+
+## Update
+
+Claude Code does not update a plugin from this marketplace by itself. To get a new release, run this in a shell:
+
+```bash
+claude plugin update codex@openai-codex
+```
+
+or open `/plugin` in a session, pick the plugin on the **Installed** tab and choose **Update now**. Then run `/reload-plugins`, or start a new session. To have Claude Code update the plugin in the background from then on, turn auto-update on for `openai-codex` on the **Marketplaces** tab of `/plugin`.
+
+If you added the marketplace from a folder on your machine (a checkout of this repository), Claude Code loads the plugin from that folder: pull the checkout and run `/reload-plugins`. `claude plugin update codex@openai-codex` then brings the version Claude Code shows in line with it.
+
+A shared Codex runtime that was already running keeps the scripts it started with. The next command that needs it replaces it with one that runs the new scripts once nothing else counts on it (see [Does the plugin use a separate Codex runtime?](#does-the-plugin-use-a-separate-codex-runtime)). [CHANGELOG.md](plugins/codex/CHANGELOG.md) lists what each release changed.
 
 ## Usage
 

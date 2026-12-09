@@ -19,6 +19,7 @@
 - `/codex:setup` shows the report the companion prints, every section in its fixed wording, the models with their reasoning efforts and speeds included. The command asked the companion for JSON (5,900 characters against 1,300 for the text report in a test setup) and told Claude in six long rules how to put the sections into words, none of which mentioned the models and speeds the README says the command lists. It also pre-approves only the one install it offers, `npm install -g @openai/codex`, in place of every npm command
 - `/codex:review` and `/codex:adversarial-review` pre-approve only the git commands that read (status, diff, show, log and the ones that find the default branch) for their size estimate, in place of every git command: during a review a push, a reset or a commit asks first, like anywhere else
 - The `codex-result-handling` skill no longer tells Claude to put review findings first by severity. The helper's review report already lists them that way, and for the output a command returns verbatim (`/codex:review`, `/codex:adversarial-review`, `/codex:rescue`) the rule read as leave to reorder it
+- The README says how to update the plugin: `claude plugin update codex@openai-codex` or **Update now** in `/plugin`, then `/reload-plugins`; that Claude Code does not update a plugin from this marketplace by itself unless auto-update is turned on for it; and what a marketplace added from a folder needs. It no longer embeds a demo video file that was never in the repository
 
 ## 1.5.2
 
