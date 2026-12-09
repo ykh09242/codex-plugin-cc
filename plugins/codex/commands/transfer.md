@@ -16,3 +16,5 @@ If the output is a notice that Claude Code moved the command to the background a
 node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "<output file>"
 ```
 - Present what it prints exactly as returned, as you would the command output.
+
+If `[shell command execution disabled by policy]` stands where the command's output should be, the command did not run: this session does not run a slash command's own shell lines (Claude Code's `disableSkillShellExecution` setting). Say that in one sentence and stop. There is no output to present, and do not run the command another way unless the user asks.

@@ -503,3 +503,22 @@ test("skills and command docs name no retired models", () => {
   }
   assert.ok(!fs.existsSync(path.join(PLUGIN_ROOT, "skills/gpt-5-4-prompting")));
 });
+
+test("a command that runs its own shell line says what to do where Claude Code does not run it", () => {
+  // With `disableSkillShellExecution` set, Claude Code puts a placeholder where the line's output
+  // would be, and a command that only says "present the output as-is" presents the placeholder.
+  const own = [];
+  for (const name of fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).sort()) {
+    const source = read(`commands/${name}`);
+    const runsItsOwnLine = /^(?:!`|```!)/m.test(source);
+    const saysWhatToDo =
+      /\nIf `\[shell command execution disabled by policy\]` stands where the command's output should be, the command did not run: this session does not run a slash command's own shell lines \(Claude Code's `disableSkillShellExecution` setting\)\. Say that in one sentence and stop\. There is no output to present, and do not run the command another way unless the user asks\.\n$/.test(
+        source
+      );
+    assert.equal(saysWhatToDo, runsItsOwnLine, name);
+    if (runsItsOwnLine) {
+      own.push(name);
+    }
+  }
+  assert.deepEqual(own, ["ask.md", "cancel.md", "clear.md", "result.md", "status.md", "steer.md", "transfer.md", "undo.md"]);
+});

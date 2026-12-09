@@ -15,3 +15,5 @@ Present the full command output to the user. Do not summarize or condense it. Pr
 - Follow-up commands such as `/codex:status <id>` and `/codex:review`
 
 With `--diff`, the output is the patch of what changed in the working tree during a rescue run (outside a Git repository, of the edits Codex made with its patch tool, which the output notes). Show it whole, in its diff block, with that note.
+
+If `[shell command execution disabled by policy]` stands where the command's output should be, the command did not run: this session does not run a slash command's own shell lines (Claude Code's `disableSkillShellExecution` setting). Say that in one sentence and stop. There is no output to present, and do not run the command another way unless the user asks.

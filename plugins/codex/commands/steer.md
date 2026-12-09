@@ -13,3 +13,5 @@ CODEX_ARGUMENTS
 ```
 
 Present the command output to the user as-is. If it failed, show the error and do not retry on your own.
+
+If `[shell command execution disabled by policy]` stands where the command's output should be, the command did not run: this session does not run a slash command's own shell lines (Claude Code's `disableSkillShellExecution` setting). Say that in one sentence and stop. There is no output to present, and do not run the command another way unless the user asks.

@@ -23,6 +23,7 @@
 - The plugin's manifest names its license (Apache-2.0) and search keywords, which `/plugin` shows with the plugin before and after install
 - For contributors: the pull request workflow runs `npm run check-version`, so a version that differs between `package.json`, `package-lock.json`, `plugin.json` and the marketplace manifest fails there and not after a release
 - On Windows, a command that runs in PowerShell uses the same jobs and settings as the plugin's hooks. Claude Code hands a PowerShell command none of a session's values that are paths, and none at all in a sandbox or where the hooks run in PowerShell too, so such a command kept its state in the temp folder: a review gate turned on there never ran, a session's end left the runtime the command had started, and `/codex:transfer` found no session to transfer. The session's start now also leaves those values in a file that a command finds by Claude Code's process id, which needs Claude Code v2.1.214 or later
+- Where Claude Code does not run a slash command's own shell line (its `disableSkillShellExecution` setting), the eight commands that work that way (`/codex:status`, `/codex:result`, `/codex:cancel`, `/codex:clear`, `/codex:undo`, `/codex:transfer`, `/codex:ask`, `/codex:steer`) say that the command did not run, where they used to present the placeholder Claude Code leaves as if it were the command's output
 
 ## 1.5.2
 
