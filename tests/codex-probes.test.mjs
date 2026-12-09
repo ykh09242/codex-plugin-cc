@@ -4,8 +4,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { makeTempDir, run } from "./helpers.mjs";
+import { makeTempDir, run, withPath } from "./helpers.mjs";
 import { SCRIPT, deadPid, initTaskRepo, resolveStateDirFor } from "./runtime-helpers.mjs";
+
+// Only git's folder: node's own folder can hold a globally installed Codex (it does on CI), and
+// the run starts with node's full path.
+function pathWithoutCodex() {
+  const gitNames = process.platform === "win32" ? ["git.exe", "git.cmd"] : ["git"];
+  const codexNames = ["codex", "codex.cmd", "codex.exe"];
+  const holds = (dir, names) => names.some((name) => fs.existsSync(path.join(dir, name)));
+  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  return dirs.find((dir) => holds(dir, gitNames) && !holds(dir, codexNames)) ?? "";
+}
 
 function readProbes(binDir) {
   const file = path.join(binDir, "fake-codex-state.json.probes");
@@ -36,18 +46,16 @@ test("a run checks that Codex is installed once, and not at all once the shared 
 
 test("a run without Codex installed still says how to install it", () => {
   const repo = initTaskRepo();
-  const emptyBin = makeTempDir();
-  const env = { ...buildEnv(emptyBin), PATH: path.dirname(process.execPath), CLAUDE_PLUGIN_DATA: makeTempDir() };
+  const env = { ...withPath(process.env, pathWithoutCodex()), CLAUDE_PLUGIN_DATA: makeTempDir() };
 
-  const result = run("node", [SCRIPT, "task", "fix the bug"], { cwd: repo, env });
+  const result = run(process.execPath, [SCRIPT, "task", "fix the bug"], { cwd: repo, env });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Codex CLI is not installed/);
 });
 
 test("a runtime record left by a runtime that is gone does not stand in for the check", () => {
   const repo = initTaskRepo();
-  const emptyBin = makeTempDir();
-  const env = { ...buildEnv(emptyBin), PATH: path.dirname(process.execPath), CLAUDE_PLUGIN_DATA: makeTempDir() };
+  const env = { ...withPath(process.env, pathWithoutCodex()), CLAUDE_PLUGIN_DATA: makeTempDir() };
   // A runtime that crashed, or a machine that restarted, leaves its record behind.
   const stateDir = resolveStateDirFor(repo, env);
   fs.mkdirSync(stateDir, { recursive: true });
@@ -63,7 +71,7 @@ test("a runtime record left by a runtime that is gone does not stand in for the 
     })
   );
 
-  const result = run("node", [SCRIPT, "task", "fix the bug"], { cwd: repo, env });
+  const result = run(process.execPath, [SCRIPT, "task", "fix the bug"], { cwd: repo, env });
   assert.notEqual(result.status, 0);
   // Not `spawn codex ENOENT`.
   assert.match(result.stderr, /Codex CLI is not installed/);
