@@ -8,9 +8,12 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { SCRIPT, initCommittedRepo } from "./runtime-helpers.mjs";
 import { renderRateLimitLines } from "../plugins/codex/scripts/lib/render.mjs";
+import { resolveWorkspaceRoot } from "../plugins/codex/scripts/lib/workspace.mjs";
 
 function setUp(behavior = "review-ok", extraEnv = {}) {
-  const repo = fs.realpathSync(initCommittedRepo());
+  // The repository's root in the form the plugin passes to Codex: git's own, which on Windows
+  // differs from the temp folder's path in its slashes and its short names.
+  const repo = resolveWorkspaceRoot(initCommittedRepo());
   const binDir = makeTempDir();
   installFakeCodex(binDir, behavior);
   const env = { ...buildEnv(binDir), ...extraEnv };
