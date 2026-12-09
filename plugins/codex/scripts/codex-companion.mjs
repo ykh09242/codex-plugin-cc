@@ -1898,6 +1898,7 @@ async function handleCancel(argv) {
   const interruptCwd =
     workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
   const pauseGoal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
+  const interruptSentAt = Date.now();
   const interrupt = await interruptAppServerTurn(interruptCwd, { threadId, turnId, pauseGoal, stopBackground: true });
   if (interrupt.attempted) {
     appendLogLine(
@@ -1917,6 +1918,18 @@ async function handleCancel(argv) {
   // The job may have finished while the interrupt was on its way: its worker then recorded the
   // result, which a cancel must not write over. Decide under the state lock, from what is stored
   // now and not from what this command read before it waited.
+  // A turn this cancel interrupted ends as a failed run too, and the worker can record that
+  // before it is stopped (it usually does on Windows): that failure is the cancel taking effect.
+  const finishedOnItsOwn = (entry) => {
+    if (entry?.status === "completed") {
+      return true;
+    }
+    if (entry?.status !== "failed") {
+      return false;
+    }
+    const recordedAt = Date.parse(entry.completedAt ?? "");
+    return !interrupt.interrupted || (Number.isFinite(recordedAt) && recordedAt < interruptSentAt);
+  };
   const completedAt = nowIso();
   const nextJob = {
     ...job,
@@ -1930,7 +1943,7 @@ async function handleCancel(argv) {
   updateState(workspaceRoot, (state) => {
     const indexed = state.jobs.find((entry) => entry.id === job.id) ?? null;
     const stored = readStoredJob(workspaceRoot, job.id);
-    const final = [stored, indexed].find((entry) => entry?.status === "completed" || entry?.status === "failed") ?? null;
+    const final = [stored, indexed].find(finishedOnItsOwn) ?? null;
     if (final) {
       finished = { ...job, ...(indexed ?? {}), status: final.status };
       if (indexed && indexed.status !== final.status) {

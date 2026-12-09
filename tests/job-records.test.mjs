@@ -93,7 +93,11 @@ test("a command ended by a signal does not count as a success", { skip: process.
   assert.notEqual(result.status, 0);
 });
 
-test("a job that finishes while its cancel is on the way keeps its result", async () => {
+/**
+ * Cancels a job whose stand-in worker records `recorded` the moment Codex hears the interrupt:
+ * a turn that was just ending completes then, and a turn the interrupt stops fails then.
+ */
+async function cancelWhileWorkerRecords(recorded, check) {
   const workspace = initCommittedRepo();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "task-ok");
@@ -102,8 +106,6 @@ test("a job that finishes while its cancel is on the way keeps its result", asyn
   const logFile = path.join(path.dirname(jobFile), "task-finishing.log");
   fs.writeFileSync(logFile, "", "utf8");
   const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
-  // Stands in for the job's worker: it records the finished run the moment Codex hears the
-  // interrupt, which is when a turn that was just ending completes.
   const worker = spawn(
     process.execPath,
     [
@@ -111,7 +113,7 @@ test("a job that finishes while its cancel is on the way keeps its result", asyn
       "-e",
       `import fs from "node:fs";
        const { upsertJob, writeJobFile } = await import(${JSON.stringify(stateModule)});
-       const [workspace, fakeStatePath] = process.argv.slice(1);
+       const [workspace, fakeStatePath, recorded] = process.argv.slice(1);
        process.on("SIGTERM", () => {});
        const timer = setInterval(() => {
          let interrupted = false;
@@ -120,13 +122,14 @@ test("a job that finishes while its cancel is on the way keeps its result", asyn
          } catch {}
          if (!interrupted) return;
          clearInterval(timer);
-         const done = { id: "task-finishing", status: "completed", phase: "done", pid: null, completedAt: new Date().toISOString() };
+         const done = { id: "task-finishing", pid: null, completedAt: new Date().toISOString(), ...JSON.parse(recorded) };
          writeJobFile(workspace, "task-finishing", { ...done, threadId: "thr_1", turnId: "turn_1", title: "Codex Task", result: { rawOutput: "The answer." }, rendered: "The answer.\\n" });
          upsertJob(workspace, done);
          process.exit(0);
        }, 20);`,
       workspace,
-      fakeStatePath
+      fakeStatePath,
+      JSON.stringify(recorded)
     ],
     { stdio: "ignore" }
   );
@@ -149,20 +152,42 @@ test("a job that finishes while its cancel is on the way keeps its result", asyn
       env: { ...buildEnv(binDir), FAKE_CODEX_SLOW_SETTLE: "1" }
     });
     assert.equal(cancelled.status, 0, cancelled.stderr);
-    const payload = JSON.parse(cancelled.stdout);
-    assert.equal(payload.status, "completed");
-    assert.equal(payload.cancelled, false);
-
-    const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
-    assert.equal(stored.status, "completed");
-    assert.equal(stored.result.rawOutput, "The answer.");
-    assert.equal(loadState(workspace).jobs.find((job) => job.id === "task-finishing").status, "completed");
-
-    const rendered = run("node", [SCRIPT, "result", "task-finishing"], { cwd: workspace, env: buildEnv(binDir) });
-    assert.match(rendered.stdout, /The answer\./);
+    check({
+      payload: JSON.parse(cancelled.stdout),
+      stored: JSON.parse(fs.readFileSync(jobFile, "utf8")),
+      indexed: loadState(workspace).jobs.find((job) => job.id === "task-finishing"),
+      result: () => run("node", [SCRIPT, "result", "task-finishing"], { cwd: workspace, env: buildEnv(binDir) })
+    });
   } finally {
     worker.kill("SIGKILL");
   }
+}
+
+test("a job that finishes while its cancel is on the way keeps its result", async () => {
+  await cancelWhileWorkerRecords({ status: "completed", phase: "done" }, ({ payload, stored, indexed, result }) => {
+    assert.equal(payload.status, "completed");
+    assert.equal(payload.cancelled, false);
+    assert.equal(stored.status, "completed");
+    assert.equal(stored.result.rawOutput, "The answer.");
+    assert.equal(indexed.status, "completed");
+    assert.match(result().stdout, /The answer\./);
+  });
+});
+
+test("a run the cancel itself interrupted is cancelled, even when its worker records the interrupted turn first", async () => {
+  // Codex ends an interrupted turn as a failed run. A worker that is slow to stop, as on Windows,
+  // records that before the cancel looks.
+  await cancelWhileWorkerRecords(
+    { status: "failed", phase: "failed", errorMessage: "Codex turn was interrupted." },
+    ({ payload, stored, indexed }) => {
+      assert.equal(payload.status, "cancelled");
+      assert.equal(payload.cancelled, true);
+      assert.equal(stored.status, "cancelled");
+      assert.equal(stored.errorMessage, "Cancelled by user.");
+      assert.equal(stored.result.rawOutput, "The answer.", "what the run had produced is kept");
+      assert.equal(indexed.status, "cancelled");
+    }
+  );
 });
 
 test("a final log line that cannot be written does not turn a finished run into a failed one", async () => {
