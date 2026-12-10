@@ -496,7 +496,10 @@ test("status --wait reports a timeout in text output when the job is still activ
   });
 
   assert.match(result.stdout, /Timed out after \d+s while the job was still running/i);
-  assert.equal(result.status > 0, true);
+  // The text report is what /codex:status shows. Claude Code runs the command as the slash
+  // command's own line and takes a non-zero exit there for a failed command: it would show
+  // `Shell command failed` in place of the status. With --json the exit status still says so.
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test("status --wait without --timeout-ms ends inside the time Claude Code gives the command", () => {

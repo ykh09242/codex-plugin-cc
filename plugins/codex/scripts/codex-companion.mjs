@@ -1834,7 +1834,11 @@ async function handleStatus(argv) {
           })
         : buildSingleJobSnapshot(lookupCwd, reference)
     );
-    if (snapshot.waitTimedOut) {
+    // A wait that ends with the job still running is a report, not a failure. /codex:status runs
+    // this command as the slash command's own shell line, where Claude Code takes a non-zero exit
+    // for a failed command: it shows an error in place of the status, and Claude never sees it. A
+    // script asks for --json, reads `waitTimedOut` there, and gets the exit status it always got.
+    if (snapshot.waitTimedOut && options.json) {
       process.exitCode = 1;
     }
     outputCommandResult(
