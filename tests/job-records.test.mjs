@@ -352,7 +352,12 @@ test("a result that cannot be saved is said to be what is missing, on stderr and
   assert.match(log, /Final output\nok\n/);
   // And /codex:result, which has no result to show for this job, names that log.
   const shown = renderStoredJobResult(resolveResultJob(workspace, "task-held").job, readStoredJob(workspace, "task-held"));
-  assert.ok(shown.includes(`No captured result payload was stored for this job.\nThe job's log may still have its output, under "Final output": ${logFile}\n`), shown);
+  assert.ok(
+    shown.endsWith(
+      `No captured result payload was stored for this job.\n\nThe job's log has what the run did, and its answer under "Final output" if it came to one: ${logFile}\n`
+    ),
+    shown
+  );
 });
 
 test("with neither the result nor the job list written, the warning says how the job will be listed", async (t) => {
@@ -367,6 +372,20 @@ test("with neither the result nor the job list written, the warning says how the
     /^Warning: the run finished, but its result could not be saved, so \/codex:result and \/codex:undo will not have it and \/codex:status will list the job as failed, or as cancelled if the session ends first: EPERM.+; .*EPERM.+\n$/
   );
   assert.ok(fs.readFileSync(logFile, "utf8").includes(warning.trimEnd()));
+
+  // The next command that lists jobs finds the worker gone and records the job as failed, with
+  // the one reason it can know of. /codex:result names the log for that job too: the answer is
+  // there, and after it the warning that says what happened.
+  upsertJob(workspace, { id: "task-lost", pid: deadPid() });
+  const shown = renderStoredJobResult(resolveResultJob(workspace, "task-lost").job, readStoredJob(workspace, "task-lost"));
+  assert.match(shown, /^Status: failed$/m);
+  assert.ok(
+    shown.endsWith(
+      `exited before the job recorded a result, for example after a timeout, a crash, or a restart.\n\nThe job's log has what the run did, and its answer under "Final output" if it came to one: ${logFile}\n`
+    ),
+    shown
+  );
+  assert.match(fs.readFileSync(logFile, "utf8"), /Final output\nok\n/);
 });
 
 test("a job list that could not be written gets from the job's own file all that the run left there", async (t) => {

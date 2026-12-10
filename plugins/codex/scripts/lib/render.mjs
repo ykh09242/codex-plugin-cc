@@ -1123,12 +1123,15 @@ export function renderStoredJobResult(job, storedJob) {
     lines.push("", storedJob.errorMessage);
   } else {
     lines.push("", "No captured result payload was stored for this job.");
-    // A run whose result could not be saved still wrote its answer into its log, and after it
-    // the warning that says what was missed (see runAsWorker).
-    const logFile = job.logFile ?? storedJob?.logFile ?? null;
-    if (logFile) {
-      lines.push(`The job's log may still have its output, under "Final output": ${logFile}`);
-    }
+  }
+  // Nothing of the run is stored to show, whatever is said of the job above: the run did not
+  // come to a result, or its result could not be saved. Such a job is then listed as finished
+  // without one, as failed because its worker is gone, or as stopped with its session. Its log
+  // has what the run did in each case, and a run that finished wrote its answer there, with
+  // the warning that says what was missed after it (see runAsWorker).
+  const logFile = job.logFile ?? storedJob?.logFile ?? null;
+  if (logFile) {
+    lines.push("", `The job's log has what the run did, and its answer under "Final output" if it came to one: ${logFile}`);
   }
 
   return `${lines.join("\n").trimEnd()}\n`;

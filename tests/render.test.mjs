@@ -58,23 +58,41 @@ test("renderStoredJobResult prefers rendered output for structured review jobs",
   assert.match(output, /Resume in Codex: codex resume thr_123/);
 });
 
-test("a job without a stored result is shown with the log that may still have its output", () => {
+test("a job without a stored result is shown with the log that has what its run did", () => {
   const job = { id: "task-1", status: "completed", title: "Codex Task", jobClass: "task", logFile: "/state/jobs/task-1.log" };
+  const pointer = (logFile) => `\nThe job's log has what the run did, and its answer under "Final output" if it came to one: ${logFile}\n`;
   // The run's result could not be saved: the job file is the one from the job's start.
   const output = renderStoredJobResult(job, { id: "task-1", status: "running" });
-  assert.match(
-    output,
-    /^No captured result payload was stored for this job\.\nThe job's log may still have its output, under "Final output": \/state\/jobs\/task-1\.log$/m
-  );
+  assert.ok(output.endsWith(`\nStatus: completed\n\nNo captured result payload was stored for this job.\n${pointer("/state/jobs/task-1.log")}`), output);
   // Where the list has no log for the job, the job's own file may.
-  assert.match(
-    renderStoredJobResult({ ...job, logFile: null }, { id: "task-1", status: "running", logFile: "/state/jobs/other.log" }),
-    /under "Final output": \/state\/jobs\/other\.log$/m
-  );
+  const other = renderStoredJobResult({ ...job, logFile: null }, { id: "task-1", status: "running", logFile: "/state/jobs/other.log" });
+  assert.ok(other.endsWith(pointer("/state/jobs/other.log")), other);
   assert.doesNotMatch(renderStoredJobResult({ ...job, logFile: null }, null), /log/);
-  // A job with something to show is shown as before.
+
+  // A job that is listed with a reason has no more of its run stored than one listed without:
+  // the job whose worker was gone before anything was recorded, which a run that finished and
+  // could save nothing is listed as too, and the job that was stopped with its session.
+  const lost = "The Codex job process (pid 4242) exited before the job recorded a result, for example after a timeout, a crash, or a restart.";
+  const failed = renderStoredJobResult({ ...job, status: "failed", errorMessage: lost }, { id: "task-1", status: "failed", errorMessage: lost });
+  assert.ok(failed.endsWith(`\nStatus: failed\n\n${lost}\n${pointer("/state/jobs/task-1.log")}`), failed);
+  const stopped = "Stopped when the Claude Code session ended.";
+  const cancelled = renderStoredJobResult({ ...job, status: "cancelled", errorMessage: stopped }, { id: "task-1", status: "cancelled", errorMessage: stopped });
+  assert.ok(cancelled.endsWith(`\nStatus: cancelled\n\n${stopped}\n${pointer("/state/jobs/task-1.log")}`), cancelled);
+  // The reason can be in the job's own file only.
+  const ownFile = renderStoredJobResult({ ...job, status: "failed" }, { id: "task-1", status: "failed", errorMessage: "Codex ran out of usage." });
+  assert.ok(ownFile.endsWith(`\nCodex ran out of usage.\n${pointer("/state/jobs/task-1.log")}`), ownFile);
+  assert.doesNotMatch(renderStoredJobResult({ ...job, status: "failed", logFile: null, errorMessage: "Codex ran out of usage." }, null), /log/);
+
+  // A job with something to show is shown as before: an answer, part of one, or the text of a failure.
   assert.doesNotMatch(renderStoredJobResult(job, { id: "task-1", status: "completed", result: { rawOutput: "The answer." } }), /Final output/);
-  assert.doesNotMatch(renderStoredJobResult({ ...job, status: "failed", errorMessage: "Codex ran out of usage." }, null), /Final output/);
+  assert.doesNotMatch(
+    renderStoredJobResult({ ...job, status: "cancelled", errorMessage: stopped }, { id: "task-1", status: "cancelled", result: { rawOutput: "Half an answer." } }),
+    /Final output/
+  );
+  assert.doesNotMatch(
+    renderStoredJobResult({ ...job, status: "failed", errorMessage: "Codex failed." }, { id: "task-1", status: "failed", rendered: "Codex failed.\n" }),
+    /Final output/
+  );
 });
 
 test("a cancel says when it could not signal the job's worker", () => {
