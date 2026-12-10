@@ -76,6 +76,7 @@ import {
   CodexAppServerClient,
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
+  RUN_SETTLED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION,
   isBrokerBusyError
 } from "./app-server.mjs";
@@ -1368,6 +1369,23 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 }
 
 /**
+ * Tells the runtime that the run on this connection came to its end (RUN_SETTLED_NOTIFICATION):
+ * the last thing such a run says, and never said by one that was stopped or that failed on its
+ * way. Only a run that started a turn has anything to say, and only a runtime of the plugin's
+ * is told: Codex itself does not know the notification.
+ */
+function leaveInGoodOrder(client) {
+  if (client.transport !== "broker" || !client.turnAccepted) {
+    return;
+  }
+  try {
+    client.notify(RUN_SETTLED_NOTIFICATION, {});
+  } catch {
+    // The runtime is gone: nobody is left to tell.
+  }
+}
+
+/**
  * Runs `fn` with a client of the repository's shared runtime, or of a Codex of its own when the
  * shared one cannot be reached or is taken by another client's turn. `fn` runs again from its
  * start in that case, so it only happens before Codex has accepted a turn from it: after that the
@@ -1381,6 +1399,7 @@ async function withAppServer(cwd, fn, options = {}) {
   try {
     client = await CodexAppServerClient.connect(cwd);
     const result = await fn(client);
+    leaveInGoodOrder(client);
     await client.close();
     return result;
   } catch (error) {
@@ -1407,7 +1426,9 @@ async function withAppServer(cwd, fn, options = {}) {
       ownedClient = await CodexAppServerClient.connect(cwd, { brokerEndpoint: owned.endpoint }).catch(() => null);
       if (ownedClient) {
         ownedClient.ownedRuntime = true;
-        return await fn(ownedClient);
+        const result = await fn(ownedClient);
+        leaveInGoodOrder(ownedClient);
+        return result;
       }
     } finally {
       await ownedClient?.close().catch(() => {});

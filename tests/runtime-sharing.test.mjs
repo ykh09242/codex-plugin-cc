@@ -13,6 +13,7 @@ import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, initTaskRepo, readFakeState, resolve
 import {
   CLAUDE_PROCESS_NOTIFICATION,
   CodexAppServerClient,
+  RUN_SETTLED_NOTIFICATION,
   isBrokerBusyError,
   isCodexOverloadError,
   requestWithin
@@ -141,6 +142,24 @@ async function openClient(endpoint, { claudePid = null } = {}) {
 
 const text = (value) => [{ type: "text", text: value }];
 
+const turnsListedFor = (binDir, threadId) => (readFakeState(binDir).turnsListed ?? []).filter((id) => id === threadId).length;
+
+/**
+ * Has the client leave: the way one that was stopped does, or with `settled` the way a run that
+ * came to its end does, which says so first. Returns once Codex has told the runtime how the turn
+ * of each thread in `asked` stands. The runtime asks for what it does about a thread as that
+ * answer comes, so a request that is sent after this returns reaches Codex after it.
+ */
+async function leaveAndLetTheRuntimeLook(client, binDir, asked, { settled = false } = {}) {
+  const before = new Map(asked.map((threadId) => [threadId, turnsListedFor(binDir, threadId)]));
+  if (settled) {
+    client.socket.end(`${JSON.stringify({ method: RUN_SETTLED_NOTIFICATION, params: {} })}\n`);
+  } else {
+    client.socket.destroy();
+  }
+  await waitFor(() => asked.every((threadId) => turnsListedFor(binDir, threadId) > before.get(threadId)));
+}
+
 test("the broker answers initialize with every field Codex's own answer has", async () => {
   const broker = await startBroker("review-ok");
   try {
@@ -254,15 +273,13 @@ test("a client that left after a turn whose end Codex never reported has nothing
     assert.ok(started.result?.turn?.id, JSON.stringify(started));
     // A run takes such a turn as over once Codex confirms that it no longer runs, and leaves while
     // the broker still has its stream. The broker asks Codex too, rather than stop the turn it saw start.
-    owner.socket.destroy();
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    assert.deepEqual(readFakeState(broker.binDir).interrupts ?? [], []);
-    // The run settled its background commands itself, and may have kept them (--keep-processes).
-    assert.deepEqual(readFakeState(broker.binDir).backgroundCleaned ?? [], []);
-
+    await leaveAndLetTheRuntimeLook(owner, broker.binDir, [threadId]);
     const next = await openClient(broker.endpoint);
     const nextThread = await next.startThread(broker.repo);
     assert.ok(nextThread);
+    assert.deepEqual(readFakeState(broker.binDir).interrupts ?? [], []);
+    // The run settled its background commands itself, and may have kept them (--keep-processes).
+    assert.deepEqual(readFakeState(broker.binDir).backgroundCleaned ?? [], []);
   } finally {
     await broker.stop();
   }
@@ -386,7 +403,35 @@ async function startRunThatEndsUnreported(owner, broker, scriptFile, subagents, 
 const backgroundCommands = async (client, threadId) =>
   (await client.requestWhenFree("thread/backgroundTerminals/list", { threadId })).result?.data?.map((entry) => entry.command);
 
-test("a client that left in good order has its subagents' threads left as it left them", async () => {
+test("a run that came to its end has its subagents left as it left them, also one whose turn still runs", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile });
+  try {
+    const owner = await openClient(broker.endpoint);
+    // A subagent that was given more work: a later turn on its thread, which a run does not wait
+    // for, with a dev server that the run kept (--keep-processes).
+    const working = await owner.startThread(broker.repo);
+    fs.writeFileSync(scriptFile, JSON.stringify([{ started: true }]));
+    const workingStart = await owner.request("turn/start", { threadId: working, input: text("follow the script and start the dev server") });
+    assert.ok(workingStart.result?.turn?.id, JSON.stringify(workingStart));
+    const threadId = await startRunThatEndsUnreported(owner, broker, scriptFile, [working]);
+
+    // The run asked Codex, heard that its turn is over, settled what it left, said so and went.
+    await leaveAndLetTheRuntimeLook(owner, broker.binDir, [threadId], { settled: true });
+    const other = await openClient(broker.endpoint);
+    assert.deepEqual(await backgroundCommands(other, working), ["npm run dev"]);
+    const state = readFakeState(broker.binDir);
+    // The runtime does not take the subagent's turn for one the run was stopped while waiting
+    // for: it does not ask about it, and the job's report of a kept dev server stays true.
+    assert.equal(turnsListedFor(broker.binDir, working), 0);
+    assert.deepEqual(state.interrupts ?? [], []);
+    assert.deepEqual(state.backgroundCleaned ?? [], []);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a client that does not say how it left has the threads of subagents whose turns are over left alone", async () => {
   const scriptFile = path.join(makeTempDir(), "turn-script.json");
   const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile });
   try {
@@ -398,13 +443,12 @@ test("a client that left in good order has its subagents' threads left as it lef
     await owner.turnCompleted(done);
     await startRunThatEndsUnreported(owner, broker, scriptFile, [done]);
 
-    // The run asked Codex, heard that its turn is over, settled what it left and went.
-    owner.socket.destroy();
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    // A client of a plugin from before the notice, which left in good order all the same.
+    await leaveAndLetTheRuntimeLook(owner, broker.binDir, [done]);
+    assert.deepEqual(await backgroundCommands(await openClient(broker.endpoint), done), ["npm run dev"]);
     const state = readFakeState(broker.binDir);
     assert.deepEqual(state.interrupts ?? [], []);
     assert.deepEqual(state.backgroundCleaned ?? [], []);
-    assert.deepEqual(await backgroundCommands(await openClient(broker.endpoint), done), ["npm run dev"]);
   } finally {
     await broker.stop();
   }
@@ -427,21 +471,112 @@ test("a subagent's turn that still runs is stopped though the turn it worked for
     await owner.turnCompleted(done);
     const threadId = await startRunThatEndsUnreported(owner, broker, scriptFile, [working, done], " and start the dev server");
 
-    // A run takes such a turn as over only once its subagents' turns have ended. This one was
-    // still waiting for the first subagent when Claude Code stopped its command.
-    owner.socket.destroy();
-    await waitFor(() => (readFakeState(broker.binDir).backgroundCleaned ?? []).length > 0);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // A run takes such a turn as over only once the subagent turns it follows have ended. This one
+    // was still waiting for the first subagent when Claude Code stopped its command.
+    await leaveAndLetTheRuntimeLook(owner, broker.binDir, [done]);
+    // What the turns that were over left is not touched: a run that ended in good order with a
+    // client from before the notice looks the same from here, and may have kept those commands.
+    const other = await openClient(broker.endpoint);
+    assert.deepEqual(await backgroundCommands(other, threadId), ["npm run dev"]);
+    assert.deepEqual(await backgroundCommands(other, done), ["npm run dev"]);
     const stopped = readFakeState(broker.binDir);
     // Left alone, the subagent would go on editing files and using Codex for a job that is
     // recorded as lost, and its dev server would stay with it.
     assert.deepEqual(stopped.interrupts, [{ threadId: working, turnId: workingStart.result.turn.id }]);
     assert.deepEqual(stopped.backgroundCleaned, [working]);
-    // What the turns that were over left is not touched: a run that ended in good order looks
-    // the same from here, and may have kept those commands.
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a turn that Codex says is running only after the runtime stopped waiting is stopped when it says so", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  // Codex takes half a second to list a thread's turns here, and the runtime waits a fifth of that.
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile, FAKE_CODEX_SLOW_TURNS_LIST: "500" }, ["--answer-wait-ms", "100"]);
+  try {
+    const owner = await openClient(broker.endpoint);
+    // A subagent whose turn is over, which left a dev server.
+    const done = await owner.startThread(broker.repo);
+    const left = await owner.request("turn/start", { threadId: done, input: text("start the dev server") });
+    assert.ok(left.result?.turn?.id, JSON.stringify(left));
+    await owner.turnCompleted(done);
+    const threadId = await owner.startThread(broker.repo);
+    fs.writeFileSync(
+      scriptFile,
+      JSON.stringify([{ started: true }, { wait: 100 }, { notify: { method: "thread/started", params: { thread: { id: done, parentThreadId: "$thread" } } } }])
+    );
+    const started = await owner.request("turn/start", { threadId, input: text("follow the script and start the dev server") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    await owner.notified((message) => message.method === "thread/started" && message.params.thread?.id === done);
+
+    // Claude Code stopped the command that followed the turn, which goes on running.
+    owner.socket.destroy();
+    // Dropped, the late answer left the turn at work for a job that is recorded as lost.
+    await waitFor(() => (readFakeState(broker.binDir).backgroundCleaned ?? []).includes(done));
+    const stopped = readFakeState(broker.binDir);
+    assert.deepEqual(stopped.interrupts, [{ threadId, turnId: started.result.turn.id }]);
+    // Its dev server goes with it, and so does the one its subagent left, as when Codex answers in time.
+    assert.deepEqual(stopped.backgroundCleaned, [threadId, done]);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("what a later run started on the thread is not stopped for the client that left it before", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  // Codex is slow to say how the thread's turn stands: by then the next run has a turn there.
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile, FAKE_CODEX_SLOW_TURNS_LIST: "1500" });
+  try {
+    const owner = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    fs.writeFileSync(scriptFile, JSON.stringify([{ started: true }, { message: "done" }, { end: "completed", silent: true }]));
+    const first = await owner.request("turn/start", { threadId, input: text("follow the script") });
+    assert.ok(first.result?.turn?.id, JSON.stringify(first));
+    await owner.notified((message) => message.method === "item/completed" && message.params.threadId === threadId);
+    // The run's turn is over, which Codex did not say, and its client is gone without a word.
+    owner.socket.destroy();
+
+    // The next run resumes the thread at once, as `--resume` does, and its turn starts a dev server.
+    const next = await openClient(broker.endpoint);
+    fs.writeFileSync(scriptFile, JSON.stringify([{ started: true }]));
+    const second = await next.requestWhenFree("turn/start", { threadId, input: text("follow the script and start the dev server") });
+    assert.ok(second.result?.turn?.id, JSON.stringify(second));
+    assert.equal(turnsListedFor(broker.binDir, threadId), 0, "Codex answered before the next run's turn had started");
+
+    // Codex now tells the runtime that a turn runs on the thread: the next run's.
+    await waitFor(() => turnsListedFor(broker.binDir, threadId) > 0);
     const other = await openClient(broker.endpoint);
     assert.deepEqual(await backgroundCommands(other, threadId), ["npm run dev"]);
-    assert.deepEqual(await backgroundCommands(other, done), ["npm run dev"]);
+    const state = readFakeState(broker.binDir);
+    assert.deepEqual(state.interrupts ?? [], []);
+    assert.deepEqual(state.backgroundCleaned ?? [], []);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a queued message that Codex will not remove does not keep the ones after it on the thread", async () => {
+  const releaseFile = path.join(makeTempDir(), "release");
+  const broker = await startBroker("queue-task", { FAKE_CODEX_TURN_RELEASE: releaseFile, FAKE_CODEX_QUEUE_DELETE_REFUSES_FIRST: "1" });
+  try {
+    const owner = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    const started = await owner.request("turn/start", { threadId, input: text("long work") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    // Two messages for after the turn, as /codex:steer --queue adds them.
+    const other = await openClient(broker.endpoint);
+    const first = await other.request("thread/queue/add", { threadId, clientUserMessageId: "message-1", input: text("then tidy up") });
+    const second = await other.request("thread/queue/add", { threadId, clientUserMessageId: "message-2", input: text("then run the tests") });
+    assert.equal(first.error ?? second.error, undefined, JSON.stringify([first.error, second.error]));
+    other.socket.destroy();
+
+    owner.socket.destroy();
+    await waitFor(() => (readFakeState(broker.binDir).interrupts ?? []).length > 0);
+    const stopped = readFakeState(broker.binDir);
+    // Codex turned the first removal down. The second message is taken off all the same: left
+    // queued, it would start a turn of its own when the thread is resumed.
+    assert.deepEqual(stopped.queueDeletes, [second.result.queuedSubmission.id]);
+    assert.deepEqual(stopped.interrupts, [{ threadId, turnId: started.result.turn.id }]);
   } finally {
     await broker.stop();
   }
@@ -478,6 +613,32 @@ test("a request that is not answered is waited for no longer than its caller all
     ),
     /closed/
   );
+
+  // An answer that comes after the wait goes to the caller that still has something to do with
+  // it, and one that came in time does not.
+  const late = [];
+  let answerNow;
+  const slow = client(() => new Promise((resolve) => (answerNow = resolve)));
+  await assert.rejects(requestWithin(slow, "thread/turns/list", {}, 30, (answer) => late.push(answer)), /within 30 ms/);
+  answerNow({ data: [{ id: "turn_1", status: "inProgress" }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(late, [{ data: [{ id: "turn_1", status: "inProgress" }] }]);
+  assert.deepEqual(await requestWithin(client(async () => ({ ok: true })), "thread/turns/list", {}, 5000, (answer) => late.push(answer)), { ok: true });
+  assert.equal(late.length, 1);
+  // A refusal that comes late is nobody's, and what the caller's own handling throws stays there.
+  let refuseNow;
+  const refusing = client(() => new Promise((_resolve, reject) => (refuseNow = reject)));
+  await assert.rejects(requestWithin(refusing, "thread/turns/list", {}, 30, (answer) => late.push(answer)), /within 30 ms/);
+  refuseNow(new Error("refused"));
+  await assert.rejects(
+    requestWithin(slow, "thread/turns/list", {}, 30, () => {
+      throw new Error("the caller's own mistake");
+    }),
+    /within 30 ms/
+  );
+  answerNow({ data: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(late.length, 1);
 });
 
 test("a run that just ended can list and stop its background commands while the next run's turn streams", async () => {
@@ -832,6 +993,64 @@ test("a foreground task that was stopped mid-turn does not leave its Codex turn 
     }
     fs.writeFileSync(releaseFile, "");
     endSession(repo, env, "sess-a");
+  }
+});
+
+test("a task that came to its end leaves a subagent's later turn, and the command it kept there, alone", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  const { repo, binDir, base, envA, brokerFile } = setUpSessions("task-ok");
+  const env = { ...envA, FAKE_CODEX_TURN_SCRIPT: scriptFile };
+  // A first task starts the shared runtime.
+  const first = run("node", [SCRIPT, "task", "--json", "hello"], { cwd: repo, env });
+  assert.equal(first.status, 0, first.stderr);
+  try {
+    const { endpoint } = JSON.parse(fs.readFileSync(brokerFile, "utf8"));
+    // A thread that stands for a subagent's: at work on a later turn, with a dev server. The
+    // client that sets it up hands the stream on to a turn that ends, and leaves.
+    const setup = await openClient(endpoint);
+    const sub = await setup.startThread(repo);
+    fs.writeFileSync(scriptFile, JSON.stringify([{ started: true }]));
+    const subTurn = await setup.request("turn/start", { threadId: sub, input: text("follow the script and start the dev server") });
+    assert.ok(subTurn.result?.turn?.id, JSON.stringify(subTurn));
+    const handOver = await setup.startThread(repo);
+    assert.ok((await setup.request("turn/start", { threadId: handOver, input: text("hello") })).result?.turn?.id);
+    await setup.turnCompleted(handOver);
+    setup.socket.destroy();
+
+    const turn = (id, status) => ({ id, status, items: [], error: null });
+    fs.writeFileSync(
+      scriptFile,
+      JSON.stringify([
+        { started: true },
+        { wait: 100 },
+        { notify: { method: "thread/started", params: { thread: { id: sub, parentThreadId: "$thread" } } } },
+        { notify: { method: "turn/started", params: { threadId: sub, turn: turn("turn_sub_first", "inProgress") } } },
+        { notify: { method: "turn/completed", params: { threadId: sub, turn: turn("turn_sub_first", "completed") } } },
+        // The subagent is given more work, and that turn still runs when the task's answer comes.
+        { notify: { method: "turn/started", params: { threadId: sub, turn: turn(subTurn.result.turn.id, "inProgress") } } },
+        { message: "done" },
+        // Codex does not say that the task's own turn has ended.
+        { end: "completed", silent: true }
+      ])
+    );
+    const result = run("node", [SCRIPT, "task", "--keep-processes", "--json", "follow the script"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(result.stdout);
+    assert.deepEqual(payload.backgroundProcesses.running.map((entry) => entry.command), ["npm run dev"]);
+
+    // The task asked about its own turn once, and the runtime asks once more as the task leaves.
+    await waitFor(() => turnsListedFor(binDir, payload.threadId) >= 2);
+    const other = await openClient(endpoint);
+    // What the task reported as kept is still there, and the subagent's turn was not taken for
+    // one the task was stopped while waiting for.
+    assert.deepEqual(await backgroundCommands(other, sub), ["npm run dev"]);
+    assert.equal(turnsListedFor(binDir, sub), 0);
+    const state = readFakeState(binDir);
+    assert.deepEqual(state.interrupts ?? [], []);
+    assert.deepEqual(state.backgroundCleaned ?? [], []);
+    other.socket.destroy();
+  } finally {
+    endSession(repo, base, "sess-a");
   }
 });
 

@@ -147,6 +147,15 @@ export const RUNTIME_STOPPED_NOTIFICATION = "codexCompanion/runtimeStopped";
  */
 export const CLAUDE_PROCESS_NOTIFICATION = "codexCompanion/claudeProcess";
 
+/**
+ * A client tells the runtime, as the last thing before it leaves, that its run is over: it has
+ * taken the turn it started as ended and has dealt with what the turn left. Codex does not always
+ * report a turn's end, so the runtime can still have the run's stream then, and could not tell
+ * such a client from one that was stopped while it waited for a subagent. A client that was
+ * stopped never says it, and a runtime that does not know the notification passes over it.
+ */
+export const RUN_SETTLED_NOTIFICATION = "codexCompanion/runSettled";
+
 // Codex's own guidance for request_user_input puts the recommended option first; this answer lets
 // it go on with that choice and keep it visible, instead of leaving the question blank.
 export const UNANSWERED_QUESTION_REPLY =
@@ -202,26 +211,45 @@ export function explainStaleRuntimeError(text) {
  * Sends a request and waits for its answer no longer than `timeoutMs`. The request has gone out
  * either way, and Codex acts on it: only the waiting ends, the way a refusal ends it, so that a
  * caller with more steps to take is not held by an answer that never comes. An answer that
- * comes later is dropped. The timer does not keep the process running.
+ * comes later goes to `onLate`, for a caller that still has something to do with it, and is
+ * dropped otherwise; a refusal that comes later is dropped. The timer does not keep the process
+ * running.
  *
  * @param {{ request: (method: string, params: object) => Promise<any> }} client
  * @param {string} method
  * @param {object} params
  * @param {number} timeoutMs
+ * @param {((answer: any) => void) | null} [onLate]
  * @returns {Promise<any>}
  */
-export function requestWithin(client, method, params, timeoutMs) {
+export function requestWithin(client, method, params, timeoutMs, onLate = null) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Codex did not answer ${method} within ${timeoutMs} ms.`)), timeoutMs);
+    let waiting = true;
+    const timer = setTimeout(() => {
+      waiting = false;
+      reject(new Error(`Codex did not answer ${method} within ${timeoutMs} ms.`));
+    }, timeoutMs);
     timer.unref?.();
-    const settle = (finish) => (value) => {
-      clearTimeout(timer);
-      finish(value);
-    };
     // The request can also throw before it is sent, as one on a closed connection does.
     Promise.resolve()
       .then(() => client.request(method, params))
-      .then(settle(resolve), settle(reject));
+      .then(
+        (answer) => {
+          clearTimeout(timer);
+          if (waiting) {
+            resolve(answer);
+          } else {
+            onLate?.(answer);
+          }
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        }
+      )
+      // Nothing waits for what a caller does with a late answer, so nothing is there to take
+      // what it throws.
+      .catch(() => {});
   });
 }
 

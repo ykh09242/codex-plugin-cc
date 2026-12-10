@@ -14,6 +14,7 @@ import {
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
   RUNTIME_STOPPED_NOTIFICATION,
+  RUN_SETTLED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION,
   requestWithin
 } from "./lib/app-server.mjs";
@@ -23,6 +24,9 @@ import { isProcessAlive } from "./lib/process.mjs";
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 // How often the shared runtime looks whether a Claude Code process it has worked for is still there.
 const CLAUDE_PROCESS_CHECK_MS = 60 * 1000;
+// How long the shared runtime waits for one answer from Codex while it stops what a client that
+// went away was following.
+const ABANDONED_STREAM_ANSWER_MS = 10 * 1000;
 // Warnings about the Codex setup as a whole (a deprecated setting, a config problem). Codex sends
 // them once, often when no client is listening, so the broker keeps them and hands them to every
 // client that connects.
@@ -107,7 +111,7 @@ async function main() {
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint", "owner-check-ms"],
+    valueOptions: ["cwd", "pid-file", "endpoint", "owner-check-ms", "answer-wait-ms"],
     booleanOptions: ["exit-with-owner"]
   });
 
@@ -178,22 +182,48 @@ async function main() {
   // current one ends, so the stream stays open for them.
   let queuedFollowUps = 0;
 
+  // How many streams have begun on each thread. A turn that a later stream started on a thread
+  // is for that stream's client to follow: the clean-up after an earlier stream leaves it alone.
+  const streamsBegun = new Map();
+  function noteStreamBegun(threadIds) {
+    for (const threadId of threadIds) {
+      streamsBegun.set(threadId, (streamsBegun.get(threadId) ?? 0) + 1);
+    }
+  }
+  /** Says of a thread, whenever asked later, whether no stream has begun on it since this call. */
+  function noStreamSince() {
+    const marks = new Map(streamsBegun);
+    return (threadId) => (streamsBegun.get(threadId) ?? 0) === (marks.get(threadId) ?? 0);
+  }
+  // The clients that said their run is over (RUN_SETTLED_NOTIFICATION) while they had the stream.
+  const settledClients = new WeakSet();
+
   // How long stopAbandonedStream waits for one answer from Codex. The request has gone out by
   // then, so Codex still acts on an interrupt or a clean-up that it answers late or never. The
   // wait is for the order of the steps, and one answer that does not come must not keep the
   // steps after it from being taken. Nothing waits for stopAbandonedStream itself.
-  const ABANDONED_STREAM_ANSWER_MS = 10000;
-  const askCodex = (method, params) => requestWithin(appClient, method, params, ABANDONED_STREAM_ANSWER_MS);
+  const answerWaitMs = Number(options["answer-wait-ms"]) > 0 ? Number(options["answer-wait-ms"]) : ABANDONED_STREAM_ANSWER_MS;
+  const askCodex = (method, params, onLate = null) => requestWithin(appClient, method, params, answerWaitMs, onLate);
+
+  const runningTurnIdIn = (response) => {
+    const turn = response?.data?.[0] ?? null;
+    return turn?.id && turn.status === "inProgress" ? turn.id : null;
+  };
 
   /**
    * The turn Codex is running on the thread, or null: also for a Codex that cannot say, or
-   * does not say in time.
+   * does not say in time. For one that says only after that time that a turn runs, `whenLate`
+   * is called with the turn, so that a slow answer does not leave the turn running.
    */
-  async function readRunningTurnId(threadId) {
+  async function readRunningTurnId(threadId, whenLate = null) {
     try {
-      const response = await askCodex("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
-      const turn = response?.data?.[0] ?? null;
-      return turn?.id && turn.status === "inProgress" ? turn.id : null;
+      const response = await askCodex("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" }, (late) => {
+        const turnId = runningTurnIdIn(late);
+        if (turnId) {
+          whenLate?.(turnId);
+        }
+      });
+      return runningTurnIdIn(response);
     } catch {
       return null;
     }
@@ -201,8 +231,8 @@ async function main() {
 
   /** Takes the messages queued behind the thread's turn off its queue. Best effort. */
   async function dropQueuedFollowUps(threadId) {
+    const queued = [];
     try {
-      const queued = [];
       let cursor = null;
       for (let page = 0; page < 10; page += 1) {
         const response = await askCodex("thread/queue/list", { threadId, ...(cursor ? { cursor } : {}) });
@@ -212,12 +242,15 @@ async function main() {
           break;
         }
       }
-      for (const submission of queued) {
-        await askCodex("thread/queue/delete", { threadId, queuedSubmissionId: submission.id });
-      }
     } catch {
-      // An older Codex without queues: nothing is queued there. Or one that does not answer.
+      // An older Codex without queues: nothing is queued there. Or one that stopped answering:
+      // what it had listed by then is still taken off.
     }
+    // Asked for together: a message that Codex refuses to remove, or does not answer about,
+    // neither keeps the others on the queue nor adds its wait to theirs.
+    await Promise.all(
+      queued.map((submission) => askCodex("thread/queue/delete", { threadId, queuedSubmissionId: submission.id }).catch(() => {}))
+    );
   }
 
   /**
@@ -238,41 +271,68 @@ async function main() {
    * the background commands of every thread it worked with; here nobody is left to do that.
    * And whether Codex ends a subagent's turn with the turn it works for is not relied on: a
    * subagent's turn that Codex still reports as running is interrupted as well.
-   * That holds when the stream's own turn is over, too. Codex can have ended it without saying
-   * so, and a run takes such a turn as over only once the turns of its subagents have ended:
-   * a subagent's turn that still runs then means the run was stopped while it waited for it.
+   * That holds when the stream's own turn is over, too: Codex can have ended it without saying
+   * so, and the run can have been stopped while it waited for a subagent. A run that came to
+   * its end looks the same from here, though. It does not wait for every turn of a subagent (a
+   * later turn on a subagent's thread is not one it follows), and it may have kept the commands
+   * on that thread (--keep-processes). So such a run says that it is leaving in good order
+   * (`settled`), and its subagents' threads are then left as it left them unless its own turn
+   * is found running after all. A client that does not say so, as one from before that notice
+   * does not, is taken for one that was stopped.
+   * An answer about a running turn that comes after the wait is acted on when it comes: the
+   * turn is stopped then, with what goes with it. And nothing is stopped on a thread on which
+   * another stream has begun since (`untaken`): what runs there is that stream's.
    */
-  async function stopAbandonedStream(threadIds, goal, subagentThreadIds = []) {
+  async function stopAbandonedStream(threadIds, goal, subagentThreadIds = [], { settled = false, untaken = () => true } = {}) {
     if (goal && !goal.settled) {
       await askCodex("thread/goal/set", { threadId: goal.threadId, status: "paused", origin: "user" }).catch(() => {});
     }
+    const clean = async (threadId) => {
+      if (untaken(threadId)) {
+        await askCodex("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
+      }
+    };
+    // Stops a turn found running, with what it started in the background (a dev server, a
+    // watcher): that would go on in this runtime with nothing left to reach it, since the job is
+    // recorded as lost, which /codex:cancel refuses and a session's end passes over. Returns
+    // whether the turn was this stream's to stop.
+    const stopTurn = async (threadId, turnId) => {
+      if (!untaken(threadId)) {
+        return false;
+      }
+      await askCodex("turn/interrupt", { threadId, turnId }).catch(() => {});
+      await clean(threadId);
+      return true;
+    };
+    // The subagents' threads: a turn that still runs there is stopped. A thread's background
+    // commands go with a turn that was stopped: its own, or (`withOwn`) the one it worked for,
+    // since a subagent can have ended its turn with a command left running. With neither
+    // stopped, the thread is left as the run left it, like the run's own.
+    const stopSubagents = async (withOwn) => {
+      for (const threadId of subagentThreadIds) {
+        const turnId = await readRunningTurnId(threadId, (late) => void stopTurn(threadId, late));
+        if (turnId) {
+          await stopTurn(threadId, turnId);
+        } else if (withOwn) {
+          await clean(threadId);
+        }
+      }
+    };
     let stoppedTurn = false;
     for (const threadId of threadIds) {
       await dropQueuedFollowUps(threadId);
-      const turnId = await readRunningTurnId(threadId);
-      if (turnId) {
+      const turnId = await readRunningTurnId(threadId, (late) => {
+        void stopTurn(threadId, late).then((stopped) => (stopped ? stopSubagents(true) : null));
+      });
+      // Only a turn that was still running has its background commands stopped: a run that
+      // ended in good order has dealt with its own, and may have kept them on purpose
+      // (--keep-processes).
+      if (turnId && (await stopTurn(threadId, turnId))) {
         stoppedTurn = true;
-        await askCodex("turn/interrupt", { threadId, turnId }).catch(() => {});
-        // What the turn started in the background (a dev server, a watcher) would go on in this
-        // runtime with nothing left to reach it: the job is recorded as lost, which /codex:cancel
-        // refuses and a session's end passes over. Only for a turn that was still running: a run
-        // that ended in good order has dealt with its own, and may have kept them on purpose
-        // (--keep-processes).
-        await askCodex("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
       }
     }
-    for (const threadId of subagentThreadIds) {
-      const turnId = await readRunningTurnId(threadId);
-      if (turnId) {
-        await askCodex("turn/interrupt", { threadId, turnId }).catch(() => {});
-      }
-      // Its background commands go with a turn that was stopped: its own, or the one it worked
-      // for, since a subagent can have ended its turn with a command left running. With neither
-      // stopped, the run ended in good order as far as this thread goes, and the thread is left
-      // as the run left it, like the run's own.
-      if (turnId || stoppedTurn) {
-        await askCodex("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
-      }
+    if (stoppedTurn || !settled) {
+      await stopSubagents(stoppedTurn);
     }
   }
 
@@ -327,7 +387,7 @@ async function main() {
       queuedFollowUps = 0;
       // On its own way down the broker closes every connection itself, and Codex with them.
       if (!shuttingDown) {
-        void stopAbandonedStream(threadIds, goal, subagentThreadIds);
+        void stopAbandonedStream(threadIds, goal, subagentThreadIds, { settled: settledClients.has(socket), untaken: noStreamSince() });
       }
     }
   }
@@ -515,6 +575,14 @@ async function main() {
           continue;
         }
 
+        if (message.method === RUN_SETTLED_NOTIFICATION && message.id === undefined) {
+          // Said of the stream the client has: a run whose turn's end Codex reported has none left.
+          if (activeStreamSocket === socket) {
+            settledClients.add(socket);
+          }
+          continue;
+        }
+
         if (message.id !== undefined && message.method === "broker/shutdown") {
           send(socket, { id: message.id, result: {} });
           await shutdown(server);
@@ -614,6 +682,8 @@ async function main() {
             activeStreamSocket = socket;
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
             activeStreamSubagentThreadIds = new Set();
+            noteStreamBegun(activeStreamThreadIds);
+            settledClients.delete(socket);
           } else if (isGoalStart(message) && (!activeStreamSocket || activeStreamSocket === socket)) {
             // Set during the client's own turn, the goal takes over that turn; set on an idle
             // thread, it starts one.
@@ -622,6 +692,10 @@ async function main() {
             activeStreamThreadIds = activeStreamThreadIds ?? new Set();
             activeStreamThreadIds.add(message.params.threadId);
             activeGoal = { threadId: message.params.threadId, settled: false, turnRunning };
+            if (!turnRunning) {
+              noteStreamBegun([message.params.threadId]);
+              settledClients.delete(socket);
+            }
           }
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;

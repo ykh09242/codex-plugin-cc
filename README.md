@@ -302,7 +302,7 @@ Examples:
 
 Cancels an active background Codex job. It also stops the commands the job started in the background (a dev server, a watcher), which would otherwise keep running until the Claude Code session ends, and takes the messages still queued for the job with `/codex:steer --queue` off its thread, listing them: Codex keeps a stopped turn's queue, and would start those messages on its own the next time the thread is resumed.
 
-`/codex:cancel` acts on the job's own thread. What the subagents Codex started for the job left running on threads of their own is stopped by the job's worker, if it gets to them as it ends after the interrupt, and a subagent's turn that still runs is not interrupted. A session's end that leaves the shared runtime running for another session acts on the job's own thread too.
+`/codex:cancel` acts on the job's own thread. What the subagents Codex started for the job left running on threads of their own is stopped by the job's worker, if it gets to them as it ends after the interrupt, and the cancel itself does not interrupt a subagent's turn that still runs. The shared runtime does that as the worker stops, where Codex had not reported the job's turn as ended by then. A session's end that leaves the shared runtime running for another session acts on the job's own thread too.
 
 Examples:
 

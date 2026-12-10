@@ -17,6 +17,7 @@ const readline = require("node:readline");
 	const BEHAVIOR = ${JSON.stringify(behavior)};
 	const interruptibleTurns = new Map();
 let overloadedOnce = false;
+let queueDeleteRefused = false;
 	// Threads this app-server process has open: Codex adds to a thread's history only once it is loaded.
 	const loadedThreads = new Set();
 // How turns ended, for thread/turns/list.
@@ -968,6 +969,11 @@ rl.on("line", (line) => {
           throw new Error("thread/queue/delete requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
+        // Codex turns one removal down (a message it has begun to start, say) and takes the rest.
+        if (process.env.FAKE_CODEX_QUEUE_DELETE_REFUSES_FIRST && !queueDeleteRefused) {
+          queueDeleteRefused = true;
+          throw new Error("queued submission is being started: " + message.params.queuedSubmissionId);
+        }
         const index = (thread.queuedIds || []).indexOf(message.params.queuedSubmissionId);
         if (index >= 0) {
           thread.queued.splice(index, 1);
@@ -983,11 +989,25 @@ rl.on("line", (line) => {
       }
 
       case "thread/turns/list": {
-        const thread = ensureThread(state, message.params.threadId);
-        const data = thread.lastTurnId
-          ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : (endedTurns.get(thread.lastTurnId) || { status: "completed" }).status, error: (endedTurns.get(thread.lastTurnId) || { error: null }).error, items: [] }]
-          : [];
-        send({ id: message.id, result: { data, nextCursor: null } });
+        ensureThread(state, message.params.threadId);
+        // The answer says how the thread stands when it goes out, which a slow answer says late.
+        // Each answer is kept in turnsListed, so a test can tell that Codex has given it.
+        const answer = () => {
+          const current = loadState();
+          const thread = ensureThread(current, message.params.threadId);
+          const data = thread.lastTurnId
+            ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : (endedTurns.get(thread.lastTurnId) || { status: "completed" }).status, error: (endedTurns.get(thread.lastTurnId) || { error: null }).error, items: [] }]
+            : [];
+          current.turnsListed = (current.turnsListed || []).concat([thread.id]);
+          saveState(current);
+          send({ id: message.id, result: { data, nextCursor: null } });
+        };
+        const slowFor = Number(process.env.FAKE_CODEX_SLOW_TURNS_LIST) || 0;
+        if (slowFor > 0) {
+          setTimeout(answer, slowFor);
+        } else {
+          answer();
+        }
         break;
       }
 
