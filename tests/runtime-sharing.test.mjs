@@ -144,6 +144,14 @@ const text = (value) => [{ type: "text", text: value }];
 
 const turnsListedFor = (binDir, threadId) => (readFakeState(binDir).turnsListed ?? []).filter((id) => id === threadId).length;
 
+// Matches the notification in which a turn on `parentThreadId` names `threadId` as its subagent's
+// thread. Codex also announces a thread when a client starts it, without a parent, and the
+// runtime passes that on to the client only when it arrives together with the answer to the
+// start: a wait for any announcement of the thread was over at once on some runs, before the
+// turn had named the subagent.
+const subagentNamed = (threadId, parentThreadId) => (message) =>
+  message.method === "thread/started" && message.params.thread?.id === threadId && message.params.thread.parentThreadId === parentThreadId;
+
 /**
  * Has the client leave: the way one that was stopped does, or with `settled` the way a run that
  * came to its end does, which says so first. Returns once Codex has told the runtime how the turn
@@ -391,7 +399,7 @@ async function startRunThatEndsUnreported(owner, broker, scriptFile, subagents, 
   );
   const started = await owner.request("turn/start", { threadId, input: text(`follow the script${work}`) });
   assert.ok(started.result?.turn?.id, JSON.stringify(started));
-  await owner.notified((message) => message.method === "thread/started" && message.params.thread?.id === subagents.at(-1));
+  await owner.notified(subagentNamed(subagents.at(-1), threadId));
   // Codex has the turn down as over, and has not said so.
   await waitFor(async () => {
     const turns = await owner.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
@@ -507,7 +515,7 @@ test("a turn that Codex says is running only after the runtime stopped waiting i
     );
     const started = await owner.request("turn/start", { threadId, input: text("follow the script and start the dev server") });
     assert.ok(started.result?.turn?.id, JSON.stringify(started));
-    await owner.notified((message) => message.method === "thread/started" && message.params.thread?.id === done);
+    await owner.notified(subagentNamed(done, threadId));
 
     // Claude Code stopped the command that followed the turn, which goes on running.
     owner.socket.destroy();
