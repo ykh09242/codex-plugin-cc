@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { SCRIPT, STOP_HOOK, initCommittedRepo, readFakeState } from "./runtime-helpers.mjs";
+import { renderCommandOutput } from "../plugins/codex/scripts/lib/command-output.mjs";
 import { runCommand } from "../plugins/codex/scripts/lib/process.mjs";
 import { loadState, resolveJobFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
@@ -259,12 +260,21 @@ test("a cancelled run keeps what it had written, shown as unfinished", async () 
   );
 });
 
-test("a final log line that cannot be written does not turn a finished run into a failed one", async () => {
+test("a final log line that cannot be written does not turn a finished run into a failed one", async (t) => {
   const workspace = makeTempDir();
   // A log path that cannot be appended to: a folder stands where the file should be.
   const logFile = path.join(makeTempDir(), "job.log");
   fs.mkdirSync(logFile);
   const job = { id: "task-log", workspaceRoot: workspace, title: "Codex Task", jobClass: "task", logFile };
+  const written = [];
+  const originalWrite = process.stderr.write;
+  process.stderr.write = (chunk) => {
+    written.push(String(chunk));
+    return true;
+  };
+  t.after(() => {
+    process.stderr.write = originalWrite;
+  });
 
   const execution = await runTrackedJob(job, async () => ({
     exitStatus: 0,
@@ -274,10 +284,18 @@ test("a final log line that cannot be written does not turn a finished run into 
     rendered: "ok\n",
     summary: "ok"
   }));
+  process.stderr.write = originalWrite;
 
   assert.equal(execution.payload.rawOutput, "ok");
   assert.equal(loadState(workspace).jobs.find((entry) => entry.id === "task-log").status, "completed");
   assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(workspace, "task-log"), "utf8")).status, "completed");
+
+  // The user is told, and in a line that is not taken for progress: the commands leave `[codex] `
+  // lines out of what they return, and so does `command-output` for a command that was moved to
+  // the background.
+  const warning = written.join("");
+  assert.match(warning, /^Warning: the run finished, but part of its record could not be written, so .*\/codex:result.*: .+\n$/);
+  assert.equal(renderCommandOutput(`[codex] Turn started (turn_1).\n${warning}ok\n\n[exited with code 0]\n`), `${warning}ok\n`);
 });
 
 test("result with the id of a job that is still running says so", () => {

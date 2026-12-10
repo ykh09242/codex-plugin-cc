@@ -364,7 +364,11 @@ export async function runTrackedJob(job, runner, options = {}) {
   );
   record(() => appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered));
   if (recordingErrors.length > 0) {
-    process.stderr.write(`[codex] The run finished, but part of its record could not be written: ${recordingErrors.join("; ")}\n`);
+    // Not a `[codex] ` line: those are progress, which the commands and `command-output` leave out
+    // of what the user is shown, and this is the only word of a run the later commands may not find.
+    process.stderr.write(
+      `Warning: the run finished, but part of its record could not be written, so /codex:status, /codex:result, /codex:undo or --resume may not find it: ${recordingErrors.join("; ")}\n`
+    );
   }
   return execution;
 }
