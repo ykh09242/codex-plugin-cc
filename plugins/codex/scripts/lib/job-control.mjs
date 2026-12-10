@@ -15,7 +15,7 @@ import {
   updateState,
   writeJobFile
 } from "./state.mjs";
-import { appendLogLine, nowIso, pickFinishedRunFields, SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { appendLogLine, nowIso, pickFinishedJobFields, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { pendingUndoFiles, readUndoManifest } from "./undo.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -89,16 +89,7 @@ export function reconcileStaleJobs(workspaceRoot, options = {}) {
       }
       const stored = readJobFileOrNull(workspaceRoot, job.id);
       const patch = TERMINAL_STATUSES.has(stored?.status)
-        ? {
-            status: stored.status,
-            phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
-            pid: null,
-            completedAt: stored.completedAt ?? timestamp,
-            ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {}),
-            ...(typeof stored.threadId === "string" && stored.threadId ? { threadId: stored.threadId } : {}),
-            ...(typeof stored.turnId === "string" && stored.turnId ? { turnId: stored.turnId } : {}),
-            ...pickFinishedRunFields(stored)
-          }
+        ? pickFinishedJobFields(stored, timestamp)
         : {
             status: "failed",
             phase: "failed",

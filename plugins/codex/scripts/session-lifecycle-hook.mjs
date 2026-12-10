@@ -20,7 +20,7 @@ import {
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
 import { loadState, readJobFile, resolveJobFile, resolveStateFile, updateState, writeJobFile } from "./lib/state.mjs";
-import { appendLogLine, nowIso } from "./lib/tracked-jobs.mjs";
+import { appendLogLine, nowIso, pickFinishedJobFields } from "./lib/tracked-jobs.mjs";
 import { forgetClaudeSession, rememberClaudeSession } from "./lib/claude-session.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -166,8 +166,12 @@ function waitForWorkersToExit(pids, timeoutMs = 150) {
  * records stay, and so do those of its finished jobs: a session that is resumed keeps its id, and
  * still shows, undoes and continues its jobs. Taking a job off the list deletes its result, log,
  * diff and undo backup, so that is left to /codex:clear and to the cap on the list.
+ *
+ * `keptInJobFiles` is given, by job, the threads that the jobs' own files named as having
+ * commands kept running. The records no longer name them after this, and the list never did
+ * where it missed the run's last write.
  */
-function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) {
+function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false, keptInJobFiles = new Map() } = {}) {
   if (!cwd || !sessionId) {
     return;
   }
@@ -244,22 +248,21 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
       // What a finished --keep-processes job left running stops with its session: in the runtime
       // that stops now, or through stopJobsInSharedRuntime in one that stays. A record that still
       // named those threads would have every later session's end ask the runtime about them, and
-      // keep the runtime up for a session that is over.
-      const kept = keptProcessThreads(job).length > 0 || keptProcessThreads(stored).length > 0 ? { keptProcessThreads: [] } : {};
+      // keep the runtime up for a session that is over. Those the job's own file names go to the
+      // caller before they are taken off it.
+      const storedKept = keptProcessThreads(stored);
+      if (storedKept.length > 0) {
+        keptInJobFiles.set(job.id, storedKept);
+      }
+      const kept = keptProcessThreads(job).length > 0 || storedKept.length > 0 ? { keptProcessThreads: [] } : {};
       if (!isActiveJob(job) || finishedOnItsOwn(stored)) {
         if (isActiveJob(job)) {
-          // The worker wrote its result and was stopped before that reached the list.
-          Object.assign(job, {
-            status: stored.status,
-            phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
-            pid: null,
-            completedAt: stored.completedAt ?? timestamp,
-            updatedAt: timestamp,
-            ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {})
-          });
+          // The worker wrote its result and was stopped before that reached the list, or the list
+          // missed that write: it takes from the job's own file all it would have had of the run.
+          Object.assign(job, pickFinishedJobFields(stored, timestamp), { updatedAt: timestamp });
         }
         Object.assign(job, kept);
-        if (stored && keptProcessThreads(stored).length > 0) {
+        if (storedKept.length > 0) {
           writeRecord(job.id, { ...stored, ...kept });
         }
         continue;
@@ -303,14 +306,18 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
 /**
  * cleanupSessionJobs, with a failure reported instead of thrown. Whatever went wrong with the
  * job list, the runtime is still stopped, or told to stop what this session's jobs run in it:
- * by then the workers are stopped, and nothing else would stop what they left there.
+ * by then the workers are stopped, and nothing else would stop what they left there. Returns
+ * the threads that the session's job files named as having commands kept running, by job, as
+ * far as the cleanup got.
  */
 function stopSessionJobs(cwd, sessionId, options) {
+  const keptInJobFiles = new Map();
   try {
-    cleanupSessionJobs(cwd, sessionId, options);
+    cleanupSessionJobs(cwd, sessionId, { ...options, keptInJobFiles });
   } catch (error) {
     reportFailure(`Could not record this session's Codex jobs as stopped: ${error instanceof Error ? error.message : String(error)}`);
   }
+  return keptInJobFiles;
 }
 
 function handleSessionStart(input) {
@@ -337,13 +344,17 @@ async function handleSessionEnd(input) {
     // The session that ends last stops the runtime. This one's jobs still stop: their workers
     // here, and what Codex runs for them in the runtime that stays, the commands its finished
     // --keep-processes jobs left there included.
+    const keptInJobFiles = stopSessionJobs(cwd, sessionId, { keepSharedRuntime: true });
     // A job in a runtime of its own is not in the shared one: its runtime stops with its worker.
+    // The threads with kept commands are those the list named before the cleanup and those
+    // that only the job's own file named: the list can have missed the run's last write, and
+    // until a command lists the jobs nothing has brought it in line with that file.
     const ownJobs = sessionId
-      ? jobs.filter(
-          (job) => job.sessionId === sessionId && ((isActiveJob(job) && !job.runtimeEndpoint) || keptProcessThreads(job).length > 0)
-        )
+      ? jobs
+          .filter((job) => job.sessionId === sessionId)
+          .map((job) => ({ ...job, keptProcessThreads: [...new Set([...keptProcessThreads(job), ...(keptInJobFiles.get(job.id) ?? [])])] }))
+          .filter((job) => (isActiveJob(job) && !job.runtimeEndpoint) || job.keptProcessThreads.length > 0)
       : [];
-    stopSessionJobs(cwd, sessionId, { keepSharedRuntime: true });
     // Loaded only here: every session start runs this hook too.
     const { stopJobsInSharedRuntime } = await import("./lib/codex.mjs");
     await within(

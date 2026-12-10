@@ -116,6 +116,25 @@ export function pickFinishedRunFields(source) {
   };
 }
 
+/**
+ * What the job list takes from a job's own file where that file says the run is over and the
+ * list missed it: how the run ended, the thread and turn it ran on, and what it left to tell of
+ * itself (see pickFinishedRunFields). Taken by the next command that lists jobs and by a
+ * session's end, whichever comes first. `timestamp` stands in where the file says no time.
+ */
+export function pickFinishedJobFields(stored, timestamp = nowIso()) {
+  return {
+    status: stored.status,
+    phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
+    pid: null,
+    completedAt: stored.completedAt ?? timestamp,
+    ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {}),
+    ...(typeof stored.threadId === "string" && stored.threadId ? { threadId: stored.threadId } : {}),
+    ...(typeof stored.turnId === "string" && stored.turnId ? { turnId: stored.turnId } : {}),
+    ...pickFinishedRunFields(stored)
+  };
+}
+
 export function createJobRecord(base, options = {}) {
   const env = options.env ?? process.env;
   const sessionId = env[options.sessionIdEnv ?? SESSION_ID_ENV];

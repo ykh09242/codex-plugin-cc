@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, initTaskRepo, readFakeState, resolveStateDirFor, waitFor } from "./runtime-helpers.mjs";
+import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, deadPid, initTaskRepo, readFakeState, resolveStateDirFor, waitFor } from "./runtime-helpers.mjs";
 import {
   CLAUDE_PROCESS_NOTIFICATION,
   CodexAppServerClient,
@@ -904,6 +904,57 @@ test("a session's end stops what its finished --keep-processes job left running,
   endSession(repo, base, "sess-b");
 });
 
+test("a session's end also stops the kept commands that only the job's own file names", async () => {
+  const { repo, binDir, base, envA, envB, brokerFile } = setUpSessions();
+  const kept = keepDevServer(repo, envA);
+  // The other session's dev server keeps the runtime up, with no job that writes the list meanwhile.
+  const otherKept = keepDevServer(repo, envB);
+  // A subagent of the first run left a dev server running on a thread of its own.
+  const subagentThread = await leaveDevServerRunning(
+    JSON.parse(fs.readFileSync(brokerFile, "utf8")).endpoint,
+    repo,
+    "start the dev server and finish at once"
+  );
+
+  // The run wrote its own file and could not write the job list, which another program held:
+  // the list still has the job as running, with its worker's number and nothing of what the
+  // run left. No command has listed the jobs since, which would have brought it in line.
+  const stateDir = resolveStateDirFor(repo, base);
+  const stateFile = path.join(stateDir, "state.json");
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  const listed = state.jobs.find((job) => job.threadId === kept.threadId);
+  const jobFile = path.join(stateDir, "jobs", `${listed.id}.json`);
+  const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+  assert.equal(stored.status, "completed");
+  assert.deepEqual(stored.keptProcessThreads, [kept.threadId]);
+  fs.writeFileSync(jobFile, JSON.stringify({ ...stored, keptProcessThreads: [kept.threadId, subagentThread], model: "gpt-of-the-run", effort: "low" }, null, 2));
+  for (const key of ["keptProcessThreads", "completedAt", "model", "effort", "tokenUsage"]) {
+    delete listed[key];
+  }
+  Object.assign(listed, { status: "running", phase: "running", pid: deadPid() });
+  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+
+  endSession(repo, base, "sess-a");
+
+  // Both of its dev servers are stopped in the runtime, which stays for the other session's.
+  assert.ok(cleanedThreads(binDir).includes(kept.threadId), "the dev server of the session that ended still runs");
+  assert.ok(cleanedThreads(binDir).includes(subagentThread), "the dev server on the subagent's thread still runs");
+  assert.equal(cleanedThreads(binDir).includes(otherKept.threadId), false);
+  assert.ok(fs.existsSync(brokerFile));
+  // The list has the run as the job's own file has it, and neither names the threads any more.
+  const after = JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs.find((job) => job.id === listed.id);
+  assert.equal(after.status, "completed");
+  assert.equal(after.pid, null);
+  assert.equal(after.completedAt, stored.completedAt);
+  assert.equal(after.model, "gpt-of-the-run");
+  assert.equal(after.effort, "low");
+  assert.deepEqual(after.keptProcessThreads, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(jobFile, "utf8")).keptProcessThreads, []);
+
+  endSession(repo, base, "sess-b");
+  assert.equal(fs.existsSync(brokerFile), false);
+});
+
 test("another session's end leaves the runtime, and the dev server in it, to the session that kept it", async () => {
   const { repo, binDir, base, envA, brokerFile } = setUpSessions();
   const kept = keepDevServer(repo, envA);
@@ -1162,15 +1213,23 @@ async function stopRuntimes(endpoints) {
   }
 }
 
-/** Has Codex in the runtime at `endpoint` start a dev server that outlives its turn. Returns the thread. */
-async function leaveDevServerRunning(endpoint, repo) {
+/**
+ * Has Codex in the runtime at `endpoint` start a dev server that outlives its turn. Returns the
+ * thread. `work` is what Codex is asked for: a Codex that goes on with a turn until it is
+ * stopped has to be told to finish at once.
+ */
+async function leaveDevServerRunning(endpoint, repo, work = "start the dev server") {
   const client = await openClient(endpoint);
-  const threadId = await client.startThread(repo);
-  const started = await client.request("turn/start", { threadId, input: text("start the dev server") });
-  assert.ok(started.result?.turn?.id, JSON.stringify(started));
-  await client.turnCompleted(threadId);
-  client.socket.destroy();
-  return threadId;
+  try {
+    const threadId = await client.startThread(repo);
+    const started = await client.request("turn/start", { threadId, input: text(work) });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    await client.turnCompleted(threadId);
+    return threadId;
+  } finally {
+    // Also when the turn did not end: a connection left open keeps the test's process from exiting.
+    client.socket.destroy();
+  }
 }
 
 /**
