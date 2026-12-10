@@ -563,6 +563,29 @@ test("a run that completes after its job was recorded as stopped is recorded as 
   assert.match(fs.readFileSync(logFile, "utf8"), /Final output\nThe answer\.\n\[[^\]]+\] The run finished after the job had been recorded as stopped/);
 });
 
+test("a job with this process's own number in another process namespace is not taken for the one this process runs", () => {
+  const workspace = makeTempDir();
+  // By the clock this job started long before the system did, so its worker is gone.
+  const job = {
+    id: "task-same-number",
+    status: "running",
+    jobClass: "task",
+    pid: process.pid,
+    worker: { bootId: "boot", startTicks: "1", pidNamespace: "pid:[4026532281]" },
+    startedAt: "2020-01-01T00:00:00.000Z"
+  };
+  upsertJob(workspace, job);
+  const status = () => loadState(workspace).jobs.find((entry) => entry.id === job.id).status;
+
+  // In this process's own namespace the number is this process: the job is the one it runs.
+  reconcileStaleJobs(workspace, { isElsewhere: () => false });
+  assert.equal(status(), "running");
+  // Recorded in another namespace, the number is some other process's there. The job goes by
+  // the clock like every job of a worker there, and no longer stays running for this command.
+  reconcileStaleJobs(workspace, { isElsewhere: () => true });
+  assert.equal(status(), "failed");
+});
+
 test("result with the id of a job that is still running says so", () => {
   const workspace = makeTempDir();
   upsertJob(workspace, { id: "task-busy", status: "running", jobClass: "task", pid: process.pid });

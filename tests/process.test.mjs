@@ -9,8 +9,10 @@ import { startStandInWorker, WORKERS_ARE_TOLD_APART } from "./runtime-helpers.mj
 import {
   claimWorkerIdentity,
   isJobWorkerAlive,
+  isLockHolderGone,
   isWorkerInAnotherNamespace,
   matchesProcessIdentity,
+  pidNamespaceSuffix,
   readPidNamespace,
   readProcessBirth,
   releaseWorkerIdentity,
@@ -512,6 +514,35 @@ test("stopping a job's worker signals that worker and no other process", () => {
   );
   assert.deepEqual(asked, [recordedElsewhere]);
   assert.equal(signalled.length, 2);
+});
+
+test("the holder of a lock in another process namespace is not taken for gone because its number is free here", () => {
+  const host = linuxProc({}, "boot-1", "pid:[4026531836]");
+  const sandbox = linuxProc({}, "boot-1", "pid:[4026532281]");
+  const unreadable = linuxProc({}, "boot-1", null);
+  // What a holder writes after its process id: the namespace the id is a number of.
+  assert.equal(pidNamespaceSuffix(host), ":pid:[4026531836]");
+  assert.equal(pidNamespaceSuffix(unreadable), "");
+  assert.equal(pidNamespaceSuffix({ ...host, platform: "win32" }), "");
+
+  const free = { isAlive: () => false };
+  const taken = { isAlive: () => true };
+  // In this process's own namespace a free number means that the holder is gone.
+  assert.equal(isLockHolderGone(4242, "pid:[4026531836]", { ...host, ...free }), true);
+  assert.equal(isLockHolderGone(4242, "pid:[4026531836]", { ...host, ...taken }), false);
+  // A holder on the host, looked at from a command that Claude Code runs in a namespace of its
+  // own, and the other way round: the number is free there while the holder still writes.
+  assert.equal(isLockHolderGone(4242, "pid:[4026531836]", { ...sandbox, ...free }), false);
+  assert.equal(isLockHolderGone(4242, "pid:[4026532281]", { ...host, ...free }), false);
+  // Nothing to compare: a lock without a namespace, a namespace that cannot be read, a system
+  // without any. Everything is then as it is without this.
+  assert.equal(isLockHolderGone(4242, null, { ...sandbox, ...free }), true);
+  assert.equal(isLockHolderGone(4242, "", { ...sandbox, ...free }), true);
+  assert.equal(isLockHolderGone(4242, "pid:[4026531836]", { ...unreadable, ...free }), true);
+  assert.equal(isLockHolderGone(4242, "pid:[4026531836]", { ...sandbox, platform: "win32", ...free }), true);
+  // This process's own number, and what is no number, name nobody that is gone.
+  assert.equal(isLockHolderGone(process.pid, null, free), false);
+  assert.equal(isLockHolderGone(Number.NaN, null, free), false);
 });
 
 const NOTHING_TO_TELL_BY = WORKERS_ARE_TOLD_APART ? false : "this system has nothing to tell a worker by";

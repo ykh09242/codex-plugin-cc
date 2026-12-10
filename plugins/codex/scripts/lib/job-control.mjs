@@ -2,7 +2,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { isJobWorkerAlive } from "./process.mjs";
+import { isJobWorkerAlive, isWorkerInAnotherNamespace } from "./process.mjs";
 import {
   getConfig,
   listJobs,
@@ -63,8 +63,16 @@ function describeLostJob(job) {
 export function reconcileStaleJobs(workspaceRoot, options = {}) {
   const jobs = listJobs(workspaceRoot);
   // A job whose worker is gone is lost, whatever process has its number now (see isJobWorkerAlive).
+  // A job with this process's own number is the one this process runs, but only within its
+  // process namespace: the same number recorded in another one is some other process's.
+  const isElsewhere = options.isElsewhere ?? isWorkerInAnotherNamespace;
   const lost = jobs.filter(
-    (job) => isActiveStatus(job.status) && Number.isInteger(job.pid) && job.pid > 0 && job.pid !== process.pid && !isJobWorkerAlive(job, options)
+    (job) =>
+      isActiveStatus(job.status) &&
+      Number.isInteger(job.pid) &&
+      job.pid > 0 &&
+      (job.pid !== process.pid || isElsewhere(job.worker)) &&
+      !isJobWorkerAlive(job, options)
   );
   if (lost.length === 0) {
     return jobs;

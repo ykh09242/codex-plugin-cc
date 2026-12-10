@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { isProcessAlive, runCommand } from "./process.mjs";
+import { isLockHolderGone, pidNamespaceSuffix, runCommand } from "./process.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
@@ -74,19 +74,23 @@ function readLockContent(lockPath) {
 /**
  * Looks at the lock another process holds: `holder` names that hold (what it wrote and when it was
  * taken), `stale` says whether its owner died or the hold is too old to be a live one, and
- * `staleAt` is when a live owner's hold becomes too old.
+ * `staleAt` is when a live owner's hold becomes too old. An owner in another process namespace
+ * than this process is not asked about by its number (see isLockHolderGone); `options` are that
+ * function's.
  */
-function inspectLock(lockPath) {
+export function inspectLock(lockPath, options = {}) {
   try {
     const stat = fs.statSync(lockPath);
     const content = readLockContent(lockPath);
-    const owner = Number.parseInt(content, 10);
+    // `<process id>:<random>`, and `:<process namespace>` where the owner could read one.
+    const [ownerText, , ...ownerNamespace] = content.split(":");
+    const owner = Number.parseInt(ownerText, 10);
     const holder = `${content}:${stat.mtimeMs}`;
     const staleAt = stat.mtimeMs + LOCK_STALE_MS;
     if (Date.now() > staleAt) {
       return { holder, stale: true, staleAt };
     }
-    if (!Number.isInteger(owner) || owner === process.pid || isProcessAlive(owner)) {
+    if (!isLockHolderGone(owner, ownerNamespace.join(":") || null, options)) {
       return { holder, stale: false, staleAt };
     }
     // The owner may have released the lock and exited after the read above, and another process
@@ -105,7 +109,7 @@ function inspectLock(lockPath) {
  * one rather than wedging every command.
  */
 function acquireLock(lockPath) {
-  const token = `${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
+  const token = `${process.pid}:${Math.random().toString(36).slice(2, 10)}${pidNamespaceSuffix()}`;
   const startedAt = Date.now();
   let deadline = startedAt + LOCK_WAIT_MS;
   let lastHolder = null;

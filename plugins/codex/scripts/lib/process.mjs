@@ -241,6 +241,34 @@ export function isWorkerInAnotherNamespace(identity, options = {}) {
 }
 
 /**
+ * What the holder of a lock file adds to its process id there: ":" and the process namespace
+ * the id is a number of, or nothing where there is none to read. Without it a process in
+ * another namespace takes the number for one of its own.
+ *
+ * @param {{ platform?: string, readLink?: (link: string) => string }} [options]
+ */
+export function pidNamespaceSuffix(options = {}) {
+  const pidNamespace = readPidNamespace(options);
+  return pidNamespace ? `:${pidNamespace}` : "";
+}
+
+/**
+ * Whether the holder of a lock file is known to be gone. `pid` is the process id it wrote there,
+ * and `pidNamespace` the namespace it added (pidNamespaceSuffix), if any. The number has to be
+ * free, and a number of this process's own namespace: in another one it is some other process's
+ * or nobody's (see isWorkerInAnotherNamespace), so the hold of such a holder lasts until it lets
+ * go or is too old to be a live one. Taken for a dead owner's, the lock of a process that was
+ * still writing was removed, and two processes changed the same file at once.
+ *
+ * @param {number} pid
+ * @param {string | null | undefined} pidNamespace
+ * @param {{ isAlive?: (pid: number) => boolean, platform?: string, readLink?: (link: string) => string }} [options]
+ */
+export function isLockHolderGone(pid, pidNamespace, { isAlive = isProcessAlive, ...options } = {}) {
+  return Number.isInteger(pid) && pid !== process.pid && !isWorkerInAnotherNamespace({ pidNamespace }, options) && !isAlive(pid);
+}
+
+/**
  * Whether the process `pid` is the one `identity` was recorded for (see claimWorkerIdentity and
  * readProcessBirth): true, false, or null where that cannot be told, because nothing was
  * recorded or it cannot be looked up here.

@@ -7,7 +7,7 @@ import process from "node:process";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { isJobWorkerAlive, isProcessAlive, isWorkerInAnotherNamespace } from "./process.mjs";
+import { isJobWorkerAlive, isLockHolderGone, isWorkerInAnotherNamespace, pidNamespaceSuffix, readPidNamespace } from "./process.mjs";
 import { loadState, resolveStateDir, resolveStateFile } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
@@ -183,6 +183,29 @@ export function isBrokerProcess(pid, endpoint, { platform = process.platform, ru
 }
 
 /**
+ * The process id to signal so that the runtime `session` records stops, or null to signal
+ * nobody. The recorded number is the runtime's only while the runtime runs: once it has exited,
+ * the system gives the number to another process, which a kill would take down (with its
+ * children, on Windows). Something answering at the endpoint (`connected`) is the runtime;
+ * failing that, the process has to look like it. And the number of a runtime that a command
+ * started in another process namespace than this process is a number of that namespace (see
+ * isWorkerInAnotherNamespace): here it is another process's or nobody's whoever answers at the
+ * endpoint, and it is never signalled. Such a runtime stops because it is asked to, and one that
+ * does not answer stays.
+ *
+ * @param {{ pid?: number | null, endpoint?: string | null, pidNamespace?: string } | null | undefined} session
+ * @param {{ connected?: boolean, isBroker?: (pid: number, endpoint: string | null) => boolean, isElsewhere?: (identity: { pidNamespace?: string }) => boolean }} [options]
+ * @returns {number | null}
+ */
+export function brokerPidToSignal(session, { connected = false, isBroker = isBrokerProcess, isElsewhere = isWorkerInAnotherNamespace } = {}) {
+  const pid = session?.pid ?? null;
+  if (!Number.isFinite(pid) || isElsewhere({ pidNamespace: session?.pidNamespace })) {
+    return null;
+  }
+  return connected || isBroker(pid, session?.endpoint ?? null) ? pid : null;
+}
+
+/**
  * Starts a runtime of its own for one job, for when the shared one is taken by another job's
  * turn: a broker like the shared one, so the job can still be asked, steered and stopped while it
  * runs, which a Codex reached only through the job's own pipes cannot be. It is not recorded as
@@ -309,8 +332,10 @@ function brokerLockIsStale(lockPath) {
     if (Date.now() - fs.statSync(lockPath).mtimeMs > BROKER_LOCK_STALE_MS) {
       return true;
     }
-    const owner = Number.parseInt(fs.readFileSync(lockPath, "utf8"), 10);
-    return Number.isInteger(owner) && owner !== process.pid && !isProcessAlive(owner);
+    // `<process id>`, and `:<process namespace>` where the owner could read one: an owner in
+    // another namespace is not asked about by its number (see isLockHolderGone).
+    const [ownerText, ...ownerNamespace] = fs.readFileSync(lockPath, "utf8").split(":");
+    return isLockHolderGone(Number.parseInt(ownerText, 10), ownerNamespace.join(":") || null);
   } catch {
     // Released between the failed create and this look, or Windows is still deleting it.
     return false;
@@ -332,7 +357,7 @@ async function withBrokerStartLock(cwd, fn) {
   let acquired = false;
   for (;;) {
     try {
-      fs.writeFileSync(lockPath, String(process.pid), { encoding: "utf8", flag: "wx" });
+      fs.writeFileSync(lockPath, `${process.pid}${pidNamespaceSuffix()}`, { encoding: "utf8", flag: "wx" });
       acquired = true;
       break;
     } catch (error) {
@@ -653,12 +678,15 @@ async function startBrokerSession(cwd, options) {
     return null;
   }
 
+  const pidNamespace = (options.readPidNamespace ?? readPidNamespace)();
   const session = {
     endpoint,
     pidFile,
     logFile,
     sessionDir,
     pid: child.pid ?? null,
+    // The process id is a number of this namespace (see brokerPidToSignal).
+    ...(pidNamespace ? { pidNamespace } : {}),
     code
   };
   saveBrokerSession(cwd, session);

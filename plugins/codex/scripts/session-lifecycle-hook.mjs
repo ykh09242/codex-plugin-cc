@@ -6,8 +6,8 @@ import process from "node:process";
 import { isJobWorkerAlive, isProcessAlive, isWorkerInAnotherNamespace, terminateProcessTree, terminateProcessTrees } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
+  brokerPidToSignal,
   clearBrokerSession,
-  isBrokerProcess,
   LOG_FILE_ENV,
   loadBrokerSession,
   PID_FILE_ENV,
@@ -210,7 +210,9 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
     // here. Its job is recorded as stopped with the session like the others. What Codex runs
     // for it in the shared runtime is stopped there, with that runtime or through
     // stopJobsInSharedRuntime. In a runtime of its own nothing reaches it from here, and a
-    // worker that still runs goes on until its turn ends: the note below is what says so.
+    // worker that still runs goes on until its turn ends. Its own last record then leaves
+    // this one in place, unless its run completed after all (see runAsWorker). The job's
+    // log says that the worker was not signalled.
     const elsewhere = new Set(ending.filter((job) => isActiveJob(job) && isWorkerInAnotherNamespace(job.worker)).map((job) => job.id));
     const workerPids = ending.filter((job) => isActiveJob(job) && !elsewhere.has(job.id)).map((job) => job.pid);
     const stopStartedAt = Date.now();
@@ -282,8 +284,10 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
     }
   }
   if (notSignalled.length > 0) {
-    // No failure of this hook, which had no way to do it. Said here and in each job's log,
-    // because the record alone reads as if the worker had been stopped.
+    // No failure of this hook, which had no way to do it. Each job's log says so for whoever
+    // reads the job, because the record alone reads as if the worker had been stopped. This
+    // line is for Claude Code's debug log: the stderr of a hook that succeeds goes nowhere
+    // else.
     process.stderr.write(
       `[codex] Recorded ${notSignalled.join(", ")} as stopped with the session without a signal to ${notSignalled.length === 1 ? "its worker, which runs" : "their workers, which run"} in another process namespace than this hook. A worker that still runs there ends with its Codex turn.\n`
     );
@@ -356,7 +360,6 @@ async function handleSessionEnd(input) {
   const pidFile = brokerSession?.pidFile ?? null;
   const logFile = brokerSession?.logFile ?? null;
   const sessionDir = brokerSession?.sessionDir ?? null;
-  const pid = brokerSession?.pid ?? null;
 
   // First what needs no answer from anyone: the session's jobs are stopped and recorded even when
   // the runtime then keeps the hook waiting.
@@ -367,18 +370,14 @@ async function handleSessionEnd(input) {
   const shutdown = brokerEndpoint
     ? await sendBrokerShutdown(brokerEndpoint, { timeoutMs: sessionEndWaitMs(500, 350) })
     : { connected: false, answered: false };
-  // The recorded process id is only the broker's while the broker runs: once it has exited, the
-  // system gives the number to another process, which a kill here would take down (with its
-  // children, on Windows). Something answering at the endpoint is the broker; failing that, the
-  // process has to look like it.
-  const brokerRuns = shutdown.connected || isBrokerProcess(pid, brokerEndpoint);
-
+  // Its recorded process id is signalled only where that is known to be the runtime's: see
+  // brokerPidToSignal.
   teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
     logFile,
     sessionDir,
-    pid: brokerRuns ? pid : null,
+    pid: brokerPidToSignal(brokerSession, { connected: shutdown.connected }),
     killProcess: terminateProcessTree
   });
   clearBrokerSession(cwd);

@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 
 import { makeTempDir } from "./helpers.mjs";
+import { readPidNamespace } from "../plugins/codex/scripts/lib/process.mjs";
 import {
+  inspectLock,
   listWorkspaceStates,
   loadState,
   resolveJobFile,
@@ -168,6 +170,41 @@ test("a lock left behind by a dead process does not block state updates", () => 
     loadState(workspace).jobs.map((job) => job.id),
     ["job-after-stale-lock"]
   );
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("a lock is not taken from a holder in another process namespace because its number is free here", () => {
+  const lockPath = path.join(makeTempDir(), "state.lock");
+  const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout;
+  const seenFrom = (pidNamespace) => ({ platform: "linux", readLink: () => pidNamespace });
+
+  // Nobody has the number here. Written by a process of this namespace, the lock is a dead owner's.
+  fs.writeFileSync(lockPath, `${gone}:k3j9x2ab:pid:[4026531836]`, "utf8");
+  assert.equal(inspectLock(lockPath, seenFrom("pid:[4026531836]")).stale, true);
+  // Written in another namespace, the number says nothing: its owner may be at work there (a
+  // session's end on the host, say, seen from a command that Claude Code runs in a namespace of
+  // its own). Taken for stale, the lock was removed under a process that was still writing.
+  const held = inspectLock(lockPath, seenFrom("pid:[4026532281]"));
+  assert.equal(held.stale, false);
+  assert.ok(held.staleAt > Date.now());
+  // Such a hold still ends once it is too old to be a live one.
+  const longAgo = new Date(Date.now() - 120000);
+  fs.utimesSync(lockPath, longAgo, longAgo);
+  assert.equal(inspectLock(lockPath, seenFrom("pid:[4026532281]")).stale, true);
+
+  // A lock without a namespace (an earlier version's, or a system that has none) is as before.
+  fs.writeFileSync(lockPath, `${gone}:k3j9x2ab`, "utf8");
+  assert.equal(inspectLock(lockPath, seenFrom("pid:[4026532281]")).stale, true);
+  fs.writeFileSync(lockPath, gone, "utf8");
+  assert.equal(inspectLock(lockPath, seenFrom("pid:[4026532281]")).stale, true);
+});
+
+test("the state lock names its holder's process namespace where the system has one", () => {
+  const workspace = makeTempDir();
+  const lockPath = path.join(resolveStateDir(workspace), "state.lock");
+  const written = withStateLock(workspace, () => fs.readFileSync(lockPath, "utf8"));
+  assert.match(written, new RegExp(`^${process.pid}:[a-z0-9]+`));
+  assert.equal(written.split(":").slice(2).join(":"), readPidNamespace() ?? "");
   assert.equal(fs.existsSync(lockPath), false);
 });
 

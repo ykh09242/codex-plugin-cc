@@ -19,6 +19,7 @@ import {
 } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
+  brokerPidToSignal,
   ensureBrokerSession,
   isBrokerProcess,
   loadBrokerSession,
@@ -29,7 +30,7 @@ import {
   sendBrokerShutdown,
   waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
+import { isProcessAlive, isWorkerInAnotherNamespace, readPidNamespace } from "../plugins/codex/scripts/lib/process.mjs";
 import { upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 
 const BROKER_SCRIPT = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
@@ -657,6 +658,45 @@ test("a process is the runtime only when its command line is the broker serving 
   assert.equal(isBrokerProcess(Number.NaN, endpoint, seen(`node app-server-broker.mjs serve --endpoint ${endpoint}`)), false);
 });
 
+test("a runtime's recorded process id is signalled only where it is known to be the runtime's", () => {
+  const session = { endpoint: "unix:/tmp/cxc-1/broker.sock", pid: 4242 };
+  const here = { isElsewhere: () => false };
+  const asked = [];
+  const looksLike = (answer) => (pid, endpoint) => {
+    asked.push([pid, endpoint]);
+    return answer;
+  };
+  // Something answers at its endpoint: the runtime runs, and its command line is not asked for.
+  assert.equal(brokerPidToSignal(session, { ...here, connected: true, isBroker: looksLike(false) }), 4242);
+  assert.deepEqual(asked, []);
+  // Nothing answers there: the process with the number has to look like the runtime.
+  assert.equal(brokerPidToSignal(session, { ...here, connected: false, isBroker: looksLike(true) }), 4242);
+  assert.equal(brokerPidToSignal(session, { ...here, connected: false, isBroker: looksLike(false) }), null);
+  assert.deepEqual(asked, [
+    [4242, session.endpoint],
+    [4242, session.endpoint]
+  ]);
+
+  // A runtime that a command started in another process namespace (the one Claude Code runs a
+  // Bash command in while it scrubs its environment, a container's) recorded a number of that
+  // namespace. Here the number is another process's or nobody's, whoever answers at the
+  // endpoint: a session's end that signalled it stopped a process that is not the runtime.
+  const recorded = { ...session, pidNamespace: "pid:[4026532281]" };
+  const seenFrom = (pidNamespace) => ({
+    isElsewhere: (identity) => isWorkerInAnotherNamespace(identity, { platform: "linux", readLink: () => pidNamespace })
+  });
+  assert.equal(brokerPidToSignal(recorded, { ...seenFrom("pid:[4026531836]"), connected: true, isBroker: looksLike(true) }), null);
+  assert.equal(brokerPidToSignal(recorded, { ...seenFrom("pid:[4026531836]"), connected: false, isBroker: looksLike(true) }), null);
+  assert.equal(asked.length, 2);
+  // From its own namespace it is signalled like any other.
+  assert.equal(brokerPidToSignal(recorded, { ...seenFrom("pid:[4026532281]"), connected: true }), 4242);
+  // A record without a namespace (an earlier version's, a system that has none) is as before.
+  assert.equal(brokerPidToSignal(session, { ...seenFrom("pid:[4026531836]"), connected: true }), 4242);
+  // No number, no signal.
+  assert.equal(brokerPidToSignal({ ...session, pid: null }, { ...here, connected: true }), null);
+  assert.equal(brokerPidToSignal(null, { ...here, connected: true }), null);
+});
+
 test("a runtime that no longer answers at its socket is still stopped by its session's end", { skip: process.platform === "win32" }, async () => {
   const { repo, base, envA, brokerFile } = setUpSessions("task-ok");
   const result = run("node", [SCRIPT, "task", "--json", "hello"], { cwd: repo, env: envA });
@@ -954,6 +994,29 @@ async function startScriptedRuntime(answer, before = () => []) {
   };
 }
 
+test("a runtime started in a process namespace is recorded with it, and is not signalled from another", async () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  const env = buildEnv(binDir);
+  const endpoints = new Set();
+  try {
+    const started = await ensureBrokerSession(repo, { env, readPidNamespace: () => "pid:[4026532281]" });
+    endpoints.add(started.endpoint);
+    const recorded = loadBrokerSession(repo);
+    assert.equal(recorded.pidNamespace, "pid:[4026532281]");
+    assert.ok(Number.isInteger(recorded.pid));
+    const seenFrom = (pidNamespace) => ({
+      connected: true,
+      isElsewhere: (identity) => isWorkerInAnotherNamespace(identity, { platform: "linux", readLink: () => pidNamespace })
+    });
+    assert.equal(brokerPidToSignal(recorded, seenFrom("pid:[4026531836]")), null);
+    assert.equal(brokerPidToSignal(recorded, seenFrom("pid:[4026532281]")), recorded.pid);
+  } finally {
+    await stopRuntimes(endpoints);
+  }
+});
+
 test("an idle shared runtime that was started from other plugin scripts makes way for the next command", async () => {
   const repo = initTaskRepo();
   const binDir = makeTempDir();
@@ -964,6 +1027,9 @@ test("an idle shared runtime that was started from other plugin scripts makes wa
     const first = await ensureBrokerSession(repo, { env });
     endpoints.add(first.endpoint);
     assert.deepEqual(first.code, readBrokerCode());
+    // Its record says which process namespace its process id is a number of, where the system
+    // has any (see brokerPidToSignal).
+    assert.equal(loadBrokerSession(repo).pidNamespace, readPidNamespace() ?? undefined);
     // Started from the scripts this command runs: it is the runtime to use.
     assert.equal((await ensureBrokerSession(repo, { env })).endpoint, first.endpoint);
 
