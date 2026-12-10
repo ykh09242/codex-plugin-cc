@@ -2,7 +2,7 @@
 description: Run a Codex code review against local git state
 argument-hint: '[--wait|--background] [--base <ref> | --commit <ref>] [--scope auto|working-tree|branch] [--model <model>]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git status:*), Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(git rev-parse:*), Bash(git symbolic-ref:*), Bash(git show-ref:*), Bash(git for-each-ref:*), Bash(git merge-base:*), Bash(git branch --show-current), Bash(git branch --list:*), Bash(git branch -a), Bash(git branch -r), AskUserQuestion
+allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git status --short --untracked-files=all), Bash(git diff --shortstat), Bash(git diff --shortstat --cached), Bash(git symbolic-ref --short refs/remotes/origin/HEAD), Bash(git branch --list main master trunk), AskUserQuestion
 ---
 
 Run a Codex review through the shared built-in reviewer.
@@ -22,7 +22,9 @@ Execution mode rules:
   - With `--commit <ref>` the review covers that one commit: use `git show --shortstat --format= <ref>`.
   - With `--base <ref>` or `--scope branch` it covers the branch, against that ref or against the repository's default branch: use `git diff --shortstat <base>...HEAD`.
   - Otherwise start with `git status --short --untracked-files=all`. If it lists anything, or with `--scope working-tree`, the review covers the working tree: also inspect both `git diff --shortstat --cached` and `git diff --shortstat`, and treat untracked files or directories as reviewable work even when `git diff --shortstat` is empty.
-  - If it lists nothing and the arguments have no `--scope working-tree`, the review covers the branch against the repository's default branch instead (the one `origin/HEAD` names, else `main`, `master` or `trunk`): estimate that with `git diff --shortstat <default>...HEAD`. A clean working tree alone never means that there is nothing to review.
+  - If it lists nothing and the arguments have no `--scope working-tree`, the review covers the branch against the repository's default branch instead: estimate that with `git diff --shortstat <default>...HEAD`. A clean working tree alone never means that there is nothing to review.
+  - The default branch is the one `origin/HEAD` names: `git symbolic-ref --short refs/remotes/origin/HEAD` prints it as `origin/<name>`, and `<default>` is that `<name>`. Where the command fails, `<default>` is the first of `main`, `master` and `trunk` that `git branch --list main master trunk` lists.
+  - Run the git commands of this estimate the way they are written here, and no other git command: they only read, and a review changes nothing in the repository.
   - Only conclude there is nothing to review when the scope the review covers is actually empty.
   - Recommend waiting only when the review is clearly tiny, roughly 1-2 files total and no sign of a broader directory-sized change.
   - In every other case, including unclear size, recommend background.
@@ -55,15 +57,11 @@ CODEX_ARGUMENTS
 - If the result says that the command was moved to the background, the review has not finished: follow "When the review outlasts the call" below.
 
 Background flow:
-- Launch the review with `Bash` in the background:
-```typescript
-Bash({
-  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review --args-stdin <<'CODEX_ARGUMENTS'
+- Launch the review with one `Bash` call that has `run_in_background: true` and the description `Codex review`. Its command is the one of the foreground flow, and the line `CODEX_ARGUMENTS` that ends it stands alone:
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review --args-stdin <<'CODEX_ARGUMENTS'
 $ARGUMENTS
-CODEX_ARGUMENTS`,
-  description: "Codex review",
-  run_in_background: true
-})
+CODEX_ARGUMENTS
 ```
 - Do not read the background command's output or wait for completion in this turn.
 - After launching the command, tell the user: "Codex review started in the background. Check `/codex:status` for progress."

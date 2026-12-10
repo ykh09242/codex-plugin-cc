@@ -21,13 +21,19 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /review-only/i);
   assert.match(source, /return Codex's output verbatim to the user/i);
   assert.match(source, /```bash/);
-  assert.match(source, /```typescript/);
-  assert.match(source, /```bash\nnode "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS\n```/);
+  // The foreground and the background flow both show the command as a shell block. As a tool call
+  // with the command in quotes, the line that ends the heredoc had the closing quote right after
+  // it, and a command copied that way never ends its heredoc.
+  assert.equal(
+    source.split("```bash\nnode \"${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs\" review --args-stdin <<'CODEX_ARGUMENTS'\n$ARGUMENTS\nCODEX_ARGUMENTS\n```").length - 1,
+    2
+  );
+  assert.doesNotMatch(source, /^CODEX_ARGUMENTS.+$/m);
+  assert.doesNotMatch(source, /```typescript/);
   assert.match(source, /\[--scope auto\|working-tree\|branch\]/);
-  assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS`,/);
+  assert.match(source, /Launch the review with one `Bash` call that has `run_in_background: true` and the description `Codex review`\./);
+  assert.match(source, /the line `CODEX_ARGUMENTS` that ends it stands alone/);
   assert.match(source, /Hand the arguments to the command on stdin through the quoted heredoc shown below, not as a quoted word/);
-  assert.match(source, /description:\s*"Codex review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   // The Bash tool shows stderr along with stdout, and the progress lines there are not the review.
@@ -69,13 +75,17 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /review-only/i);
   assert.match(source, /return Codex's output verbatim to the user/i);
   assert.match(source, /```bash/);
-  assert.match(source, /```typescript/);
-  assert.match(source, /```bash\nnode "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" adversarial-review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS\n```/);
+  // Both flows show the command as a shell block: see the review command's test.
+  assert.equal(
+    source.split("```bash\nnode \"${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs\" adversarial-review --args-stdin <<'CODEX_ARGUMENTS'\n$ARGUMENTS\nCODEX_ARGUMENTS\n```").length - 1,
+    2
+  );
+  assert.doesNotMatch(source, /^CODEX_ARGUMENTS.+$/m);
+  assert.doesNotMatch(source, /```typescript/);
   assert.match(source, /\[--scope auto\|working-tree\|branch\].*\[focus \.\.\.\]/);
-  assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" adversarial-review --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS`,/);
+  assert.match(source, /Launch the review with one `Bash` call that has `run_in_background: true` and the description `Codex adversarial review`\./);
+  assert.match(source, /the line `CODEX_ARGUMENTS` that ends it stands alone/);
   assert.match(source, /Hand the arguments to the command on stdin through the quoted heredoc shown below, not as a quoted word/);
-  assert.match(source, /description:\s*"Codex adversarial review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   assert.match(source, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
@@ -448,18 +458,28 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(readme, /\/codex:setup --disable-review-gate/);
 });
 
-test("the review commands pre-approve the git commands that read, not every git command", () => {
+test("the review commands pre-approve the git commands of their size estimate in one exact form each, not every git command", () => {
   for (const name of ["review", "adversarial-review"]) {
-    const allowed = read(`commands/${name}.md`).match(/^allowed-tools: (.*)$/m)?.[1] ?? "";
+    const source = read(`commands/${name}.md`);
+    const allowed = source.match(/^allowed-tools: (.*)$/m)?.[1] ?? "";
     const git = allowed.split(/,\s*/).filter((rule) => rule.startsWith("Bash(git"));
-    // What the size estimate runs, and what finds the default branch.
-    for (const rule of ["Bash(git status:*)", "Bash(git diff:*)", "Bash(git show:*)", "Bash(git symbolic-ref:*)", "Bash(git show-ref:*)"]) {
-      assert.ok(git.includes(rule), `${name}.md pre-approves ${rule}`);
-    }
-    // A review changes nothing: a push, a reset or a commit asks first, like anywhere else.
+    // What the size estimate runs with nothing of the user's in it, and what finds the default branch.
+    assert.deepEqual(git, [
+      "Bash(git status --short --untracked-files=all)",
+      "Bash(git diff --shortstat)",
+      "Bash(git diff --shortstat --cached)",
+      "Bash(git symbolic-ref --short refs/remotes/origin/HEAD)",
+      "Bash(git branch --list main master trunk)"
+    ]);
     for (const rule of git) {
-      assert.match(rule, /^Bash\(git (status|diff|show|log|rev-parse|symbolic-ref|show-ref|for-each-ref|merge-base|branch (--show-current|--list|-a|-r))(:\*)?\)$/);
+      // A review changes nothing: a push, a reset or a commit asks first, like anywhere else. So
+      // does a command that reads by its name and writes by its arguments, which a rule that ends
+      // in a wildcard lets through: `git symbolic-ref HEAD <ref>`, `git diff --output=<file>`.
+      assert.doesNotMatch(rule, /\*/, `${name}.md pre-approves ${rule}`);
+      // The rule is of use only for the command as the text has Claude run it.
+      assert.ok(source.includes(`\`${rule.slice("Bash(".length, -1)}\``), `${name}.md does not name the command of ${rule}`);
     }
+    assert.match(source, /Run the git commands of this estimate the way they are written here, and no other git command/);
   }
 });
 
