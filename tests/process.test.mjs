@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -392,7 +394,7 @@ test("a worker that recorded who it is counts as running while it is that proces
   // still "started after the system did", and another process has its worker's number.
   const fastStartup = { now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 9 * 24 * 3600, isAlive: () => true };
   const windowsJob = { pid: 4242, startedAt: "2026-12-07T10:00:00.000Z", worker: { pipe: "codex-companion-worker-4242-task-a" } };
-  const pipeIsGone = (identity, pid) => matchesProcessIdentity(identity, pid, { listPipes: () => ["mojo.1234"] });
+  const pipeIsGone = (identity, pid) => matchesProcessIdentity(identity, pid, { listPipes: () => ["mojo.1234"], openPipe: () => false });
   assert.equal(isJobWorkerAlive(windowsJob, { ...fastStartup, matches: pipeIsGone }), false);
   assert.equal(isJobWorkerAlive({ ...windowsJob, worker: undefined }, { ...fastStartup, matches: pipeIsGone }), true);
 
@@ -530,13 +532,15 @@ test("a job's worker is told from any other process, and is nobody once it is go
   // A list of pipes that leaves the worker's out, as one read while other pipes close can.
   const leftOut = { listPipes: () => ["mojo.1234"] };
   if (process.platform === "win32") {
-    // The pipe is asked for by its name then, which opens an end of it in the worker. That is
-    // done as often as a job is looked at, and the worker goes on as before.
+    // The pipe is asked for by its name then, which opens an end of it in the worker, as often
+    // as a job is looked at. The worker is still there after eight of them. No such ask was
+    // ever seen to end a worker: this shows that asking leaves one running, and nothing about
+    // what the worker does with an end that fails.
     for (let asked = 0; asked < 8; asked += 1) {
       assert.equal(matchesProcessIdentity(stand.worker, stand.pid, leftOut), true);
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assert.equal(stand.child.exitCode, null, "the worker ended over being asked for by its name");
+    assert.equal(stand.child.exitCode, null, "the worker was gone after it was asked for by its name");
     assert.equal(matchesProcessIdentity(stand.worker, stand.pid), true);
   }
 
@@ -550,4 +554,29 @@ test("a job's worker is told from any other process, and is nobody once it is go
     assert.equal(matchesProcessIdentity(stand.worker, stand.pid, leftOut), false);
     assert.equal(isJobWorkerAlive({ ...job, startedAt: new Date().toISOString() }, { isAlive: () => true }), false);
   }
+});
+
+const NO_PIPES = process.platform === "win32" ? false : "a worker holds a pipe only on Windows";
+
+test("a worker too busy to answer for its pipe is still that worker", { skip: NO_PIPES }, async (t) => {
+  // A worker's loop is held for as long as a command it runs takes (a git call, say), and it
+  // answers nobody who opens an end of its pipe meanwhile.
+  const stand = await startStandInWorker("task-busy", { busy: true });
+  t.after(() => stand.child.kill("SIGKILL"));
+  assert.ok(stand.worker?.pipe, "the worker recorded nothing of itself");
+  // It holds its loop as soon as it has said who it is.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  // The list leaves its pipe out, so the pipe is asked for by its name. The ends of it that
+  // were waiting are taken by the first asks, and every later one is refused as busy, which
+  // says that the pipe is there.
+  const leftOut = { listPipes: () => ["mojo.1234"] };
+  for (let asked = 1; asked <= 12; asked += 1) {
+    assert.equal(matchesProcessIdentity(stand.worker, stand.pid, leftOut), true, `ask ${asked}`);
+  }
+  // Busy is what the last of them were told, like anyone who opens the pipe now.
+  const pipePath = ["", "", ".", "pipe", stand.worker.pipe].join(path.win32.sep);
+  assert.throws(() => fs.closeSync(fs.openSync(pipePath, "r")), { code: "EBUSY" });
+  const job = { pid: stand.pid, worker: stand.worker, startedAt: new Date().toISOString() };
+  assert.equal(isJobWorkerAlive(job, { matches: (identity, pid) => matchesProcessIdentity(identity, pid, leftOut) }), true);
 });

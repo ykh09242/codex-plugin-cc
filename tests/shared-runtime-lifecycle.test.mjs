@@ -290,12 +290,15 @@ async function measureMachine() {
 // alone it needs 0.85. So everything else the scenario checks has to hold on every run, and the
 // time is judged like this: a scenario whose hook ran over is set up and run again, three times
 // at most, and one run within the time is enough, since a hook that waits too long by its own
-// rules is over on every run. When no run is, the two assumptions are measured. On a machine that
-// meets them the hook is at fault and the test fails. On one that does not, the runs say nothing
-// about the hook, and the test is skipped with the figures.
+// rules is over on every run. Right after each run that was over, the two assumptions are
+// measured, while the machine is still as it was for that run: measured once after all the
+// runs, a machine that had been busy for them could be found quiet, and one that was quiet
+// busy. When no run was within the time and the machine met both assumptions after every one,
+// the hook is at fault and the test fails. When it did not after any of them, the runs say
+// nothing about the hook, and the test is skipped with the figures.
 function testWithinBudget(name, scenario) {
   test(name, async (t) => {
-    const times = [];
+    const over = [];
     for (let run = 0; run < BUDGET_RUNS; run += 1) {
       let elapsedMs = null;
       await scenario(t, (ended) => {
@@ -305,13 +308,14 @@ function testWithinBudget(name, scenario) {
       if (elapsedMs < SESSION_END_BUDGET_MS) {
         return;
       }
-      times.push(`${elapsedMs} ms`);
+      over.push({ elapsedMs, machine: await measureMachine() });
     }
-    const machine = await measureMachine();
     const figures =
-      `the hook took ${times.join(", ")}, each over the ${SESSION_END_BUDGET_MS} ms Claude Code gives it; ` +
-      `starting a process took ${machine.startMs} ms and stopping one ${machine.stopMs} ms`;
-    if (machine.startMs > START_ALLOWANCE_MS || machine.stopMs > STOP_RESERVE_MS) {
+      `the hook was over the ${SESSION_END_BUDGET_MS} ms Claude Code gives it on every run: ` +
+      over
+        .map(({ elapsedMs, machine }) => `${elapsedMs} ms (starting a process then took ${machine.startMs} ms and stopping one ${machine.stopMs} ms)`)
+        .join(", ");
+    if (over.some(({ machine }) => machine.startMs > START_ALLOWANCE_MS || machine.stopMs > STOP_RESERVE_MS)) {
       t.skip(`this machine is too busy to time the hook: ${figures}`);
       return;
     }
@@ -393,8 +397,11 @@ testWithinBudget("a session's end with several running jobs stays within its tim
 
   const ended = await endSessionAsync(repo, env, "sess-a");
   assert.equal(ended.status, 0, ended.stderr);
-  // Two waits on the runtime, and the five workers stopped in between: one at a time, stopping
-  // them alone took over half a second on Windows, and the hook ran past its time.
+  // Two waits on the runtime, and the five workers stopped in between. That they are stopped
+  // with one taskkill on Windows is not what this run shows (tests/process.test.mjs does, for
+  // the function that stops them): stopped one at a time they take about half a second, and
+  // the wait after them shortens by as much, down to its shortest, so the hook mostly stays
+  // within its time either way.
   withinBudget(ended);
 
   // The runtime was asked about the dev server first, and for the jobs' turns once they were stopped.

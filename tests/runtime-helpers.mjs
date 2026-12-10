@@ -131,16 +131,25 @@ const PROCESS_MODULE_URL = pathToFileURL(path.join(PLUGIN_ROOT, "scripts", "lib"
  * Starts a process that stands in for the worker of the job `jobId`: it makes itself known as
  * that job's worker the way a real one does, and stays until it is stopped. Resolves to the
  * child and to what the job's record holds of its worker: `pid`, and `worker`, which is null
- * where the system has nothing to tell a worker by.
+ * where the system has nothing to tell a worker by. With `busy`, it holds its loop once it has
+ * said who it is, and answers nothing from then on, like a worker in the middle of a command it
+ * runs: until it is stopped.
  */
-export function startStandInWorker(jobId) {
+export function startStandInWorker(jobId, { busy = false } = {}) {
   const source = [
     `import { claimWorkerIdentity } from ${JSON.stringify(PROCESS_MODULE_URL)};`,
     "const worker = await claimWorkerIdentity(process.argv[1]);",
-    "console.log(JSON.stringify({ pid: process.pid, worker }));",
+    "const line = JSON.stringify({ pid: process.pid, worker }) + String.fromCharCode(10);",
+    "process.stdout.write(line, () => {",
+    "  if (process.argv[2] === 'busy') {",
+    "    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
+    "  }",
+    "});",
     "setInterval(() => {}, 1000);"
   ].join("\n");
-  const child = spawn(process.execPath, ["--input-type=module", "-e", source, jobId], { stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source, jobId, ...(busy ? ["busy"] : [])], {
+    stdio: ["ignore", "pipe", "inherit"]
+  });
   return new Promise((resolve, reject) => {
     let text = "";
     child.stdout.on("data", (chunk) => {
