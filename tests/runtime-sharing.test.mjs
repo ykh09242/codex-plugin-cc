@@ -10,7 +10,13 @@ import { spawn } from "node:child_process";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, initTaskRepo, readFakeState, resolveStateDirFor, waitFor } from "./runtime-helpers.mjs";
-import { CLAUDE_PROCESS_NOTIFICATION, CodexAppServerClient, isBrokerBusyError, isCodexOverloadError } from "../plugins/codex/scripts/lib/app-server.mjs";
+import {
+  CLAUDE_PROCESS_NOTIFICATION,
+  CodexAppServerClient,
+  isBrokerBusyError,
+  isCodexOverloadError,
+  requestWithin
+} from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
   ensureBrokerSession,
@@ -346,6 +352,131 @@ test("a turn whose client went away takes its subagents' turns and background co
   } finally {
     await broker.stop();
   }
+});
+
+// A run whose own turn Codex ended without saying so, and the subagents that turn named. The
+// broker still has the run's stream when the run's client leaves, and what it finds running
+// tells it how the client left.
+async function startRunThatEndsUnreported(owner, broker, scriptFile, subagents, work = "") {
+  const threadId = await owner.startThread(broker.repo);
+  fs.writeFileSync(
+    scriptFile,
+    JSON.stringify([
+      { started: true },
+      // Past the answer to the turn's start: the broker notes what a stream is told, and it has
+      // the stream only once that answer is out.
+      { wait: 100 },
+      ...subagents.map((id) => ({ notify: { method: "thread/started", params: { thread: { id, parentThreadId: "$thread" } } } })),
+      { message: "done" },
+      { end: "completed", silent: true }
+    ])
+  );
+  const started = await owner.request("turn/start", { threadId, input: text(`follow the script${work}`) });
+  assert.ok(started.result?.turn?.id, JSON.stringify(started));
+  await owner.notified((message) => message.method === "thread/started" && message.params.thread?.id === subagents.at(-1));
+  // Codex has the turn down as over, and has not said so.
+  await waitFor(async () => {
+    const turns = await owner.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
+    return turns.result?.data?.[0]?.status === "completed";
+  });
+  return threadId;
+}
+
+const backgroundCommands = async (client, threadId) =>
+  (await client.requestWhenFree("thread/backgroundTerminals/list", { threadId })).result?.data?.map((entry) => entry.command);
+
+test("a client that left in good order has its subagents' threads left as it left them", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile });
+  try {
+    const owner = await openClient(broker.endpoint);
+    // A subagent whose turn is over, with a dev server that the run kept (--keep-processes).
+    const done = await owner.startThread(broker.repo);
+    const left = await owner.request("turn/start", { threadId: done, input: text("start the dev server") });
+    assert.ok(left.result?.turn?.id, JSON.stringify(left));
+    await owner.turnCompleted(done);
+    await startRunThatEndsUnreported(owner, broker, scriptFile, [done]);
+
+    // The run asked Codex, heard that its turn is over, settled what it left and went.
+    owner.socket.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const state = readFakeState(broker.binDir);
+    assert.deepEqual(state.interrupts ?? [], []);
+    assert.deepEqual(state.backgroundCleaned ?? [], []);
+    assert.deepEqual(await backgroundCommands(await openClient(broker.endpoint), done), ["npm run dev"]);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a subagent's turn that still runs is stopped though the turn it worked for had ended unreported", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile });
+  try {
+    const owner = await openClient(broker.endpoint);
+    // A subagent that is at work, with a dev server running.
+    const working = await owner.startThread(broker.repo);
+    fs.writeFileSync(scriptFile, JSON.stringify([{ started: true }]));
+    const workingStart = await owner.request("turn/start", { threadId: working, input: text("follow the script and start the dev server") });
+    assert.ok(workingStart.result?.turn?.id, JSON.stringify(workingStart));
+    // And one whose turn is over, which left a dev server.
+    const done = await owner.startThread(broker.repo);
+    const left = await owner.request("turn/start", { threadId: done, input: text("start the dev server") });
+    assert.ok(left.result?.turn?.id, JSON.stringify(left));
+    await owner.turnCompleted(done);
+    const threadId = await startRunThatEndsUnreported(owner, broker, scriptFile, [working, done], " and start the dev server");
+
+    // A run takes such a turn as over only once its subagents' turns have ended. This one was
+    // still waiting for the first subagent when Claude Code stopped its command.
+    owner.socket.destroy();
+    await waitFor(() => (readFakeState(broker.binDir).backgroundCleaned ?? []).length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const stopped = readFakeState(broker.binDir);
+    // Left alone, the subagent would go on editing files and using Codex for a job that is
+    // recorded as lost, and its dev server would stay with it.
+    assert.deepEqual(stopped.interrupts, [{ threadId: working, turnId: workingStart.result.turn.id }]);
+    assert.deepEqual(stopped.backgroundCleaned, [working]);
+    // What the turns that were over left is not touched: a run that ended in good order looks
+    // the same from here, and may have kept those commands.
+    const other = await openClient(broker.endpoint);
+    assert.deepEqual(await backgroundCommands(other, threadId), ["npm run dev"]);
+    assert.deepEqual(await backgroundCommands(other, done), ["npm run dev"]);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a request that is not answered is waited for no longer than its caller allows", async () => {
+  const sent = [];
+  const client = (answer) => ({
+    request: (method, params) => {
+      sent.push({ method, params });
+      return answer();
+    }
+  });
+  // The request goes out, and the caller is free again when its time is up.
+  const startedAt = Date.now();
+  await assert.rejects(
+    requestWithin(client(() => new Promise(() => {})), "turn/interrupt", { threadId: "thr_1" }, 60),
+    /Codex did not answer turn\/interrupt within 60 ms\./
+  );
+  assert.ok(Date.now() - startedAt < 2000);
+  assert.deepEqual(sent, [{ method: "turn/interrupt", params: { threadId: "thr_1" } }]);
+  // An answer or a refusal that comes in time is passed on as it is, also from a request that
+  // fails before it is sent.
+  assert.deepEqual(await requestWithin(client(async () => ({ ok: true })), "thread/turns/list", {}, 5000), { ok: true });
+  await assert.rejects(requestWithin(client(async () => Promise.reject(new Error("refused"))), "thread/turns/list", {}, 5000), /refused/);
+  await assert.rejects(
+    requestWithin(
+      client(() => {
+        throw new Error("closed");
+      }),
+      "thread/turns/list",
+      {},
+      5000
+    ),
+    /closed/
+  );
 });
 
 test("a run that just ended can list and stop its background commands while the next run's turn streams", async () => {

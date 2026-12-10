@@ -302,6 +302,8 @@ Examples:
 
 Cancels an active background Codex job. It also stops the commands the job started in the background (a dev server, a watcher), which would otherwise keep running until the Claude Code session ends, and takes the messages still queued for the job with `/codex:steer --queue` off its thread, listing them: Codex keeps a stopped turn's queue, and would start those messages on its own the next time the thread is resumed.
 
+`/codex:cancel` acts on the job's own thread. What the subagents Codex started for the job left running on threads of their own is stopped by the job's worker, if it gets to them as it ends after the interrupt, and a subagent's turn that still runs is not interrupted. A session's end that leaves the shared runtime running for another session acts on the job's own thread too.
+
 Examples:
 
 ```bash
@@ -309,7 +311,7 @@ Examples:
 /codex:cancel task-abc123
 ```
 
-A run in the foreground stops with the command that runs it. When that command is stopped (you press Esc, or Claude Code ends it at a timeout or with the subagent or session that ran it), the shared Codex runtime sees that nobody follows the turn any more and stops it the way `/codex:cancel` does: it pauses a goal, takes the queued messages off the thread, interrupts the turn and stops the commands the turn left running in the background. The subagents Codex started for the turn go with it: a subagent's turn that still runs is interrupted, and the commands the subagents left running in the background are stopped. `/codex:status` lists such a job as failed, because the command never recorded a result.
+A run in the foreground stops with the command that runs it. When that command is stopped (you press Esc, or Claude Code ends it at a timeout or with the subagent or session that ran it), the shared Codex runtime sees that nobody follows the turn any more and stops it the way `/codex:cancel` does: it pauses a goal, takes the queued messages off the thread, interrupts the turn and stops the commands the turn left running in the background. Here the subagents Codex started for the turn go with it as well: a subagent's turn that still runs is interrupted, also when the run's own turn was already over and the run was waiting for that subagent, and the commands left running in the background on a subagent's thread are stopped when that subagent's turn or the run's own was stopped. `/codex:status` lists such a job as failed, because the command never recorded a result.
 
 ### `/codex:steer`
 

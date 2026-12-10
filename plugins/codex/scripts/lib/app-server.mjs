@@ -198,6 +198,33 @@ export function explainStaleRuntimeError(text) {
   return `${text}. The shared Codex runtime of this Claude Code session was started by an older version of the plugin; start a new Claude Code session to use this option.`;
 }
 
+/**
+ * Sends a request and waits for its answer no longer than `timeoutMs`. The request has gone out
+ * either way, and Codex acts on it: only the waiting ends, the way a refusal ends it, so that a
+ * caller with more steps to take is not held by an answer that never comes. An answer that
+ * comes later is dropped. The timer does not keep the process running.
+ *
+ * @param {{ request: (method: string, params: object) => Promise<any> }} client
+ * @param {string} method
+ * @param {object} params
+ * @param {number} timeoutMs
+ * @returns {Promise<any>}
+ */
+export function requestWithin(client, method, params, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Codex did not answer ${method} within ${timeoutMs} ms.`)), timeoutMs);
+    timer.unref?.();
+    const settle = (finish) => (value) => {
+      clearTimeout(timer);
+      finish(value);
+    };
+    // The request can also throw before it is sent, as one on a closed connection does.
+    Promise.resolve()
+      .then(() => client.request(method, params))
+      .then(settle(resolve), settle(reject));
+  });
+}
+
 function buildJsonRpcError(code, message, data) {
   return data === undefined ? { code, message } : { code, message, data };
 }
