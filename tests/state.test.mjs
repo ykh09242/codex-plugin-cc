@@ -347,29 +347,45 @@ test("a state file that is not valid JSON is set aside, and the jobs' files stay
   assert.equal(fs.readFileSync(path.join(path.dirname(stateFile), setAside[0]), "utf8"), "{ not json");
 });
 
-test("a rename that is refused is tried again only as often as the caller allows", (t) => {
+test("a rename that is refused is tried again only for as long as the caller allows", (t) => {
   const workspace = makeTempDir();
   const file = path.join(workspace, "record.json");
+  // A clock of the test's own, which every refused rename moves on by 20 ms: what the pauses
+  // between the tries really take on this machine then makes no difference to the count.
+  let clock = 1_000_000;
+  t.mock.method(Date, "now", () => clock);
   let renames = 0;
   t.mock.method(fs, "renameSync", () => {
     renames += 1;
+    clock += 20;
     throw Object.assign(new Error("the file is held"), { code: "EPERM" });
   });
+  const triesUntil = (retryUntil, write = (options) => writeFileAtomic(file, "{}", options)) => {
+    renames = 0;
+    assert.throws(() => write(retryUntil === undefined ? undefined : { retryUntil }), /the file is held/);
+    return renames;
+  };
 
-  // A session's end asks for no second try once one of its records could not be written: every
-  // try waits longer than the one before, and its hook has a second and a half for everything.
-  assert.throws(() => writeFileAtomic(file, "{}", { retries: 0 }), /the file is held/);
-  assert.equal(renames, 1);
+  // A session's end gives all its records together the wait of one: its hook has a second and
+  // a half for everything. A record that comes when that time is used up is tried once.
+  assert.equal(triesUntil(clock), 1);
+  assert.equal(triesUntil(0), 1);
+  // With time left, another try follows as long as the pause before it still ends in time. The
+  // pauses are 15, 30, 45, 60 and 75 ms, and here the tries come 20, 40 and 60 ms after the
+  // start: the first pause would end 35 ms in, and the third 105 ms in.
+  assert.equal(triesUntil(clock + 34), 1);
+  assert.equal(triesUntil(clock + 35), 2);
+  assert.equal(triesUntil(clock + 100), 3);
+  // Without a limit of the caller's, and with a generous one, it is five tries after the first.
+  assert.equal(triesUntil(undefined), 6);
+  assert.equal(triesUntil(clock + 60_000), 6);
+  // A job's record takes the same limit.
+  assert.equal(
+    triesUntil(clock, (options) => writeJobFile(workspace, "job-held", { id: "job-held" }, options)),
+    1
+  );
 
-  renames = 0;
-  assert.throws(() => writeFileAtomic(file, "{}", { retries: 2 }), /the file is held/);
-  assert.equal(renames, 3);
-
-  renames = 0;
-  assert.throws(() => writeJobFile(workspace, "job-held", { id: "job-held" }, { retries: 0 }), /the file is held/);
-  assert.equal(renames, 1);
-
-  // Whatever the count, the temp file of a write that failed does not stay.
+  // However often it was tried, the temp file of a write that failed does not stay.
   assert.deepEqual(fs.readdirSync(workspace), []);
   assert.deepEqual(fs.readdirSync(path.dirname(resolveJobFile(workspace, "job-held"))), []);
 });

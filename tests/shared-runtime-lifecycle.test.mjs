@@ -10,6 +10,7 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import {
   PLUGIN_ROOT,
+  ROOT,
   SCRIPT,
   SESSION_HOOK,
   initTaskRepo,
@@ -22,6 +23,7 @@ import { sendBrokerShutdown, waitForBrokerEndpoint } from "../plugins/codex/scri
 import { isProcessAlive, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 
 const BROKER_LIFECYCLE = path.join(PLUGIN_ROOT, "scripts", "lib", "broker-lifecycle.mjs");
+const HOLD_FILES = path.join(ROOT, "tests", "hold-files.mjs");
 
 function runAsync(command, args, options) {
   return new Promise((resolve) => {
@@ -172,10 +174,16 @@ test("a session's end does not wait on a runtime that takes the connection but n
 });
 
 // Runs the session-end hook without blocking this process, which plays the runtime in the tests below.
-function endSessionAsync(repo, env, sessionId) {
+// `heldFiles` names files that another program holds for a moment while the hook writes them, and
+// how many tries each is refused: see hold-files.mjs.
+function endSessionAsync(repo, env, sessionId, { heldFiles = null } = {}) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const child = spawn(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, windowsHide: true });
+    const child = spawn(process.execPath, [...(heldFiles ? ["--import", pathToFileURL(HOLD_FILES).href] : []), SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env: heldFiles ? { ...env, CODEX_TEST_HELD_FILES: JSON.stringify(heldFiles) } : env,
+      windowsHide: true
+    });
     let stderr = "";
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
@@ -467,6 +475,36 @@ testWithinBudget("a session's end with several records it cannot write still sto
   }
   withinBudget(ended);
 
+  for (const job of readJobs()) {
+    assert.equal(job.status, "cancelled");
+  }
+  for (const worker of workers) {
+    await waitFor(() => hasExited(worker), { timeoutMs: 10000 });
+  }
+  await waitFor(() => hasExited(runtime), { timeoutMs: 10000 });
+  assert.equal(fs.existsSync(brokerFile), false);
+});
+
+testWithinBudget("a session's end gives records that are held for a while the wait of one between them", async (t, withinBudget) => {
+  const workers = [];
+  const { repo, env, runtime, brokerFile, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
+    for (let index = 0; index < 5; index += 1) {
+      workers.push(sleeper());
+    }
+    return workers.map((worker, index) => ({ id: `task-own-${index}`, sessionId: "sess-a", pid: worker.pid }));
+  });
+  // A virus scanner or a sync tool has each record open for a moment: the write is refused five
+  // times and goes through on the sixth try, about a quarter of a second later. Such a record
+  // is no failure, so each of the five was waited for in full, and the hook was still writing
+  // records when its time was up.
+  const heldFiles = Object.fromEntries(workers.map((_, index) => [`task-own-${index}.json`, 5]));
+
+  const ended = await endSessionAsync(repo, env, "sess-a", { heldFiles });
+  withinBudget(ended);
+  // The wait of one write does not see five such records written. Those it did not reach are
+  // reported like any record that could not be written, and the list has what became of every job.
+  assert.equal(ended.status, 1, ended.stderr);
+  assert.match(ended.stderr, /^\[codex\] Stopped this session's Codex jobs, but could not write the record of task-own-/m);
   for (const job of readJobs()) {
     assert.equal(job.status, "cancelled");
   }

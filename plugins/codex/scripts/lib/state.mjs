@@ -42,10 +42,12 @@ function sleepSync(ms) {
 /**
  * Writes through a temp file and a rename, so a reader never sees a half-written file. Several
  * companion processes (background workers, status, hooks) read these files while others write.
- * `retries` is how often a rename that Windows refused is tried again, after a longer pause each
- * time: all of them together take about a quarter of a second.
+ * A rename that Windows refused is tried again, after a longer pause each time: all the tries
+ * together take about a quarter of a second. `retryUntil` is a time after which the caller has
+ * none left for that: no pause is begun that would end later, so a caller with several files
+ * to write can give them one such wait between them.
  */
-export function writeFileAtomic(filePath, content, { retries = RENAME_RETRIES } = {}) {
+export function writeFileAtomic(filePath, content, { retryUntil = Infinity } = {}) {
   const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tempPath, content, "utf8");
   for (let attempt = 0; ; attempt += 1) {
@@ -55,11 +57,12 @@ export function writeFileAtomic(filePath, content, { retries = RENAME_RETRIES } 
     } catch (error) {
       // Windows refuses to replace a file another process has open; that clears quickly.
       const retryable = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY";
-      if (!retryable || attempt >= retries) {
+      const pauseMs = LOCK_RETRY_MS * (attempt + 1);
+      if (!retryable || attempt >= RENAME_RETRIES || Date.now() + pauseMs > retryUntil) {
         fs.rmSync(tempPath, { force: true });
         throw error;
       }
-      sleepSync(LOCK_RETRY_MS * (attempt + 1));
+      sleepSync(pauseMs);
     }
   }
 }

@@ -136,6 +136,8 @@ async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
 }
 
 const SESSION_ENDED_MESSAGE = "Stopped when the Claude Code session ended.";
+// How long the session's job records together are waited for while another program holds them.
+const RECORD_RETRY_ALLOWANCE_MS = 250;
 // The same words /codex:cancel puts into the log of such a job.
 const WORKER_NOT_SIGNALLED_MESSAGE = "The job's worker runs in another process namespace and was not signalled.";
 
@@ -188,13 +190,16 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
   const notSignalled = [];
   const unwritten = [];
   // A record that cannot be written (another program holds the file, the disk is full) does not
-  // undo the rest: the list still says what became of every job. The first such record has had
-  // the wait that every write gives a file another program holds, about a quarter of a second.
-  // No later one gets it: this hook's time is short, and with a few of them it was up before
-  // the runtime was reached.
+  // undo the rest: the list still says what became of every job. A write waits for a file that
+  // another program holds, about a quarter of a second at the most. Here the records have that
+  // wait between them, counted from the first one that is written: this hook's time is short,
+  // and with each of a few records waited for in full, whether it was written in the end or
+  // not, the time was up before the runtime was reached.
+  let retryUntil = null;
   const writeRecord = (jobId, payload) => {
+    retryUntil ??= Date.now() + RECORD_RETRY_ALLOWANCE_MS;
     try {
-      writeJobFile(workspaceRoot, jobId, payload, unwritten.length > 0 ? { retries: 0 } : {});
+      writeJobFile(workspaceRoot, jobId, payload, { retryUntil });
     } catch (error) {
       unwritten.push(`${jobId} (${error instanceof Error ? error.message : String(error)})`);
     }
