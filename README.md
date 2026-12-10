@@ -159,6 +159,8 @@ Use it when you want Codex to:
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 >
 > In an interactive Claude Code session (terminal, desktop app, VS Code) the rescue subagent runs in the background whatever you pass: Claude says that Codex is working and shows the result when it arrives, so `--wait` does not hold the conversation there. `--wait` takes effect where Claude can wait for a subagent: `claude -p`, the Agent SDK, or a session started with `CLAUDE_CODE_FORK_SUBAGENT=0` or `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+>
+> In an unattended run (`claude -p`, the Agent SDK, CI, a cloud session) Claude Code v2.1.285 and later stops a command it has moved to the background 30 minutes after the move, or 10 minutes after it when `claude -p` got its prompt as text. Versions 2.1.285 to 2.1.287 did so in every session. A Codex task that needs longer ends there, and the rescue result says that Claude Code stopped it. For a longer task, set `BASH_DEFAULT_TIMEOUT_MS` to more than the task may take, in milliseconds: above `1800000` (`600000` in the text-prompt case) it replaces that limit, and above `7200000` it also raises Claude Code's two-hour ceiling.
 
 It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget`, `--speed`, `--plan`, `--keep-processes`, `--image`, `--permissions`, `--output-schema` and `--reasoning-summary`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 

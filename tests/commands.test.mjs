@@ -317,6 +317,14 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
   // its notice can suggest starting the command again: that would run Codex's work a second time.
   assert.match(agent, /do not start `task` again, whatever a later notice suggests/);
   assert.match(agent, /it says so when Claude Code stopped the command before Codex finished: pass that on, and do not start `task` again/);
+  // The README says where that limit applies, what the user then sees, and what raises the limit.
+  const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    readme,
+    /In an unattended run \(`claude -p`, the Agent SDK, CI, a cloud session\) Claude Code v2\.1\.285 and later stops a command it has moved to the background 30 minutes after the move/
+  );
+  assert.match(readme, /A Codex task that needs longer ends there, and the rescue result says that Claude Code stopped it/);
+  assert.match(readme, /set `BASH_DEFAULT_TIMEOUT_MS` to more than the task may take, in milliseconds/);
   // An answer too long to show comes back as a preview and a file that still has the progress lines.
   assert.match(agent, /print that file once with `command-output "<saved file>"` and return what it prints/);
   assert.match(agent, /return the preview Claude Code shows, followed by one line saying that `\/codex:result` shows the whole answer/);
