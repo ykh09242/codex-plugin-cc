@@ -447,14 +447,26 @@ test("a worker in another process namespace is not looked up by its number", () 
   assert.equal(readPidNamespace(unreadable), null);
   assert.equal(readPidNamespace({ ...elsewhere({}), platform: "darwin" }), null);
 
-  // So its job goes by the number and the clock, as one that recorded nothing does. It is not
-  // taken for lost over a process that has its worker's number in this namespace.
+  // So its job goes by the clock alone. The number is not asked about: a process that has it
+  // here is not the worker, and nobody having it here does not mean that the worker is gone.
   const job = { pid: 4242, startedAt: "2026-12-09T11:30:00.000Z", worker: recorded };
-  const running = { isAlive: (pid) => pid === 4242, now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 3600 };
-  const fromElsewhere = (identity, pid) => matchesProcessIdentity(identity, pid, elsewhere({ 4242: { startTicks: "9900000" } }));
-  assert.equal(isJobWorkerAlive(job, { ...running, matches: fromElsewhere }), true);
-  assert.equal(isJobWorkerAlive({ ...job, startedAt: "2026-12-09T09:00:00.000Z" }, { ...running, matches: fromElsewhere }), false);
-  assert.equal(isJobWorkerAlive({ ...job, pid: 4243 }, { ...running, matches: fromElsewhere }), false);
+  const notAsked = () => assert.fail("a worker in another namespace was looked up by its number");
+  const clock = { now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 3600 };
+  const fromElsewhere = {
+    ...clock,
+    isAlive: notAsked,
+    matches: notAsked,
+    isElsewhere: (identity) => isWorkerInAnotherNamespace(identity, elsewhere({}))
+  };
+  assert.equal(isJobWorkerAlive(job, fromElsewhere), true);
+  // From before the system last started, it is gone wherever it ran.
+  assert.equal(isJobWorkerAlive({ ...job, startedAt: "2026-12-09T09:00:00.000Z" }, fromElsewhere), false);
+  assert.equal(isJobWorkerAlive({ ...job, pid: null }, fromElsewhere), false);
+  // Read in the worker's own namespace, the number decides as ever.
+  const fromHere = { ...clock, isElsewhere: (identity) => isWorkerInAnotherNamespace(identity, here({})) };
+  assert.equal(isJobWorkerAlive(job, { ...fromHere, isAlive: () => false, matches: notAsked }), false);
+  assert.equal(isJobWorkerAlive(job, { ...fromHere, isAlive: () => true, matches: () => true }), true);
+  assert.equal(isJobWorkerAlive(job, { ...fromHere, isAlive: () => true, matches: () => false }), false);
 });
 
 test("stopping a job's worker signals that worker and no other process", () => {
@@ -479,7 +491,8 @@ test("stopping a job's worker signals that worker and no other process", () => {
   // the turn first), and another process has its number: that process is left alone.
   assert.deepEqual(terminateJobWorker(job, { ...runs, isWorkerAlive: () => false }), notSignalled);
   // A worker in another process namespace: its number is another process's here, in use or not.
-  assert.deepEqual(terminateJobWorker(job, { ...runs, isElsewhere: () => true }), notSignalled);
+  // The answer says so: the caller has then stopped nothing, and cannot tell what still runs.
+  assert.deepEqual(terminateJobWorker(job, { ...runs, isElsewhere: () => true }), { ...notSignalled, elsewhere: true });
   assert.deepEqual(terminateJobWorker(null, { terminate }), notSignalled);
   assert.equal(signalled.length, 2);
 

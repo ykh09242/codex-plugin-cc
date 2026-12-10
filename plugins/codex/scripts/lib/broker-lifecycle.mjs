@@ -7,7 +7,7 @@ import process from "node:process";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { isJobWorkerAlive, isProcessAlive } from "./process.mjs";
+import { isJobWorkerAlive, isProcessAlive, isWorkerInAnotherNamespace } from "./process.mjs";
 import { loadState, resolveStateDir, resolveStateFile } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
@@ -464,7 +464,8 @@ function readRuntimeUse(cwd) {
   const keptThreads = new Set();
   for (const job of jobs) {
     if (job?.status === "queued" || job?.status === "running") {
-      if (job.pid !== process.pid && isJobWorkerAlive(job)) {
+      // This process's own number is its own only within its process namespace.
+      if ((job.pid !== process.pid || isWorkerInAnotherNamespace(job.worker)) && isJobWorkerAlive(job)) {
         return { busy: true, keptThreads: [] };
       }
       continue;

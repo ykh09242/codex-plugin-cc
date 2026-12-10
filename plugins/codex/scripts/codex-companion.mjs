@@ -2068,9 +2068,14 @@ async function handleCancel(argv) {
     interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
   // Only the worker is stopped. It often ends with its turn, while the interrupt above was on
   // its way, and its process id can be another process's by now.
-  if (terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime }).attempted) {
+  const workerStop = terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
+  if (workerStop.attempted) {
     await waitForProcessExit(job.pid);
   }
+  // A worker in another process namespace was not signalled. The job is cancelled all the same:
+  // nothing else clears the record of such a job once its worker is gone. The report says what
+  // was not done. With its turn interrupted the worker ends by itself; otherwise it may still run.
+  const workerNotSignalled = Boolean(workerStop.elsewhere);
 
   // The job may have finished while the interrupt was on its way: its worker then recorded the
   // result, which a cancel must not write over. Decide under the state lock, from what is stored
@@ -2164,15 +2169,24 @@ async function handleCancel(argv) {
     turnInterruptAttempted: interrupt.attempted,
     turnInterrupted: interrupt.interrupted,
     backgroundStopped: Boolean(interrupt.backgroundStopped),
-    ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {})
+    ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {}),
+    ...(workerNotSignalled ? { workerSignalled: false } : {})
   };
   if (interrupt.backgroundStopped) {
     appendLogLine(job.logFile, "Stopped the background processes the job started.");
   }
+  if (workerNotSignalled) {
+    appendLogLine(job.logFile, "The job's worker runs in another process namespace and was not signalled.");
+  }
 
   outputCommandResult(
     payload,
-    renderCancelReport(nextJob, { backgroundStopped: Boolean(interrupt.backgroundStopped), droppedFollowUps }),
+    renderCancelReport(nextJob, {
+      backgroundStopped: Boolean(interrupt.backgroundStopped),
+      droppedFollowUps,
+      workerNotSignalled,
+      turnInterrupted: interrupt.interrupted
+    }),
     options.json
   );
 }

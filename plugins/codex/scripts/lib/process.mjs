@@ -205,8 +205,8 @@ export function readProcessBirth(pid, { platform = process.platform, readFile = 
 /**
  * The process namespace this process runs in, the way Linux names it (`pid:[4026531836]`), or
  * null where there is none to read. A process id is a number within its namespace. A container
- * has a namespace of its own, and so has each command Claude Code runs on Linux while it scrubs
- * the commands' environment (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).
+ * has a namespace of its own, and on Linux Claude Code runs its Bash commands in an isolated one
+ * while it scrubs their environment (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).
  *
  * @param {{ platform?: string, readLink?: (link: string) => string }} [options]
  * @returns {string | null}
@@ -361,18 +361,28 @@ export async function releaseWorkerIdentity(identity) {
  * system last did. Without the second check a job whose worker is gone stays "running" for as
  * long as some other process has its number, and stopping the job stops that process.
  *
- * A worker in another process namespace cannot be looked up (see isWorkerInAnotherNamespace),
- * so its job goes by the number and the clock as well. Whoever signals a worker asks
- * terminateJobWorker, which leaves such a number alone.
+ * The number of a worker in another process namespace (see isWorkerInAnotherNamespace) is not
+ * asked about at all. Here it is some other process's or nobody's, and neither says anything
+ * about that worker: taken for the worker's, a free number had a running job recorded as lost.
+ * Such a job goes by the clock alone, so one whose worker is gone counts as running until the
+ * system restarts. Whoever signals a worker asks terminateJobWorker, which leaves such a
+ * number alone.
  *
  * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null, worker?: { pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null } | null | undefined} job
- * @param {{ isAlive?: (pid: number) => boolean, now?: number, uptimeSeconds?: number, matches?: (identity: { pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null | undefined, pid: number | null | undefined) => boolean | null }} [options]
+ * @param {{ isAlive?: (pid: number) => boolean, now?: number, uptimeSeconds?: number, matches?: (identity: { pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null | undefined, pid: number | null | undefined) => boolean | null, isElsewhere?: (identity: { pidNamespace?: string } | null | undefined) => boolean }} [options]
  */
-export function isJobWorkerAlive(job, { isAlive = isProcessAlive, now, uptimeSeconds, matches = matchesProcessIdentity } = {}) {
+export function isJobWorkerAlive(
+  job,
+  { isAlive = isProcessAlive, now, uptimeSeconds, matches = matchesProcessIdentity, isElsewhere = isWorkerInAnotherNamespace } = {}
+) {
+  const startedSinceBoot = () => !startedBeforeLastBoot(job?.startedAt ?? job?.createdAt, { now, uptimeSeconds });
+  if (isElsewhere(job?.worker)) {
+    return Number.isInteger(job?.pid) && job.pid > 0 && startedSinceBoot();
+  }
   if (!isAlive(job?.pid)) {
     return false;
   }
-  return matches(job?.worker, job?.pid) ?? !startedBeforeLastBoot(job?.startedAt ?? job?.createdAt, { now, uptimeSeconds });
+  return matches(job?.worker, job?.pid) ?? startedSinceBoot();
 }
 
 /**
@@ -381,16 +391,22 @@ export function isJobWorkerAlive(job, { isAlive = isProcessAlive, now, uptimeSec
  * first waited for Codex to interrupt the turn, can find the worker gone and its number handed
  * to another process. And the number of a worker in another process namespace is another
  * process's here to begin with. Returns what terminateProcessTree returns, with
- * `attempted: false` where nothing was signalled.
+ * `attempted: false` where nothing was signalled, and with `elsewhere: true` where that was
+ * because the worker runs in another process namespace: nothing is known here of whether it
+ * still runs, and the caller has to say that it was not stopped.
  *
  * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null, worker?: { pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null } | null | undefined} job
  * @param {{ tree?: boolean, isElsewhere?: (identity: { pidNamespace?: string } | null | undefined) => boolean, isWorkerAlive?: (job: object | null | undefined) => boolean, terminate?: (pid: number, options: { tree: boolean }) => { attempted: boolean, delivered: boolean, method: string | null } }} [options]
+ * @returns {{ attempted: boolean, delivered: boolean, method: string | null, elsewhere?: boolean }}
  */
 export function terminateJobWorker(
   job,
   { tree = true, isElsewhere = isWorkerInAnotherNamespace, isWorkerAlive = isJobWorkerAlive, terminate = terminateProcessTree } = {}
 ) {
-  if (isElsewhere(job?.worker) || !isWorkerAlive(job)) {
+  if (isElsewhere(job?.worker)) {
+    return { attempted: false, delivered: false, method: null, elsewhere: true };
+  }
+  if (!isWorkerAlive(job)) {
     return { attempted: false, delivered: false, method: null };
   }
   return terminate(job.pid, { tree });

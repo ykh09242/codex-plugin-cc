@@ -8,12 +8,14 @@ import { spawn } from "node:child_process";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { readPidNamespace } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 import {
   SCRIPT,
   STOP_HOOK,
   SESSION_HOOK,
   WORKERS_ARE_TOLD_APART,
+  deadPid,
   startStandInWorker,
   waitFor,
   workerThatIsGone
@@ -1309,6 +1311,105 @@ test("a job from before the system last started is recorded as lost, and whateve
   assert.equal(job.status, "failed");
   assert.match(job.errorMessage, /exited before the job recorded a result/);
 });
+
+// The process namespace the tests run in. Only Linux tells, so only there can a job's worker
+// have recorded another one than the command that looks at the job.
+const OWN_PID_NAMESPACE = readPidNamespace();
+
+test(
+  "a worker in another process namespace is neither looked up nor signalled by its number, and a cancel and the session's end say so",
+  { skip: OWN_PID_NAMESPACE === null && "this system does not tell a process which process namespace it runs in" },
+  async (t) => {
+    const repo = makeTempDir();
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+    run("git", ["add", "README.md"], { cwd: repo });
+    run("git", ["commit", "-m", "init"], { cwd: repo });
+
+    const stateDir = resolveStateDir(repo);
+    const jobsDir = path.join(stateDir, "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    // The workers of these jobs run where process ids are counted separately: in a container,
+    // or in the namespace Claude Code gives its commands while it scrubs their environment.
+    // Here the number of two of them is some other program's, and nobody has the third's.
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    t.after(() => bystander.kill("SIGKILL"));
+    const otherNamespace = "pid:[1]";
+    assert.notEqual(OWN_PID_NAMESPACE, otherNamespace);
+    const startedAt = new Date().toISOString();
+    const logOf = (id) => path.join(jobsDir, `${id}.log`);
+    const elsewhere = (id, pid) => ({
+      id,
+      status: "running",
+      title: "Codex Task",
+      jobClass: "task",
+      sessionId: "sess-current",
+      pid,
+      worker: { bootId: "boot", startTicks: "1", pidNamespace: otherNamespace },
+      logFile: logOf(id),
+      createdAt: startedAt,
+      startedAt,
+      updatedAt: startedAt
+    });
+    const jobs = [
+      elsewhere("task-number-taken", bystander.pid),
+      elsewhere("task-number-free", deadPid()),
+      elsewhere("task-cancelled", bystander.pid)
+    ];
+    for (const job of jobs) {
+      fs.writeFileSync(logOf(job.id), "", "utf8");
+    }
+    fs.writeFileSync(path.join(stateDir, "state.json"), `${JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs }, null, 2)}\n`, "utf8");
+    const env = { ...process.env, CODEX_COMPANION_SESSION_ID: "sess-current" };
+    const stillRuns = () => bystander.exitCode === null && bystander.signalCode === null;
+    const notSignalled = /The job's worker runs in another process namespace and was not signalled\./;
+
+    // Nobody having the number here does not make a lost job of it: its worker may well run.
+    const listed = run("node", [SCRIPT, "status", "--json"], { cwd: repo, env });
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(
+      JSON.parse(listed.stdout)
+        .running.map((job) => job.id)
+        .sort(),
+      ["task-cancelled", "task-number-free", "task-number-taken"]
+    );
+
+    // A cancel records the job as cancelled, and says that it signalled nothing.
+    const cancelled = run("node", [SCRIPT, "cancel", "task-cancelled"], { cwd: repo, env });
+    assert.equal(cancelled.status, 0, cancelled.stderr);
+    assert.match(cancelled.stdout, /^Cancelled task-cancelled\.$/m);
+    assert.match(
+      cancelled.stdout,
+      /^- Its worker runs in another process namespace and was not signalled from here, and Codex did not confirm that its turn was interrupted/m
+    );
+    assert.match(fs.readFileSync(logOf("task-cancelled"), "utf8"), notSignalled);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(stillRuns(), "the cancel stopped a process that is not the job's worker");
+
+    // So does the session's end: in each job's log, and on its own stderr.
+    const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "sess-current", cwd: repo })
+    });
+    assert.equal(ended.status, 0, ended.stderr);
+    assert.match(
+      ended.stderr,
+      /Recorded (task-number-taken, task-number-free|task-number-free, task-number-taken) as stopped with the session without a signal to their workers, which run in another process namespace than this hook\./
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(stillRuns(), "the session's end stopped a process that is not the job's worker");
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+    for (const id of ["task-number-taken", "task-number-free"]) {
+      const job = state.jobs.find((candidate) => candidate.id === id);
+      assert.equal(job.status, "cancelled", id);
+      assert.equal(job.errorMessage, "Stopped when the Claude Code session ended.", id);
+      const log = fs.readFileSync(logOf(id), "utf8");
+      assert.match(log, /Stopped when the Claude Code session ended\./, id);
+      assert.match(log, notSignalled, id);
+    }
+  }
+);
 
 test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {
   const repo = makeTempDir();

@@ -136,6 +136,8 @@ async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
 }
 
 const SESSION_ENDED_MESSAGE = "Stopped when the Claude Code session ended.";
+// The same words /codex:cancel puts into the log of such a job.
+const WORKER_NOT_SIGNALLED_MESSAGE = "The job's worker runs in another process namespace and was not signalled.";
 
 function readStoredJob(workspaceRoot, jobId) {
   try {
@@ -183,6 +185,7 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
   }
 
   const stoppedLogs = [];
+  const notSignalled = [];
   const unwritten = [];
   // A record that cannot be written (another program holds the file, the disk is full) does not
   // undo the rest: the list still says what became of every job. The first such record has had
@@ -199,8 +202,12 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
   updateState(workspaceRoot, (state) => {
     const ending = state.jobs.filter(endsWithSession);
     // A worker in another process namespace is not signalled: its number is another process's
-    // here. Its job ends with the session like the others, and its turn is stopped in the runtime.
-    const workerPids = ending.filter((job) => isActiveJob(job) && !isWorkerInAnotherNamespace(job.worker)).map((job) => job.pid);
+    // here. Its job is recorded as stopped with the session like the others. What Codex runs
+    // for it in the shared runtime is stopped there, with that runtime or through
+    // stopJobsInSharedRuntime. In a runtime of its own nothing reaches it from here, and a
+    // worker that still runs goes on until its turn ends: the note below is what says so.
+    const elsewhere = new Set(ending.filter((job) => isActiveJob(job) && isWorkerInAnotherNamespace(job.worker)).map((job) => job.id));
+    const workerPids = ending.filter((job) => isActiveJob(job) && !elsewhere.has(job.id)).map((job) => job.pid);
     const stopStartedAt = Date.now();
     // All of them at once: see terminateProcessTrees. On Windows a tree kill also ends the shared
     // runtime when one of these workers started it; another session's jobs still run there.
@@ -247,21 +254,34 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
         }
         continue;
       }
+      if (elsewhere.has(job.id)) {
+        notSignalled.push(job.id);
+      }
       const patch = { ...kept, status: "cancelled", phase: "cancelled", pid: null, completedAt: timestamp, errorMessage: SESSION_ENDED_MESSAGE };
       Object.assign(job, patch, { updatedAt: timestamp });
       // What the worker recorded of the run stays (its output so far, the files it changed); the
       // text it rendered for a failed run does not.
       const { rendered: _rendered, ...recorded } = stored ?? job;
       writeRecord(job.id, { ...recorded, ...patch, cancelledAt: timestamp });
-      stoppedLogs.push(job.logFile ?? stored?.logFile ?? null);
+      stoppedLogs.push({ logFile: job.logFile ?? stored?.logFile ?? null, workerLeft: elsewhere.has(job.id) });
     }
   });
-  for (const logFile of stoppedLogs) {
+  for (const { logFile, workerLeft } of stoppedLogs) {
     try {
       appendLogLine(logFile, SESSION_ENDED_MESSAGE);
+      if (workerLeft) {
+        appendLogLine(logFile, WORKER_NOT_SIGNALLED_MESSAGE);
+      }
     } catch {
       // The log is for a reader; the record above is what the commands go by.
     }
+  }
+  if (notSignalled.length > 0) {
+    // No failure of this hook, which had no way to do it. Said here and in each job's log,
+    // because the record alone reads as if the worker had been stopped.
+    process.stderr.write(
+      `[codex] Recorded ${notSignalled.join(", ")} as stopped with the session without a signal to ${notSignalled.length === 1 ? "its worker, which runs" : "their workers, which run"} in another process namespace than this hook. A worker that still runs there ends with its Codex turn.\n`
+    );
   }
   if (unwritten.length > 0) {
     reportFailure(`Stopped this session's Codex jobs, but could not write the record of ${unwritten.join(", ")}.`);

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
+import { renderCancelReport, renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
 
 test("renderReviewResult degrades gracefully when JSON is missing required review fields", () => {
   const output = renderReviewResult(
@@ -56,4 +56,20 @@ test("renderStoredJobResult prefers rendered output for structured review jobs",
   assert.doesNotMatch(output, /^\{/);
   assert.match(output, /Codex session ID: thr_123/);
   assert.match(output, /Resume in Codex: codex resume thr_123/);
+});
+
+test("a cancel says when it could not signal the job's worker", () => {
+  const job = { id: "task-1", status: "cancelled", title: "Codex Task" };
+  // The usual case: the worker was stopped, and nothing is said of it.
+  assert.doesNotMatch(renderCancelReport(job, {}), /worker/);
+  // A worker in another process namespace is left alone. With its turn interrupted it ends by
+  // itself; without that, the record says cancelled while the worker may still run.
+  assert.match(
+    renderCancelReport(job, { workerNotSignalled: true, turnInterrupted: true }),
+    /^Cancelled task-1\.$[\s\S]*^- Its worker runs in another process namespace and was not signalled from here: it ends with its turn, which Codex has interrupted\.$/m
+  );
+  assert.match(
+    renderCancelReport(job, { workerNotSignalled: true, turnInterrupted: false }),
+    /^- Its worker runs in another process namespace and was not signalled from here, and Codex did not confirm that its turn was interrupted: a worker that still runs goes on until its turn ends\.$/m
+  );
 });

@@ -1157,6 +1157,14 @@ export function renderCancelReport(job, options = {}) {
   if (options.backgroundStopped) {
     lines.push("- Stopped the commands it started in the background.");
   }
+  if (options.workerNotSignalled) {
+    // Its process id is a number of that namespace: here it is another process's, or nobody's.
+    lines.push(
+      options.turnInterrupted
+        ? "- Its worker runs in another process namespace and was not signalled from here: it ends with its turn, which Codex has interrupted."
+        : "- Its worker runs in another process namespace and was not signalled from here, and Codex did not confirm that its turn was interrupted: a worker that still runs goes on until its turn ends."
+    );
+  }
   const dropped = options.droppedFollowUps ?? [];
   if (dropped.length > 0) {
     // Left queued, Codex would start them on its own the next time the thread is resumed.
