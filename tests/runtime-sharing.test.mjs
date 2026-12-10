@@ -179,7 +179,7 @@ test("a turn whose client went away while it ran is stopped, and what was queued
   try {
     const owner = await openClient(broker.endpoint);
     const threadId = await owner.startThread(broker.repo);
-    const started = await owner.request("turn/start", { threadId, input: text("long work") });
+    const started = await owner.request("turn/start", { threadId, input: text("start the dev server, then long work") });
     assert.ok(started.result?.turn?.id, JSON.stringify(started));
     // A message for after the turn, as /codex:steer --queue adds one.
     const other = await openClient(broker.endpoint);
@@ -195,6 +195,10 @@ test("a turn whose client went away while it ran is stopped, and what was queued
     assert.deepEqual(stopped.interrupts, [{ threadId, turnId: started.result.turn.id }]);
     // Left queued, the message would start a turn of its own when the thread is resumed.
     assert.deepEqual(stopped.queueDeletes, [queued.result.queuedSubmission.id]);
+    // The dev server the turn left running goes with it, as it does with /codex:cancel: the job is
+    // recorded as lost, so no later command and no session's end would stop it in this runtime.
+    await waitFor(() => (readFakeState(broker.binDir).backgroundCleaned ?? []).length > 0);
+    assert.deepEqual(readFakeState(broker.binDir).backgroundCleaned, [threadId]);
 
     // The runtime takes the next run, and a client that leaves after its turn has ended stops nothing.
     const next = await openClient(broker.endpoint);
@@ -237,13 +241,15 @@ test("a client that left after a turn whose end Codex never reported has nothing
   try {
     const owner = await openClient(broker.endpoint);
     const threadId = await owner.startThread(broker.repo);
-    const started = await owner.request("turn/start", { threadId, input: text("ask the subagent") });
+    const started = await owner.request("turn/start", { threadId, input: text("ask the subagent to start the dev server") });
     assert.ok(started.result?.turn?.id, JSON.stringify(started));
     // A run takes such a turn as over once Codex confirms that it no longer runs, and leaves while
     // the broker still has its stream. The broker asks Codex too, rather than stop the turn it saw start.
     owner.socket.destroy();
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.deepEqual(readFakeState(broker.binDir).interrupts ?? [], []);
+    // The run settled its background commands itself, and may have kept them (--keep-processes).
+    assert.deepEqual(readFakeState(broker.binDir).backgroundCleaned ?? [], []);
 
     const next = await openClient(broker.endpoint);
     const nextThread = await next.startThread(broker.repo);

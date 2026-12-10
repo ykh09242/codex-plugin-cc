@@ -215,7 +215,8 @@ async function main() {
    * on editing files and using Codex, while its job is taken for lost and /codex:cancel no longer
    * reaches it. So the broker does what /codex:cancel would have: it pauses a goal, which would
    * start the next turn, takes the queued follow-up messages off the thread, which would start
-   * turns of their own when the thread is resumed, and interrupts the turn Codex says is running.
+   * turns of their own when the thread is resumed, interrupts the turn Codex says is running, and
+   * stops the commands that turn left running in the background.
    * It asks Codex rather than remember the turn: Codex does not always report a turn's end (seen
    * after subagent work), so a client can leave in good order while the broker still has its
    * stream, and that turn is over. A Codex that cannot list a thread's turns keeps the turn.
@@ -229,6 +230,12 @@ async function main() {
       const turnId = await readRunningTurnId(threadId);
       if (turnId) {
         await appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+        // What the turn started in the background (a dev server, a watcher) would go on in this
+        // runtime with nothing left to reach it: the job is recorded as lost, which /codex:cancel
+        // refuses and a session's end passes over. Only for a turn that was still running: a run
+        // that ended in good order has dealt with its own, and may have kept them on purpose
+        // (--keep-processes).
+        await appClient.request("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
       }
     }
   }
