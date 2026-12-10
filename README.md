@@ -84,7 +84,7 @@ or open `/plugin` in a session, pick the plugin on the **Installed** tab and cho
 
 If you added the marketplace from a folder on your machine (a checkout of this repository), Claude Code loads the plugin from that folder: pull the checkout and run `/reload-plugins`. `claude plugin update codex@openai-codex` then brings the version Claude Code shows in line with it.
 
-A shared Codex runtime that was already running keeps the scripts it started with. The next command that needs it replaces it with one that runs the new scripts once nothing else counts on it (see [Does the plugin use a separate Codex runtime?](#does-the-plugin-use-a-separate-codex-runtime)). [CHANGELOG.md](plugins/codex/CHANGELOG.md) lists what each release changed.
+A shared Codex runtime that was already running keeps the scripts it started with. The next command that needs it replaces it with one that runs the new scripts once nothing else counts on it (see [Does the plugin use a separate Codex runtime?](#does-the-plugin-use-a-separate-codex-runtime)). A runtime that version 1.5.2 or earlier started cannot make way like that: it stays, with its old scripts, until a session that ends in its repository stops it, or the machine restarts. [CHANGELOG.md](plugins/codex/CHANGELOG.md) lists what each release changed.
 
 ## Usage
 
@@ -484,7 +484,7 @@ When a Claude Code session ends (you exit, run `/clear`, or switch to another se
 
 Claude Code gives a session's `SessionEnd` hooks 1.5 seconds in all, and the plugin's cleanup is sized to finish within that. If Codex jobs or processes are still there after you close Claude Code on a slow or busy machine, give the hooks more time by setting `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` (in milliseconds, for example `5000`) in the environment Claude Code starts in.
 
-That cleanup does not run when Claude Code is killed, and it looks only at the folder the session is in when it ends. For those cases the shared Codex runtime looks after itself: about once a minute it checks whether a Claude Code process that used it is still running. Once none is and nothing has been connected to it for a minute, it stops, with Codex and the commands Codex left running in it. A job that is still running goes on to its end first. This needs Claude Code v2.1.214 or later, which tells the commands it runs its process id in `CLAUDE_PID`; a runtime started without it stays until a session ends in its repository, or the machine restarts.
+That cleanup does not run when Claude Code is killed, and it looks only at the folder the session is in when it ends. For those cases the shared Codex runtime looks after itself: about once a minute it checks whether a Claude Code process that used it is still running. Once none is and nothing has been connected to it for a minute, it stops, with Codex and the commands Codex left running in it. A job that is still running goes on to its end first. The check goes by process id, so where the system has given the id of a Claude Code that is gone to another process by then, which Windows does readily, the runtime stays until that process has ended too. This needs Claude Code v2.1.214 or later, which tells the commands it runs its process id in `CLAUDE_PID`; a runtime started without it stays until a session ends in its repository, or the machine restarts.
 
 ### Will it use the same Codex config I already have?
 
