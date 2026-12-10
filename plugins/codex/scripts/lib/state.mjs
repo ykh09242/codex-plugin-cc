@@ -42,8 +42,10 @@ function sleepSync(ms) {
 /**
  * Writes through a temp file and a rename, so a reader never sees a half-written file. Several
  * companion processes (background workers, status, hooks) read these files while others write.
+ * `retries` is how often a rename that Windows refused is tried again, after a longer pause each
+ * time: all of them together take about a quarter of a second.
  */
-export function writeFileAtomic(filePath, content) {
+export function writeFileAtomic(filePath, content, { retries = RENAME_RETRIES } = {}) {
   const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tempPath, content, "utf8");
   for (let attempt = 0; ; attempt += 1) {
@@ -53,7 +55,7 @@ export function writeFileAtomic(filePath, content) {
     } catch (error) {
       // Windows refuses to replace a file another process has open; that clears quickly.
       const retryable = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY";
-      if (!retryable || attempt >= RENAME_RETRIES) {
+      if (!retryable || attempt >= retries) {
         fs.rmSync(tempPath, { force: true });
         throw error;
       }
@@ -520,10 +522,10 @@ export function updateStopGateSession(cwd, sessionKey, patch) {
   });
 }
 
-export function writeJobFile(cwd, jobId, payload) {
+export function writeJobFile(cwd, jobId, payload, options = {}) {
   ensureStateDir(cwd);
   const jobFile = resolveJobFile(cwd, jobId);
-  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`);
+  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`, options);
   return jobFile;
 }
 

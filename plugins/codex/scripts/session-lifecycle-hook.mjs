@@ -185,10 +185,13 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
   const stoppedLogs = [];
   const unwritten = [];
   // A record that cannot be written (another program holds the file, the disk is full) does not
-  // undo the rest: the list still says what became of every job.
+  // undo the rest: the list still says what became of every job. The first such record has had
+  // the wait that every write gives a file another program holds, about a quarter of a second.
+  // No later one gets it: this hook's time is short, and with a few of them it was up before
+  // the runtime was reached.
   const writeRecord = (jobId, payload) => {
     try {
-      writeJobFile(workspaceRoot, jobId, payload);
+      writeJobFile(workspaceRoot, jobId, payload, unwritten.length > 0 ? { retries: 0 } : {});
     } catch (error) {
       unwritten.push(`${jobId} (${error instanceof Error ? error.message : String(error)})`);
     }

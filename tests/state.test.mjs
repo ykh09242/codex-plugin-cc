@@ -17,6 +17,7 @@ import {
   saveState,
   upsertJob,
   withStateLock,
+  writeFileAtomic,
   writeJobFile
 } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -344,4 +345,31 @@ test("a state file that is not valid JSON is set aside, and the jobs' files stay
   const setAside = fs.readdirSync(path.dirname(stateFile)).filter((name) => name.startsWith("state.json.corrupt"));
   assert.equal(setAside.length, 1);
   assert.equal(fs.readFileSync(path.join(path.dirname(stateFile), setAside[0]), "utf8"), "{ not json");
+});
+
+test("a rename that is refused is tried again only as often as the caller allows", (t) => {
+  const workspace = makeTempDir();
+  const file = path.join(workspace, "record.json");
+  let renames = 0;
+  t.mock.method(fs, "renameSync", () => {
+    renames += 1;
+    throw Object.assign(new Error("the file is held"), { code: "EPERM" });
+  });
+
+  // A session's end asks for no second try once one of its records could not be written: every
+  // try waits longer than the one before, and its hook has a second and a half for everything.
+  assert.throws(() => writeFileAtomic(file, "{}", { retries: 0 }), /the file is held/);
+  assert.equal(renames, 1);
+
+  renames = 0;
+  assert.throws(() => writeFileAtomic(file, "{}", { retries: 2 }), /the file is held/);
+  assert.equal(renames, 3);
+
+  renames = 0;
+  assert.throws(() => writeJobFile(workspace, "job-held", { id: "job-held" }, { retries: 0 }), /the file is held/);
+  assert.equal(renames, 1);
+
+  // Whatever the count, the temp file of a write that failed does not stay.
+  assert.deepEqual(fs.readdirSync(workspace), []);
+  assert.deepEqual(fs.readdirSync(path.dirname(resolveJobFile(workspace, "job-held"))), []);
 });

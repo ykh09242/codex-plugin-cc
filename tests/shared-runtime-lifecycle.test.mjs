@@ -436,3 +436,36 @@ test("a job record that cannot be written does not keep a session's end from sto
   await waitFor(() => hasExited(runtime), { timeoutMs: 10000 });
   assert.equal(fs.existsSync(brokerFile), false);
 });
+
+testWithinBudget("a session's end with several records it cannot write still stops the runtime within its time", async (t, withinBudget) => {
+  const workers = [];
+  const { repo, env, runtime, brokerFile, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
+    for (let index = 0; index < 5; index += 1) {
+      workers.push(sleeper());
+    }
+    return workers.map((worker, index) => ({ id: `task-own-${index}`, sessionId: "sess-a", pid: worker.pid }));
+  });
+  // Windows refuses a write over a folder the way it refuses one over a file that another program
+  // holds, and every write waits that out for about a quarter of a second. Waited out for each of
+  // the five, the hook was still writing records when its time was up, and the runtime stayed for
+  // nobody. Now only the first of them is waited for.
+  for (let index = 0; index < workers.length; index += 1) {
+    fs.mkdirSync(path.join(resolveStateDirFor(repo, env), "jobs", `task-own-${index}.json`));
+  }
+
+  const ended = await endSessionAsync(repo, env, "sess-a");
+  assert.equal(ended.status, 1, ended.stderr);
+  for (let index = 0; index < workers.length; index += 1) {
+    assert.ok(ended.stderr.includes(`task-own-${index} (`), ended.stderr);
+  }
+  withinBudget(ended);
+
+  for (const job of readJobs()) {
+    assert.equal(job.status, "cancelled");
+  }
+  for (const worker of workers) {
+    await waitFor(() => hasExited(worker), { timeoutMs: 10000 });
+  }
+  await waitFor(() => hasExited(runtime), { timeoutMs: 10000 });
+  assert.equal(fs.existsSync(brokerFile), false);
+});
