@@ -7,9 +7,9 @@ import { spawn } from "node:child_process";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, STOP_HOOK, initCommittedRepo, readFakeState } from "./runtime-helpers.mjs";
+import { SCRIPT, STOP_HOOK, WORKERS_ARE_TOLD_APART, initCommittedRepo, readFakeState } from "./runtime-helpers.mjs";
 import { renderCommandOutput } from "../plugins/codex/scripts/lib/command-output.mjs";
-import { runCommand } from "../plugins/codex/scripts/lib/process.mjs";
+import { isJobWorkerAlive, matchesProcessIdentity, runCommand } from "../plugins/codex/scripts/lib/process.mjs";
 import { loadState, resolveJobFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { createProgressReporter, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
@@ -310,3 +310,39 @@ test("result with the id of a job that is still running says so", () => {
   assert.equal(resolveResultJob(workspace, "task-done").job.id, "task-done");
   assert.equal(resolveResultJob(workspace, "").job.id, "task-done");
 });
+
+test(
+  "a running job's record names its worker by more than a process id",
+  { skip: WORKERS_ARE_TOLD_APART ? false : "this system has nothing to tell a worker by" },
+  async () => {
+    const workspace = makeTempDir();
+    const job = { id: "task-named", workspaceRoot: workspace, title: "Codex Task", jobClass: "task" };
+    let during = null;
+    await runTrackedJob(job, async () => {
+      const indexed = loadState(workspace).jobs.find((entry) => entry.id === "task-named");
+      during = {
+        indexed,
+        stored: JSON.parse(fs.readFileSync(resolveJobFile(workspace, "task-named"), "utf8")),
+        // By the clock this job started long before the system did.
+        alive: isJobWorkerAlive({ ...indexed, startedAt: "2020-01-01T00:00:00.000Z" }),
+        // Another process with the worker's record is not the worker.
+        bystander: isJobWorkerAlive({ ...indexed, pid: process.ppid })
+      };
+      return { exitStatus: 0, threadId: "thr_1", turnId: "turn_1", payload: { rawOutput: "ok" }, rendered: "ok\n", summary: "ok" };
+    });
+
+    // The list and the job's own file both say which process runs the job.
+    assert.equal(during.indexed.status, "running");
+    assert.equal(during.indexed.pid, process.pid);
+    assert.ok(during.indexed.worker, "the record names no worker");
+    assert.deepEqual(during.stored.worker, during.indexed.worker);
+    assert.equal(during.alive, true);
+    assert.equal(during.bystander, false);
+
+    assert.equal(loadState(workspace).jobs.find((entry) => entry.id === "task-named").status, "completed");
+    if (process.platform === "win32") {
+      // The job is over: this process is no longer that job's worker.
+      assert.equal(matchesProcessIdentity(during.indexed.worker, process.pid), false);
+    }
+  }
+);

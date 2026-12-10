@@ -57,7 +57,7 @@ function describeLostJob(job) {
  */
 export function reconcileStaleJobs(workspaceRoot, options = {}) {
   const jobs = listJobs(workspaceRoot);
-  // A job that started before the system last did is lost too, whatever process has its number now.
+  // A job whose worker is gone is lost, whatever process has its number now (see isJobWorkerAlive).
   const lost = jobs.filter(
     (job) => isActiveStatus(job.status) && Number.isInteger(job.pid) && job.pid > 0 && job.pid !== process.pid && !isJobWorkerAlive(job, options)
   );

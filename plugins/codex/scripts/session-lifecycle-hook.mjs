@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { isJobWorkerAlive, isProcessAlive, startedBeforeLastBoot, terminateProcessTree, terminateProcessTrees } from "./lib/process.mjs";
+import { isJobWorkerAlive, isProcessAlive, terminateProcessTree, terminateProcessTrees } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -172,12 +172,12 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
     return;
   }
 
-  // A job from before the system last started has no worker left, and the process id its record
-  // names may be another process's by now: it is not signaled here. The next command that lists
-  // jobs records it as lost.
-  const cutOffByRestart = (job) => isActiveJob(job) && startedBeforeLastBoot(job.startedAt ?? job.createdAt);
+  // A process id that is in use, but not by the job's worker (see isJobWorkerAlive): the worker is
+  // gone, with a restart of the system or on its own, and the number is another process's by now.
+  // Nothing is signaled for such a job here. The next command that lists jobs records it as lost.
+  const workerIsGone = (job) => isActiveJob(job) && isProcessAlive(job.pid) && !isJobWorkerAlive(job);
   const endsWithSession = (job) =>
-    job.sessionId === sessionId && !cutOffByRestart(job) && (isActiveJob(job) || keptProcessThreads(job).length > 0);
+    job.sessionId === sessionId && !workerIsGone(job) && (isActiveJob(job) || keptProcessThreads(job).length > 0);
   if (!loadState(workspaceRoot).jobs.some(endsWithSession)) {
     return;
   }

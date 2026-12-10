@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import process from "node:process";
 
@@ -117,8 +119,14 @@ function systemUptimeSeconds() {
 
 /**
  * Whether something that started at `startedAt` (an ISO time) started before the system last
- * did. A process cannot outlive a restart, while its process id can be in use again by one that
- * has nothing to do with it.
+ * did, going by the clock and the system's uptime. A process cannot outlive a restart, while its
+ * process id can be in use again by one that has nothing to do with it.
+ *
+ * This is the rule for where nothing better is recorded, and it has two limits. The uptime does
+ * not start over where the system keeps its kernel while every process goes: a Windows shutdown
+ * with Fast Startup, a container that is restarted. And a clock that was set forward by more
+ * than the margin (a guest that was paused with its host) makes what started before that look
+ * older than the system. `matchesProcessIdentity` has neither limit.
  */
 export function startedBeforeLastBoot(startedAt, { now = Date.now(), uptimeSeconds = systemUptimeSeconds() } = {}) {
   const started = Date.parse(startedAt ?? "");
@@ -128,17 +136,147 @@ export function startedBeforeLastBoot(startedAt, { now = Date.now(), uptimeSecon
   return started < now - uptimeSeconds * 1000 - BOOT_MARGIN_MS;
 }
 
+const PIPE_DIRECTORY = "\\\\.\\pipe\\";
+const WORKER_PIPE_PREFIX = "codex-companion-worker-";
+// The pipes this process holds as a job's worker, by name. They go with the process.
+/** @type {Map<string, import("node:net").Server>} */
+const workerPipes = new Map();
+
+function readTextFile(file) {
+  return fs.readFileSync(file, "utf8");
+}
+
+function listPipes() {
+  return fs.readdirSync(PIPE_DIRECTORY);
+}
+
 /**
- * Whether the worker a job record names can still be running: its process id is in use, and the
- * job started after the system last did. Without the second check, a job that a restart cut off
- * stays "running" for as long as some other process has its number, and stopping the job stops
- * that process.
+ * What Linux keeps of a running process that no later process with the same id shares: the boot
+ * it runs in, and when within that boot it started. Null where that cannot be read: on another
+ * system, without a `/proc`, or for a process that is gone.
  *
- * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null } | null | undefined} job
- * @param {{ isAlive?: (pid: number) => boolean, now?: number, uptimeSeconds?: number }} [options]
+ * @param {number} pid
+ * @param {{ platform?: string, readFile?: (file: string) => string }} [options]
+ * @returns {{ bootId: string, startTicks: string } | null}
  */
-export function isJobWorkerAlive(job, { isAlive = isProcessAlive, now, uptimeSeconds } = {}) {
-  return isAlive(job?.pid) && !startedBeforeLastBoot(job?.startedAt ?? job?.createdAt, { now, uptimeSeconds });
+export function readProcessBirth(pid, { platform = process.platform, readFile = readTextFile } = {}) {
+  if (platform !== "linux" || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  try {
+    const stat = readFile(`/proc/${pid}/stat`);
+    // The fields after the command name, which can itself hold spaces and parentheses. The start
+    // time, in clock ticks since the boot, is field 22 of the line: the 20th after the name.
+    const startTicks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+    const bootId = readFile("/proc/sys/kernel/random/boot_id").trim();
+    return /^\d+$/.test(startTicks) && bootId ? { bootId, startTicks } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the process `pid` is the one `identity` was recorded for (see claimWorkerIdentity and
+ * readProcessBirth): true, false, or null where that cannot be told, because nothing was
+ * recorded or it cannot be looked up here.
+ *
+ * @param {{ pipe?: string, bootId?: string, startTicks?: string } | null | undefined} identity
+ * @param {number | null | undefined} pid
+ * @param {{ platform?: string, readFile?: (file: string) => string, listPipes?: () => string[] }} [options]
+ * @returns {boolean | null}
+ */
+export function matchesProcessIdentity(identity, pid, options = {}) {
+  if (typeof identity?.pipe === "string" && identity.pipe) {
+    // The name has the worker's process id and its job in it, and Windows takes a pipe away with
+    // the process that opened it, however that process ends: listed means that worker runs.
+    const wanted = identity.pipe.toLowerCase();
+    if (!wanted.startsWith(`${WORKER_PIPE_PREFIX}${pid}-`)) {
+      return false;
+    }
+    try {
+      return (options.listPipes ?? listPipes)().some((name) => String(name).toLowerCase() === wanted);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof identity?.bootId === "string" && typeof identity?.startTicks === "string") {
+    const birth = readProcessBirth(Number(pid), options);
+    return birth ? birth.bootId === identity.bootId && birth.startTicks === identity.startTicks : null;
+  }
+  return null;
+}
+
+/**
+ * Makes this process recognisable as the worker of the job `jobId`, and returns what to record
+ * with the job for `matchesProcessIdentity`, or null where the system offers nothing to go by.
+ *
+ * A process id alone does not say that a job's worker still runs: once the worker is gone, the
+ * system hands its number to another process, and stopping the job would stop that one. On Linux
+ * the record takes what the system keeps of the process (readProcessBirth). Windows keeps
+ * nothing a script can read of another process without starting a program for it, so there the
+ * worker holds a named pipe open, and only a name that the list of pipes shows is returned.
+ *
+ * @param {string} jobId
+ * @param {{ platform?: string, readFile?: (file: string) => string }} [options]
+ * @returns {Promise<{ pipe: string } | { bootId: string, startTicks: string } | null>}
+ */
+export async function claimWorkerIdentity(jobId, { platform = process.platform, readFile } = {}) {
+  if (platform !== "win32") {
+    return readProcessBirth(process.pid, { platform, readFile });
+  }
+  const pipe = `${WORKER_PIPE_PREFIX}${process.pid}-${String(jobId).replace(/[^\w.-]/g, "_")}`;
+  if (!workerPipes.has(pipe)) {
+    const server = net.createServer((socket) => socket.destroy());
+    const listening = await new Promise((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(`${PIPE_DIRECTORY}${pipe}`, () => resolve(true));
+    });
+    if (!listening) {
+      return null;
+    }
+    server.on("error", () => {});
+    // No reason for the process to stay: the pipe is there to go when the process does.
+    server.unref();
+    if (matchesProcessIdentity({ pipe }, process.pid) !== true) {
+      server.close();
+      return null;
+    }
+    workerPipes.set(pipe, server);
+  }
+  return { pipe };
+}
+
+/**
+ * Gives up what claimWorkerIdentity took, once the job is over in this process. There is
+ * something to give up only for a pipe: a process stays the one the system knows it as.
+ *
+ * @param {{ pipe?: string } | null | undefined} identity
+ */
+export async function releaseWorkerIdentity(identity) {
+  const pipe = typeof identity?.pipe === "string" ? identity.pipe : "";
+  const server = workerPipes.get(pipe);
+  if (!server) {
+    return;
+  }
+  workerPipes.delete(pipe);
+  await new Promise((resolve) => server.close(() => resolve(undefined)));
+}
+
+/**
+ * Whether the worker a job record names still runs. Its process id has to be in use, and by that
+ * worker: going by what the worker recorded of itself (`worker`, see claimWorkerIdentity), and
+ * where it recorded nothing or that cannot be looked up, by the job having started after the
+ * system last did. Without the second check a job whose worker is gone stays "running" for as
+ * long as some other process has its number, and stopping the job stops that process.
+ *
+ * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null, worker?: { pipe?: string, bootId?: string, startTicks?: string } | null } | null | undefined} job
+ * @param {{ isAlive?: (pid: number) => boolean, now?: number, uptimeSeconds?: number, matches?: (identity: { pipe?: string, bootId?: string, startTicks?: string } | null | undefined, pid: number | null | undefined) => boolean | null }} [options]
+ */
+export function isJobWorkerAlive(job, { isAlive = isProcessAlive, now, uptimeSeconds, matches = matchesProcessIdentity } = {}) {
+  if (!isAlive(job?.pid)) {
+    return false;
+  }
+  return matches(job?.worker, job?.pid) ?? !startedBeforeLastBoot(job?.startedAt ?? job?.createdAt, { now, uptimeSeconds });
 }
 
 function looksLikeMissingProcessMessage(text) {

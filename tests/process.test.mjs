@@ -3,8 +3,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import process from "node:process";
 
+import { startStandInWorker, WORKERS_ARE_TOLD_APART } from "./runtime-helpers.mjs";
 import {
+  claimWorkerIdentity,
   isJobWorkerAlive,
+  matchesProcessIdentity,
+  readProcessBirth,
+  releaseWorkerIdentity,
   spawnInvocation,
   startedBeforeLastBoot,
   terminateProcessTree,
@@ -247,7 +252,7 @@ test("something that started before the system last did cannot be running any mo
   assert.equal(startedBeforeLastBoot("2026-12-09T10:00:00.000Z", { now, uptimeSeconds: 0 }), false);
 });
 
-test("a job's worker counts as running only while its process id is in use and the job started after the system did", () => {
+test("a worker that recorded nothing of itself counts as running while its process id is in use and its job started after the system did", () => {
   const options = { now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 3600, isAlive: (pid) => pid === 4242 };
   assert.equal(isJobWorkerAlive({ pid: 4242, startedAt: "2026-12-09T11:30:00.000Z" }, options), true);
   // The process id is in use, but by a process that started after the restart that ended the job.
@@ -256,4 +261,145 @@ test("a job's worker counts as running only while its process id is in use and t
   assert.equal(isJobWorkerAlive({ pid: 4242, createdAt: "2026-12-09T09:00:00.000Z" }, options), false);
   assert.equal(isJobWorkerAlive({ pid: 4242 }, options), true);
   assert.equal(isJobWorkerAlive({ pid: 1, startedAt: "2026-12-09T11:30:00.000Z" }, options), false);
+});
+
+// What Linux keeps under /proc of the processes named, as `{ [pid]: { startTicks, name? } }`.
+function linuxProc(processes, bootId = "boot-1") {
+  return {
+    platform: "linux",
+    readFile: (file) => {
+      if (file === "/proc/sys/kernel/random/boot_id") {
+        return `${bootId}\n`;
+      }
+      const pid = /^\/proc\/(\d+)\/stat$/.exec(file)?.[1];
+      if (!pid || !processes[pid]) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, open '${file}'`), { code: "ENOENT" });
+      }
+      // The start time is the 22nd field, after a command name that is the program's to choose.
+      const { startTicks, name = "node" } = processes[pid];
+      return `${pid} (${name}) S 1 ${pid} ${pid} 0 -1 4194304 100 0 0 0 5 6 0 0 20 0 11 0 ${startTicks} 1000000 2000 18446744073709551615\n`;
+    }
+  };
+}
+
+test("Linux tells a process from a later one with its number by its boot and its start in it", () => {
+  const proc = linuxProc({ 4242: { startTicks: "8812345" }, 77: { startTicks: "12", name: "a (b) c" } });
+  assert.deepEqual(readProcessBirth(4242, proc), { bootId: "boot-1", startTicks: "8812345" });
+  // Spaces and parentheses in the command name do not move the fields after it.
+  assert.deepEqual(readProcessBirth(77, proc), { bootId: "boot-1", startTicks: "12" });
+  // A process that is gone, a line that is not the system's, another system: nothing to go by.
+  assert.equal(readProcessBirth(5, proc), null);
+  assert.equal(readProcessBirth(4242, { platform: "linux", readFile: () => "4242 (node) S 1" }), null);
+  assert.equal(readProcessBirth(4242, { ...proc, platform: "darwin" }), null);
+  assert.equal(readProcessBirth(4242, { ...proc, platform: "win32" }), null);
+  assert.equal(readProcessBirth(0, proc), null);
+  assert.equal(readProcessBirth(Number.NaN, proc), null);
+});
+
+test("what was recorded of a process says whether the one with its number is still that process", () => {
+  const recorded = { bootId: "boot-1", startTicks: "8812345" };
+  const same = linuxProc({ 4242: { startTicks: "8812345" } });
+  assert.equal(matchesProcessIdentity(recorded, 4242, same), true);
+  // The number went to a process that started later, in the same boot or after a restart.
+  assert.equal(matchesProcessIdentity(recorded, 4242, linuxProc({ 4242: { startTicks: "9900000" } })), false);
+  assert.equal(matchesProcessIdentity(recorded, 4242, linuxProc({ 4242: { startTicks: "8812345" } }, "boot-2")), false);
+  // Not to be looked up: no such process, or not a system that keeps this.
+  assert.equal(matchesProcessIdentity(recorded, 4242, linuxProc({})), null);
+  assert.equal(matchesProcessIdentity(recorded, 4242, { ...same, platform: "win32" }), null);
+
+  // On Windows a worker holds a pipe named after its process id and its job.
+  const pipe = "codex-companion-worker-4242-task-a";
+  const pipes = (...names) => ({ listPipes: () => names });
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, pipes("mojo.1234", "Codex-Companion-Worker-4242-task-a")), true);
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, pipes("mojo.1234", "codex-companion-worker-4242-task-b")), false);
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, pipes()), false);
+  // A record whose process id is not the one the name was taken with.
+  assert.equal(matchesProcessIdentity({ pipe }, 424, pipes(pipe)), false);
+  assert.equal(matchesProcessIdentity({ pipe }, 42421, pipes(pipe)), false);
+  assert.equal(matchesProcessIdentity({ pipe }, null, pipes(pipe)), false);
+  // The pipes cannot be listed: not to be told.
+  const unlistable = {
+    listPipes: () => {
+      throw new Error("EACCES");
+    }
+  };
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, unlistable), null);
+
+  // Nothing recorded: an older record, or a system with nothing to go by.
+  for (const nothing of [undefined, null, {}, { pipe: "" }, { bootId: "boot-1" }, { startTicks: "8812345" }, pipe]) {
+    assert.equal(matchesProcessIdentity(nothing, 4242, { ...same, ...pipes(pipe) }), null);
+  }
+});
+
+test("a worker that recorded who it is counts as running while it is that process, whatever the clock says", () => {
+  // A guest that was paused with its host: it started at 08:00 and the job at 09:00. At 20:05 it
+  // counts 4h05m of uptime, so by the clock it started at 16:00, hours after the job did.
+  const pausedGuest = { now: Date.parse("2026-12-09T20:05:00.000Z"), uptimeSeconds: 4 * 3600 + 5 * 60, isAlive: (pid) => pid === 4242 };
+  const job = { pid: 4242, startedAt: "2026-12-09T09:00:00.000Z", worker: { bootId: "boot-1", startTicks: "8812345" } };
+  const stillThatProcess = (identity, pid) => matchesProcessIdentity(identity, pid, linuxProc({ 4242: { startTicks: "8812345" } }));
+  assert.equal(isJobWorkerAlive(job, { ...pausedGuest, matches: stillThatProcess }), true);
+  // With nothing recorded only the clock is left, and it takes the job for one a restart cut off.
+  assert.equal(isJobWorkerAlive({ ...job, worker: undefined }, { ...pausedGuest, matches: stillThatProcess }), false);
+
+  // A Windows shutdown with Fast Startup: every process went and the uptime ran on, so the job
+  // still "started after the system did", and another process has its worker's number.
+  const fastStartup = { now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 9 * 24 * 3600, isAlive: () => true };
+  const windowsJob = { pid: 4242, startedAt: "2026-12-07T10:00:00.000Z", worker: { pipe: "codex-companion-worker-4242-task-a" } };
+  const pipeIsGone = (identity, pid) => matchesProcessIdentity(identity, pid, { listPipes: () => ["mojo.1234"] });
+  assert.equal(isJobWorkerAlive(windowsJob, { ...fastStartup, matches: pipeIsGone }), false);
+  assert.equal(isJobWorkerAlive({ ...windowsJob, worker: undefined }, { ...fastStartup, matches: pipeIsGone }), true);
+
+  // Where what was recorded cannot be looked up, the clock decides as it does with nothing recorded.
+  const cannotTell = () => null;
+  assert.equal(isJobWorkerAlive(job, { ...pausedGuest, matches: cannotTell }), false);
+  assert.equal(isJobWorkerAlive(windowsJob, { ...fastStartup, matches: cannotTell }), true);
+  // A process id that is not in use is nobody's, whatever was recorded.
+  assert.equal(isJobWorkerAlive({ ...job, pid: 1 }, { ...pausedGuest, matches: stillThatProcess }), false);
+});
+
+test("a worker says who it is with what its system keeps of it", async () => {
+  const own = linuxProc({ [process.pid]: { startTicks: "777" } });
+  assert.deepEqual(await claimWorkerIdentity("task-a", own), { bootId: "boot-1", startTicks: "777" });
+  // No /proc to read, or a system with neither that nor pipes: only the job's start is left to go by.
+  assert.equal(await claimWorkerIdentity("task-a", linuxProc({})), null);
+  assert.equal(await claimWorkerIdentity("task-a", { ...own, platform: "darwin" }), null);
+});
+
+const NOTHING_TO_TELL_BY = WORKERS_ARE_TOLD_APART ? false : "this system has nothing to tell a worker by";
+
+test("a worker gives up what it took for a job once the job is over", { skip: NOTHING_TO_TELL_BY }, async () => {
+  const identity = await claimWorkerIdentity("task-own");
+  assert.ok(identity, "nothing was recorded of this process");
+  assert.equal(matchesProcessIdentity(identity, process.pid), true);
+  assert.equal(isJobWorkerAlive({ pid: process.pid, worker: identity, startedAt: "2020-01-01T00:00:00.000Z" }), true);
+  // Asked again for the same job, it is the same worker.
+  assert.deepEqual(await claimWorkerIdentity("task-own"), identity);
+
+  await releaseWorkerIdentity(identity);
+  // A pipe is given up. What the system itself keeps of a process stays for as long as the process.
+  assert.equal(matchesProcessIdentity(identity, process.pid), process.platform !== "win32");
+  await releaseWorkerIdentity(identity);
+  await releaseWorkerIdentity(null);
+});
+
+test("a job's worker is told from any other process, and is nobody once it is gone", { skip: NOTHING_TO_TELL_BY }, async (t) => {
+  const stand = await startStandInWorker("task-stand-in");
+  t.after(() => stand.child.kill("SIGKILL"));
+  assert.ok(stand.worker, "the worker recorded nothing of itself");
+  // By the clock this job started long before the system did.
+  const job = { pid: stand.pid, worker: stand.worker, startedAt: "2020-01-01T00:00:00.000Z" };
+  assert.equal(matchesProcessIdentity(stand.worker, stand.pid), true);
+  assert.equal(isJobWorkerAlive(job), true);
+  // Another process is not that worker, although it runs and could have started when the job did.
+  assert.equal(isJobWorkerAlive({ ...job, pid: process.pid, startedAt: new Date().toISOString() }), false);
+
+  const gone = new Promise((resolve) => stand.child.once("exit", resolve));
+  stand.child.kill("SIGKILL");
+  await gone;
+  assert.equal(isJobWorkerAlive(job), false);
+  if (process.platform === "win32") {
+    // Its pipe went with it: a process that is handed its number is not taken for it.
+    assert.equal(matchesProcessIdentity(stand.worker, stand.pid), false);
+    assert.equal(isJobWorkerAlive({ ...job, startedAt: new Date().toISOString() }, { isAlive: () => true }), false);
+  }
 });

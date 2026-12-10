@@ -17,7 +17,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import { isProcessAlive, startedBeforeLastBoot } from "./process.mjs";
+import { isProcessAlive, matchesProcessIdentity, readProcessBirth, startedBeforeLastBoot } from "./process.mjs";
 
 const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 const TRANSCRIPT_PATH_ENV = "CODEX_COMPANION_TRANSCRIPT_PATH";
@@ -109,9 +109,10 @@ function forgetEndedProcesses(dir) {
 
 /**
  * Leaves what the starting session's commands need where they can find it by CLAUDE_PID. Returns
- * whether it was written; without CLAUDE_PID nothing is, and nothing reads it either.
+ * whether it was written; without CLAUDE_PID nothing is, and nothing reads it either. `options`
+ * is how a process is looked up (see readProcessBirth).
  */
-export function rememberClaudeSession({ sessionId = null, transcriptPath = null } = {}, env = process.env) {
+export function rememberClaudeSession({ sessionId = null, transcriptPath = null } = {}, env = process.env, options = {}) {
   const pid = claudePid(env);
   const dir = pid ? sessionsDir({ create: true }) : null;
   if (!dir) {
@@ -120,12 +121,15 @@ export function rememberClaudeSession({ sessionId = null, transcriptPath = null 
   forgetEndedProcesses(dir);
   const file = path.join(dir, `${pid}.json`);
   const pending = `${file}.${process.pid}.tmp`;
+  // What tells this Claude Code process from a later one with its number, where the system keeps it.
+  const claude = readProcessBirth(pid, options);
   const session = `${JSON.stringify({
     pluginRoot: canonical(PLUGIN_ROOT),
     pluginData: text(env[PLUGIN_DATA_ENV]),
     sessionId: text(sessionId),
     transcriptPath: text(transcriptPath),
-    writtenAt: new Date().toISOString()
+    writtenAt: new Date().toISOString(),
+    ...(claude ? { claude } : {})
   })}\n`;
   try {
     // Whole or not at all for a command that reads it meanwhile. "wx" refuses a name that is
@@ -144,32 +148,32 @@ export function rememberClaudeSession({ sessionId = null, transcriptPath = null 
   }
 }
 
-function readClaudeSession(pid) {
+function readClaudeSession(pid, options) {
   const dir = sessionsDir();
   const session = dir ? readSessionFile(path.join(dir, `${pid}.json`)) : null;
-  // Process ids are handed out again: a file from before the last restart, or one written for
-  // another copy of the plugin, is not this session's.
-  if (
-    !session ||
-    session.pluginRoot !== canonical(PLUGIN_ROOT) ||
-    !Number.isFinite(Date.parse(session.writtenAt)) ||
-    startedBeforeLastBoot(session.writtenAt)
-  ) {
+  // A file written for another copy of the plugin is not this session's.
+  if (!session || session.pluginRoot !== canonical(PLUGIN_ROOT) || !Number.isFinite(Date.parse(session.writtenAt))) {
     return null;
   }
-  return session;
+  // Process ids are handed out again, so neither is a file that a Claude Code process with this
+  // number left before this one. Where the system keeps what tells the two apart, that decides.
+  // Elsewhere a file from before the system last started is taken for one. That rule misses a
+  // Windows shutdown with Fast Startup and misreads a clock that was set far forward (see
+  // startedBeforeLastBoot); a session's start writes its own file over whatever is there.
+  const sameProcess = matchesProcessIdentity(session.claude, pid, options);
+  return (sameProcess ?? !startedBeforeLastBoot(session.writtenAt)) ? session : null;
 }
 
 /**
  * Fills in, for a command, what its session's start hook left and its environment lacks. A value
- * the environment has is kept.
+ * the environment has is kept. `options` is how a process is looked up (see readProcessBirth).
  */
-export function adoptClaudeSession(env = process.env) {
+export function adoptClaudeSession(env = process.env, options = {}) {
   const pid = claudePid(env);
   if (!pid || (env[PLUGIN_DATA_ENV] && env[SESSION_ID_ENV] && env[TRANSCRIPT_PATH_ENV])) {
     return;
   }
-  const session = readClaudeSession(pid);
+  const session = readClaudeSession(pid, options);
   if (!session) {
     return;
   }

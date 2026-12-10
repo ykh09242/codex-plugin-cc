@@ -1,6 +1,7 @@
 // Background jobs: status, result, cancel, session end and the stop hook.
 import fs from "node:fs";
 import path from "node:path";
+import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -8,7 +9,15 @@ import { spawn } from "node:child_process";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
-import { SCRIPT, STOP_HOOK, SESSION_HOOK, waitFor } from "./runtime-helpers.mjs";
+import {
+  SCRIPT,
+  STOP_HOOK,
+  SESSION_HOOK,
+  WORKERS_ARE_TOLD_APART,
+  startStandInWorker,
+  waitFor,
+  workerThatIsGone
+} from "./runtime-helpers.mjs";
 
 test("task --background enqueues a detached worker and exposes per-job status", async () => {
   const repo = makeTempDir();
@@ -1508,3 +1517,137 @@ test("stop hook runs the actual task when auth status looks stale", () => {
   assert.equal(payload.decision, "block");
   assert.match(payload.reason, /Missing empty-state guard/i);
 });
+
+const NOTHING_TO_TELL_A_WORKER_BY = WORKERS_ARE_TOLD_APART ? false : "this system has nothing to tell a worker by";
+
+test(
+  "a job whose worker still runs is not taken for lost, whatever the clock says of when it started",
+  { skip: NOTHING_TO_TELL_A_WORKER_BY },
+  async (t) => {
+    const repo = makeTempDir();
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+    run("git", ["add", "README.md"], { cwd: repo });
+    run("git", ["commit", "-m", "init"], { cwd: repo });
+
+    const stateDir = resolveStateDir(repo);
+    fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+    // A guest that was paused with its host has its clock set forward when it goes on. By the
+    // clock and the uptime, the system then started after everything that ran before the pause.
+    const stand = await startStandInWorker("task-running");
+    t.after(() => stand.child.kill("SIGKILL"));
+    assert.ok(stand.worker, "the worker recorded nothing of itself");
+    fs.writeFileSync(
+      path.join(stateDir, "state.json"),
+      `${JSON.stringify(
+        {
+          version: 1,
+          config: { stopReviewGate: false },
+          jobs: [
+            {
+              id: "task-running",
+              status: "running",
+              title: "Codex Task",
+              jobClass: "task",
+              sessionId: "sess-current",
+              pid: stand.pid,
+              worker: stand.worker,
+              createdAt: "2020-01-01T00:00:00.000Z",
+              startedAt: "2020-01-01T00:00:01.000Z",
+              updatedAt: "2020-01-01T00:00:02.000Z"
+            }
+          ]
+        },
+        null,
+        2
+      )}\n`,
+      "utf8"
+    );
+    const env = { ...process.env, CODEX_COMPANION_SESSION_ID: "sess-current" };
+    const jobNow = () => {
+      const status = run("node", [SCRIPT, "status", "task-running", "--json"], { cwd: repo, env });
+      assert.equal(status.status, 0, status.stderr);
+      return JSON.parse(status.stdout).job;
+    };
+
+    // A command that lists jobs leaves it running: its worker is there.
+    assert.equal(jobNow().status, "running");
+
+    // And the session's end stops that worker, as it does for any job of the session that runs.
+    const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "sess-current", cwd: repo })
+    });
+    assert.equal(ended.status, 0, ended.stderr);
+    await waitFor(() => stand.child.exitCode !== null || stand.child.signalCode !== null);
+    const job = jobNow();
+    assert.equal(job.status, "cancelled");
+    assert.equal(job.errorMessage, "Stopped when the Claude Code session ended.");
+  }
+);
+
+test(
+  "a job whose worker is gone is lost although the system's uptime ran on, and whatever has its process id now is left alone",
+  { skip: NOTHING_TO_TELL_A_WORKER_BY },
+  async (t) => {
+    const repo = makeTempDir();
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+    run("git", ["add", "README.md"], { cwd: repo });
+    run("git", ["commit", "-m", "init"], { cwd: repo });
+
+    const stateDir = resolveStateDir(repo);
+    fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+    // A Windows shutdown with Fast Startup, or a container that was restarted: every process
+    // went, while the system counts its uptime on. By the clock the job started after the system
+    // did, and its worker's process id is another program's now.
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    t.after(() => bystander.kill("SIGKILL"));
+    const startedAt = new Date().toISOString();
+    const worker = workerThatIsGone(bystander.pid);
+    assert.ok(worker, "nothing could be recorded of a worker");
+    const lost = (id) => ({
+      id,
+      status: "running",
+      title: "Codex Task",
+      jobClass: "task",
+      sessionId: "sess-current",
+      pid: bystander.pid,
+      worker,
+      createdAt: startedAt,
+      startedAt,
+      updatedAt: startedAt
+    });
+    fs.writeFileSync(
+      path.join(stateDir, "state.json"),
+      `${JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs: [lost("task-ended-with"), lost("task-cancelled")] }, null, 2)}\n`,
+      "utf8"
+    );
+    const env = { ...process.env, CODEX_COMPANION_SESSION_ID: "sess-current" };
+    const stillRuns = () => bystander.exitCode === null && bystander.signalCode === null;
+
+    // The session ends: its jobs are stopped, but this one has no worker to stop.
+    const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "sess-current", cwd: repo })
+    });
+    assert.equal(ended.status, 0, ended.stderr);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(stillRuns(), "the session's end stopped a process that is not the job's");
+
+    // Neither does a cancel reach it: the job is no longer running.
+    const cancelled = run("node", [SCRIPT, "cancel", "task-cancelled", "--json"], { cwd: repo, env });
+    assert.notEqual(cancelled.status, 0);
+    assert.match(cancelled.stderr, /task-cancelled is no longer running \(failed\)/);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(stillRuns(), "the cancel stopped a process that is not the job's");
+
+    const status = run("node", [SCRIPT, "status", "task-ended-with", "--json"], { cwd: repo, env });
+    assert.equal(status.status, 0, status.stderr);
+    const job = JSON.parse(status.stdout).job;
+    assert.equal(job.status, "failed");
+    assert.match(job.errorMessage, /exited before the job recorded a result/);
+  }
+);

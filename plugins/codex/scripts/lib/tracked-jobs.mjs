@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
+import { claimWorkerIdentity, releaseWorkerIdentity } from "./process.mjs";
 import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -265,12 +266,24 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
 }
 
 export async function runTrackedJob(job, runner, options = {}) {
+  // Taken before the record says that the job runs, so that the record names its worker: the
+  // process id alone is another process's once the worker is gone (see claimWorkerIdentity).
+  const worker = await claimWorkerIdentity(job.id).catch(() => null);
+  try {
+    return await runAsWorker(job, runner, options, worker);
+  } finally {
+    await releaseWorkerIdentity(worker).catch(() => {});
+  }
+}
+
+async function runAsWorker(job, runner, options, worker) {
   const runningRecord = {
     ...job,
     status: "running",
     startedAt: nowIso(),
     phase: "starting",
     pid: process.pid,
+    ...(worker ? { worker } : {}),
     logFile: options.logFile ?? job.logFile ?? null
   };
   writeJobFile(job.workspaceRoot, job.id, runningRecord);

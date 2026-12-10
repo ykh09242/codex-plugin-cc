@@ -97,13 +97,15 @@ test("a file that is not this session's own is not used", () => {
   const env = { CLAUDE_PID: CLAUDE, [PLUGIN_DATA_ENV]: "/data/a" };
   try {
     rememberClaudeSession({ sessionId: "sess-a", transcriptPath: "/sessions/a.jsonl" }, env);
-    const written = readSession();
+    // `claude` is what the system keeps of the Claude Code process, where it keeps anything: see the next test.
+    const { claude: _claude, ...written } = readSession();
     assert.deepEqual(Object.keys(written).sort(), ["pluginData", "pluginRoot", "sessionId", "transcriptPath", "writtenAt"]);
     assert.equal(adopted({ CLAUDE_PID: CLAUDE })[PLUGIN_DATA_ENV], "/data/a");
 
     const lastBoot = Date.now() - os.uptime() * 1000;
     const notOurs = {
       "another copy of the plugin": JSON.stringify({ ...written, pluginRoot: `${written.pluginRoot}-other` }),
+      // With nothing recorded of the process, the clock is what there is to go by.
       "a process from before the system last started": JSON.stringify({ ...written, writtenAt: new Date(lastBoot - 60 * 60 * 1000).toISOString() }),
       "no time of writing": JSON.stringify({ ...written, writtenAt: null }),
       "half a file": JSON.stringify(written).slice(0, 40),
@@ -117,6 +119,49 @@ test("a file that is not this session's own is not used", () => {
     // Values of another type are not put into the environment.
     fs.writeFileSync(sessionFile(), JSON.stringify({ ...written, pluginData: ["/data/a"], sessionId: 7, transcriptPath: {} }));
     assert.deepEqual(adopted({ CLAUDE_PID: CLAUDE }), { CLAUDE_PID: CLAUDE });
+  } finally {
+    fs.rmSync(sessionFile(), { force: true });
+  }
+});
+
+test("where the system tells a process from a later one with its number, that says whose file it is", () => {
+  const env = { CLAUDE_PID: CLAUDE, [PLUGIN_DATA_ENV]: "/data/a" };
+  // What Linux keeps of a process: the boot it runs in, and when within that boot it started.
+  const proc = (startTicks) => ({
+    platform: "linux",
+    readFile: (file) => {
+      if (file === "/proc/sys/kernel/random/boot_id") {
+        return "boot-1\n";
+      }
+      if (file === `/proc/${CLAUDE}/stat` && startTicks) {
+        return `${CLAUDE} (claude) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${startTicks} 0 0\n`;
+      }
+      throw new Error(`ENOENT: ${file}`);
+    }
+  });
+  const dataFolderWith = (options) => {
+    const commandEnv = { CLAUDE_PID: CLAUDE };
+    adoptClaudeSession(commandEnv, options);
+    return commandEnv[PLUGIN_DATA_ENV] ?? null;
+  };
+  try {
+    assert.equal(rememberClaudeSession({ sessionId: "sess-a" }, env, proc("5000")), true);
+    const written = readSession();
+    assert.deepEqual(written.claude, { bootId: "boot-1", startTicks: "5000" });
+
+    // A guest that was paused with its host has its clock set forward when it goes on: by the
+    // clock, the file is then from before the system started. The process says otherwise.
+    const longAgo = new Date(Date.now() - os.uptime() * 1000 - 60 * 60 * 1000).toISOString();
+    fs.writeFileSync(sessionFile(), JSON.stringify({ ...written, writtenAt: longAgo }));
+    assert.equal(dataFolderWith(proc("5000")), "/data/a");
+    // Where the process cannot be looked up, the clock is what is left to go by.
+    assert.equal(dataFolderWith(proc(null)), null);
+
+    // Another Claude Code process was handed the number, and the file is not from before a restart.
+    fs.writeFileSync(sessionFile(), JSON.stringify({ ...written, writtenAt: new Date().toISOString() }));
+    assert.equal(dataFolderWith(proc("7777")), null);
+    assert.equal(dataFolderWith(proc("5000")), "/data/a");
+    assert.equal(dataFolderWith(proc(null)), "/data/a");
   } finally {
     fs.rmSync(sessionFile(), { force: true });
   }
