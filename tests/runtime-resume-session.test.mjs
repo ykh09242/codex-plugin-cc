@@ -429,6 +429,34 @@ test("task logs subagent reasoning and messages with a subagent prefix", () => {
   );
 });
 
+test("task logs a subagent by its name when Codex names it before the run has the answer to the turn's start", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "with-subagent");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  // Codex's answer to the turn's start and what it says next arrive together here, the name of
+  // the subagent's thread among it. The run has all of that before it has gone on from the
+  // answer, and keeps it until then.
+  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
+    cwd: repo,
+    env: { ...buildEnv(binDir), FAKE_CODEX_ONE_WRITE: "1" }
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const stateDir = resolveStateDir(repo);
+  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  const log = fs.readFileSync(state.jobs[0].logFile, "utf8");
+  assert.match(log, /Starting subagent design-challenger via collaboration tool: wait\./);
+  assert.match(log, /Subagent design-challenger reasoning:/);
+  assert.match(log, /Subagent design-challenger:/);
+  // Without its name the subagent went by its thread's id.
+  assert.doesNotMatch(log, /[Ss]ubagent thr_/);
+});
+
 test("task waits for the main thread to complete before returning the final result", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

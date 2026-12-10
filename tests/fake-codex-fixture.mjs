@@ -336,8 +336,25 @@ function runGoalTurn(threadId, turnId, index) {
   interruptibleTurns.set(turnId, { threadId, timer });
 }
 
+// With FAKE_CODEX_ONE_WRITE, what the handling of one request sends goes out as one write, so
+// what follows an answer reaches the reader together with it: the way it does for a reader
+// that was slow to look. Without it each message is a write of its own, and a reader mostly
+// has the answer before the rest.
+let unsent = "";
 function send(message) {
-  process.stdout.write(JSON.stringify(message) + "\\n");
+  const line = JSON.stringify(message) + "\\n";
+  if (!process.env.FAKE_CODEX_ONE_WRITE) {
+    process.stdout.write(line);
+    return;
+  }
+  if (!unsent) {
+    queueMicrotask(() => {
+      const lines = unsent;
+      unsent = "";
+      process.stdout.write(lines);
+    });
+  }
+  unsent += line;
 }
 
 function nextThread(state, cwd, ephemeral) {

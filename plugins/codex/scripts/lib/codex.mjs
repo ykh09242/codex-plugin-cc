@@ -1309,6 +1309,19 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     }
   });
 
+  // Codex says what a subagent is called only as it starts the subagent's thread, or renames
+  // it: those two are taken whichever thread they are about, and the rest only when it belongs
+  // to this run. What Codex says before the start request has settled goes the same way once
+  // it has. Gone through as the run's own alone, that lost the name of a subagent that was
+  // named by then, and the run told of that subagent by its thread id.
+  const takeNotification = (message) => {
+    if (message.method === "thread/started" || message.method === "thread/name/updated" || belongsToTurn(state, message)) {
+      applyTurnNotification(state, message);
+    } else if (previousHandler) {
+      previousHandler(message);
+    }
+  };
+
   client.setNotificationHandler((message) => {
     // A turn/start response may omit turn.id. Buffer only until the start
     // request settles, not until a turn ID happens to become available.
@@ -1316,20 +1329,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       state.bufferedNotifications.push(message);
       return;
     }
-
-    if (message.method === "thread/started" || message.method === "thread/name/updated") {
-      applyTurnNotification(state, message);
-      return;
-    }
-
-    if (!belongsToTurn(state, message)) {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-        return;
-    }
-
-    applyTurnNotification(state, message);
+    takeNotification(message);
   });
 
   try {
@@ -1340,13 +1340,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       state.threadTurnIds.set(state.threadId, state.turnId);
     }
     for (const message of state.bufferedNotifications) {
-      if (belongsToTurn(state, message)) {
-        applyTurnNotification(state, message);
-      } else {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-      }
+      takeNotification(message);
     }
     state.bufferedNotifications.length = 0;
     startResponded = true;
