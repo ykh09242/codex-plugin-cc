@@ -2,7 +2,7 @@ import net from "node:net";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { sessionEndWaitMs, waitForBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { sessionEndRecordWaitMs, sessionEndWaitMs, waitForBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 
 function hangingConnection() {
   return {
@@ -59,4 +59,27 @@ test("the session-end hook's waits on the runtime shrink as the hook's time runs
   assert.equal(waitAt(750, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "soon" }), 250);
   assert.equal(waitAt(750, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "0" }), 250);
   assert.equal(waitAt(750, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "" }), 250);
+});
+
+test("the session-end hook's wait for job records that are held is what its time leaves before the runtime's part", () => {
+  const waitAt = (elapsedMs, runtime = {}, env = {}) => sessionEndRecordWaitMs(runtime, { env, elapsedMs });
+  // The runtime stops with the session. Of the 1.5 seconds Claude Code gives, 150 ms are taken to
+  // have passed before the hook's own clock started, and 450 are kept for the runtime: the 100 a
+  // working one needs to answer, and the 350 for stopping its process.
+  assert.equal(waitAt(300), 600);
+  assert.equal(waitAt(500), 400);
+  // Never less than the wait one write gets anywhere.
+  assert.equal(waitAt(650), 250);
+  assert.equal(waitAt(700), 250);
+  assert.equal(waitAt(5000), 250);
+  // A runtime that stays for another session keeps the whole wait in which this session's turns
+  // are stopped there, 800 ms and 100 to exit: by default that leaves the records the wait of one write.
+  assert.equal(waitAt(300, { runtimeStays: true }), 250);
+  assert.equal(waitAt(100, { runtimeStays: true }), 350);
+
+  // The user raised the time Claude Code gives SessionEnd hooks.
+  const raised = { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "5000" };
+  assert.equal(waitAt(300, {}, raised), 4100);
+  assert.equal(waitAt(300, { runtimeStays: true }, raised), 3650);
+  assert.equal(waitAt(4900, {}, raised), 250);
 });

@@ -54,6 +54,15 @@ const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
 // Measured on Windows, that takes about 50 ms through Git Bash and about 150 ms through PowerShell.
 const SESSION_END_START_ALLOWANCE_MS = 150;
 const SHORTEST_SESSION_END_WAIT_MS = 100;
+// What the hook keeps back, while it waits for the runtime's answer to its request to stop, for
+// stopping the runtime's process and removing its files after that.
+export const SESSION_END_STOP_RESERVE_MS = 350;
+// How long the hook waits, at the most, for a runtime that stays for another session to stop
+// what this session's jobs run in it, and what it keeps back of its time to exit after that.
+export const SESSION_END_STAYING_RUNTIME_WAIT_MS = 800;
+export const SESSION_END_EXIT_RESERVE_MS = 100;
+// The wait one write gets anywhere for a file that another program holds (see writeFileAtomic).
+const RECORD_WAIT_MS = 250;
 
 /**
  * How long the session-end hook may wait on the runtime: `limitMs`, or less when that would not
@@ -66,6 +75,29 @@ export function sessionEndWaitMs(limitMs, reserveMs, { env = process.env, elapse
   const budgetMs = Number.isFinite(raised) && raised > 0 ? raised : DEFAULT_SESSION_END_BUDGET_MS;
   const leftMs = budgetMs - SESSION_END_START_ALLOWANCE_MS - reserveMs - elapsedMs;
   return Math.max(SHORTEST_SESSION_END_WAIT_MS, Math.min(limitMs, leftMs));
+}
+
+/**
+ * How long the session-end hook may wait, all in all, for the job records it writes while another
+ * program holds them: the wait one write gets anywhere at the least, and more where the hook's
+ * time leaves it once the runtime's part, which comes after the records, is allowed for.
+ *
+ * A runtime that stops with the session is kept its shortest wait and the stopping of its
+ * process. One that works answers at once, so a longer wait only serves one that does not answer,
+ * and that wait takes what is left of the hook's time: with a fixed quarter of a second for the
+ * records, those that were held for a moment each were given up, and the time that saved went
+ * into waiting for a silent runtime.
+ *
+ * A runtime that stays for another session (`runtimeStays`) is kept its whole wait. In that time
+ * this session's turns are stopped there, which is worth more than a record whose job the list
+ * has right either way. With the time Claude Code gives by default the records then have the
+ * wait of one write, and more only where the user raised that time.
+ */
+export function sessionEndRecordWaitMs({ runtimeStays = false } = {}, options = {}) {
+  const runtimeMs = runtimeStays
+    ? SESSION_END_STAYING_RUNTIME_WAIT_MS + SESSION_END_EXIT_RESERVE_MS
+    : SHORTEST_SESSION_END_WAIT_MS + SESSION_END_STOP_RESERVE_MS;
+  return Math.max(RECORD_WAIT_MS, sessionEndWaitMs(Infinity, runtimeMs, options));
 }
 
 /**

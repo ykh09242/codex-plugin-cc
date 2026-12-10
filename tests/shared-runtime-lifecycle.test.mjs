@@ -52,6 +52,15 @@ function readJob(repo, env, jobId) {
   return JSON.parse(run("node", [SCRIPT, "status", jobId, "--json"], { cwd: repo, env }).stdout).job;
 }
 
+// The job's own record as it is on disk, or null where none was written.
+function readJobRecord(repo, env, jobId) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(resolveStateDirFor(repo, env), "jobs", `${jobId}.json`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 async function launchRunningJob(repo, env) {
   const launched = run("node", [SCRIPT, "task", "--background", "--json", "slow work"], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
@@ -463,7 +472,7 @@ testWithinBudget("a session's end with several records it cannot write still sto
   // Windows refuses a write over a folder the way it refuses one over a file that another program
   // holds, and every write waits that out for about a quarter of a second. Waited out for each of
   // the five, the hook was still writing records when its time was up, and the runtime stayed for
-  // nobody. Now only the first of them is waited for.
+  // nobody. Now they have one wait between them, which is over in time for the runtime.
   for (let index = 0; index < workers.length; index += 1) {
     fs.mkdirSync(path.join(resolveStateDirFor(repo, env), "jobs", `task-own-${index}.json`));
   }
@@ -485,7 +494,7 @@ testWithinBudget("a session's end with several records it cannot write still sto
   assert.equal(fs.existsSync(brokerFile), false);
 });
 
-testWithinBudget("a session's end gives records that are held for a while the wait of one between them", async (t, withinBudget) => {
+testWithinBudget("a session's end gives records that are held for a while one wait between them, and writes those it reaches", async (t, withinBudget) => {
   const workers = [];
   const { repo, env, runtime, brokerFile, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
     for (let index = 0; index < 5; index += 1) {
@@ -493,23 +502,55 @@ testWithinBudget("a session's end gives records that are held for a while the wa
     }
     return workers.map((worker, index) => ({ id: `task-own-${index}`, sessionId: "sess-a", pid: worker.pid }));
   });
-  // A virus scanner or a sync tool has each record open for a moment: the write is refused five
-  // times and goes through on the sixth try, about a quarter of a second later. Such a record
-  // is no failure, so each of the five was waited for in full, and the hook was still writing
-  // records when its time was up.
-  const heldFiles = Object.fromEntries(workers.map((_, index) => [`task-own-${index}.json`, 5]));
+  // A virus scanner or a sync tool has each record open for a moment. The first is let go after
+  // one refused write. For each of the others the write is refused five times and goes through
+  // on the sixth try, about a quarter of a second later. Such a record is no failure, so each
+  // was waited for in full, and the hook was still writing records when its time was up.
+  const heldFiles = Object.fromEntries(workers.map((_, index) => [`task-own-${index}.json`, index === 0 ? 1 : 5]));
 
   const ended = await endSessionAsync(repo, env, "sess-a", { heldFiles });
   withinBudget(ended);
-  // The wait of one write does not see five such records written. Those it did not reach are
-  // reported like any record that could not be written, and the list has what became of every job.
+  // The four that are held longer take most of a second between them, which the hook's time does
+  // not leave for the records. Those the wait did not reach are reported like any record that
+  // could not be written, and the list has what became of every job.
   assert.equal(ended.status, 1, ended.stderr);
   assert.match(ended.stderr, /^\[codex\] Stopped this session's Codex jobs, but could not write the record of task-own-/m);
   for (const job of readJobs()) {
     assert.equal(job.status, "cancelled");
   }
+  // The one that was held for a moment only is written: the records share a wait, they do not go without one.
+  assert.equal(ended.stderr.includes("task-own-0 ("), false, ended.stderr);
+  assert.equal(readJobRecord(repo, env, "task-own-0")?.status, "cancelled");
   for (const worker of workers) {
     await waitFor(() => hasExited(worker), { timeoutMs: 10000 });
+  }
+  await waitFor(() => hasExited(runtime), { timeoutMs: 10000 });
+  assert.equal(fs.existsSync(brokerFile), false);
+});
+
+test("a session's end that the user gave more time waits that much longer for its records", async (t) => {
+  const workers = [];
+  const { repo, env, runtime, brokerFile, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
+    for (let index = 0; index < 5; index += 1) {
+      workers.push(sleeper());
+    }
+    return workers.map((worker, index) => ({ id: `task-own-${index}`, sessionId: "sess-a", pid: worker.pid }));
+  });
+  // Each record is let go after about a quarter of a second, the longest a write waits for one.
+  // The five take over a second between them, more than the 1.5 seconds Claude Code gives by
+  // default leave for the records. Here the user raised that time, and what the runtime's part
+  // does not need of it goes to the records.
+  const heldFiles = Object.fromEntries(workers.map((_, index) => [`task-own-${index}.json`, 5]));
+
+  const ended = await endSessionAsync(repo, { ...env, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "8000" }, "sess-a", { heldFiles });
+
+  assert.equal(ended.status, 0, ended.stderr);
+  for (const [index, worker] of workers.entries()) {
+    assert.equal(readJobRecord(repo, env, `task-own-${index}`)?.status, "cancelled");
+    await waitFor(() => hasExited(worker), { timeoutMs: 10000 });
+  }
+  for (const job of readJobs()) {
+    assert.equal(job.status, "cancelled");
   }
   await waitFor(() => hasExited(runtime), { timeoutMs: 10000 });
   assert.equal(fs.existsSync(brokerFile), false);

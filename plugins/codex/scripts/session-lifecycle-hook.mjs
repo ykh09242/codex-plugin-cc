@@ -11,7 +11,11 @@ import {
   LOG_FILE_ENV,
   loadBrokerSession,
   PID_FILE_ENV,
+  SESSION_END_EXIT_RESERVE_MS,
+  SESSION_END_STAYING_RUNTIME_WAIT_MS,
+  SESSION_END_STOP_RESERVE_MS,
   sendBrokerShutdown,
+  sessionEndRecordWaitMs,
   sessionEndWaitMs,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
@@ -136,8 +140,6 @@ async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
 }
 
 const SESSION_ENDED_MESSAGE = "Stopped when the Claude Code session ended.";
-// How long the session's job records together are waited for while another program holds them.
-const RECORD_RETRY_ALLOWANCE_MS = 250;
 // The same words /codex:cancel puts into the log of such a job.
 const WORKER_NOT_SIGNALLED_MESSAGE = "The job's worker runs in another process namespace and was not signalled.";
 
@@ -191,13 +193,14 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
   const unwritten = [];
   // A record that cannot be written (another program holds the file, the disk is full) does not
   // undo the rest: the list still says what became of every job. A write waits for a file that
-  // another program holds, about a quarter of a second at the most. Here the records have that
-  // wait between them, counted from the first one that is written: this hook's time is short,
-  // and with each of a few records waited for in full, whether it was written in the end or
-  // not, the time was up before the runtime was reached.
+  // another program holds, about a quarter of a second at the most. Here the records have one
+  // wait between them, counted from the first one that is written: what this hook's time
+  // leaves once the runtime's part is allowed for, and the wait of one write at the least (see
+  // sessionEndRecordWaitMs). With each of a few records waited for in full, whether it was
+  // written in the end or not, the time was up before the runtime was reached.
   let retryUntil = null;
   const writeRecord = (jobId, payload) => {
-    retryUntil ??= Date.now() + RECORD_RETRY_ALLOWANCE_MS;
+    retryUntil ??= Date.now() + sessionEndRecordWaitMs({ runtimeStays: keepSharedRuntime });
     try {
       writeJobFile(workspaceRoot, jobId, payload, { retryUntil });
     } catch (error) {
@@ -343,7 +346,11 @@ async function handleSessionEnd(input) {
     stopSessionJobs(cwd, sessionId, { keepSharedRuntime: true });
     // Loaded only here: every session start runs this hook too.
     const { stopJobsInSharedRuntime } = await import("./lib/codex.mjs");
-    await within(sessionEndWaitMs(800, 100), stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs), null);
+    await within(
+      sessionEndWaitMs(SESSION_END_STAYING_RUNTIME_WAIT_MS, SESSION_END_EXIT_RESERVE_MS),
+      stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs),
+      null
+    );
     return;
   }
 
@@ -368,7 +375,7 @@ async function handleSessionEnd(input) {
   // A runtime that works answers at once. One that takes the connection and stays silent gets
   // half a second, not the two that would use up the hook's time before the kill below.
   const shutdown = brokerEndpoint
-    ? await sendBrokerShutdown(brokerEndpoint, { timeoutMs: sessionEndWaitMs(500, 350) })
+    ? await sendBrokerShutdown(brokerEndpoint, { timeoutMs: sessionEndWaitMs(500, SESSION_END_STOP_RESERVE_MS) })
     : { connected: false, answered: false };
   // Its recorded process id is signalled only where that is known to be the runtime's: see
   // brokerPidToSignal.
