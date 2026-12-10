@@ -19,6 +19,7 @@ import {
   readBrokerCode,
   runsOutdatedCode,
   saveBrokerSession,
+  sendBrokerRetire,
   sendBrokerShutdown,
   waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
@@ -460,6 +461,14 @@ function keepDevServer(repo, env) {
 
 const cleanedThreads = (binDir) => readFakeState(binDir).backgroundCleaned ?? [];
 
+/** The dev server of a thread exited, or was stopped by hand: Codex no longer lists it. */
+function endDevServer(binDir, threadId) {
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  state.threads.find((thread) => thread.id === threadId).backgroundTerminals = [];
+  fs.writeFileSync(statePath, JSON.stringify(state));
+}
+
 test("a session's end stops what its finished --keep-processes job left running, while the runtime stays up for another session's job", async () => {
   const { repo, binDir, base, envA, envB, brokerFile } = setUpSessions();
   const kept = keepDevServer(repo, envA);
@@ -496,11 +505,7 @@ test("a kept command that has ended by itself no longer holds the runtime for it
   const { repo, binDir, base, envA, brokerFile } = setUpSessions();
   const kept = keepDevServer(repo, envA);
   const broker = JSON.parse(fs.readFileSync(brokerFile, "utf8"));
-  // The dev server exited, or was stopped by hand.
-  const statePath = path.join(binDir, "fake-codex-state.json");
-  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  state.threads.find((thread) => thread.id === kept.threadId).backgroundTerminals = [];
-  fs.writeFileSync(statePath, JSON.stringify(state));
+  endDevServer(binDir, kept.threadId);
 
   endSession(repo, base, "sess-b");
 
@@ -679,6 +684,57 @@ async function stopRuntimes(endpoints) {
   }
 }
 
+/** Has Codex in the runtime at `endpoint` start a dev server that outlives its turn. Returns the thread. */
+async function leaveDevServerRunning(endpoint, repo) {
+  const client = await openClient(endpoint);
+  const threadId = await client.startThread(repo);
+  const started = await client.request("turn/start", { threadId, input: text("start the dev server") });
+  assert.ok(started.result?.turn?.id, JSON.stringify(started));
+  await client.turnCompleted(threadId);
+  client.socket.destroy();
+  return threadId;
+}
+
+/**
+ * A stand-in for a runtime: answers each request with what `answer(message)` returns, after the
+ * lines `before(message)` gives, and keeps the requests it was sent in `asked`.
+ */
+async function startScriptedRuntime(answer, before = () => []) {
+  const endpoint = createBrokerEndpoint(makeTempDir("cxb-"));
+  const asked = [];
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.setEncoding("utf8");
+    socket.on("error", () => {});
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      for (let index = buffer.indexOf("\n"); index !== -1; index = buffer.indexOf("\n")) {
+        const message = JSON.parse(buffer.slice(0, index));
+        buffer = buffer.slice(index + 1);
+        asked.push(message);
+        for (const line of before(message)) {
+          socket.write(`${JSON.stringify(line)}\n`);
+        }
+        socket.write(`${JSON.stringify({ id: message.id, ...answer(message) })}\n`);
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(parseBrokerEndpoint(endpoint).path, resolve));
+  return {
+    endpoint,
+    asked,
+    methods: () => asked.map((message) => message.method),
+    close: () => {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      server.close();
+    }
+  };
+}
+
 test("an idle shared runtime that was started from other plugin scripts makes way for the next command", async () => {
   const repo = initTaskRepo();
   const binDir = makeTempDir();
@@ -737,7 +793,8 @@ test("a shared runtime that was started from other plugin scripts stays while an
     upsertJob(repo, { id: "task-running", status: "completed", pid: null });
 
     // A finished job left a dev server running in it with --keep-processes.
-    upsertJob(repo, { id: "task-kept", status: "completed", pid: null, keptProcessThreads: ["thr_kept"] });
+    const keptThread = await leaveDevServerRunning(first, repo);
+    upsertJob(repo, { id: "task-kept", status: "completed", pid: null, keptProcessThreads: [keptThread] });
     await sameRuntime("the runtime stopped with the commands a job kept running in it");
     upsertJob(repo, { id: "task-kept", status: "completed", pid: null, keptProcessThreads: [] });
 
@@ -758,6 +815,98 @@ test("a shared runtime that was started from other plugin scripts stays while an
     await worker.stop();
     await stopRuntimes(endpoints);
   }
+});
+
+test("kept commands that no longer run do not hold a runtime that was started from other plugin scripts", async () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  const env = buildEnv(binDir);
+  const endpoints = new Set();
+  const runtime = async () => {
+    const session = await ensureBrokerSession(repo, { env });
+    endpoints.add(session.endpoint);
+    return session.endpoint;
+  };
+  try {
+    const first = await runtime();
+    recordOtherCode(repo);
+    // The record of a job whose dev server went down with the runtime it ran in: Claude Code was
+    // killed, that runtime stopped by itself, and nothing took the record back. The Codex of the
+    // runtime that runs now has never heard of the thread.
+    upsertJob(repo, { id: "task-gone", status: "completed", pid: null, keptProcessThreads: ["thr_of_a_runtime_that_is_gone"] });
+    const second = await runtime();
+    assert.notEqual(second, first, "a record of commands in a runtime that is gone kept the old scripts running");
+    assert.equal(await waitForBrokerEndpoint(first, 150), false);
+
+    // A dev server that runs holds the runtime, and no longer does once it has ended.
+    const keptThread = await leaveDevServerRunning(second, repo);
+    upsertJob(repo, { id: "task-kept", status: "completed", pid: null, keptProcessThreads: [keptThread] });
+    recordOtherCode(repo);
+    assert.equal(await runtime(), second, "the runtime stopped with a dev server running in it");
+    endDevServer(binDir, keptThread);
+    await waitFor(async () => (await runtime()) !== second);
+    assert.equal(await waitForBrokerEndpoint(second, 150), false);
+  } finally {
+    await stopRuntimes(endpoints);
+  }
+});
+
+test("a runtime is asked to make way only once it has said that no kept command still runs in it", async (t) => {
+  const none = { result: { data: [], nextCursor: null } };
+  const devServer = { itemId: "cmd_bg_1", processId: "4242", command: "npm run dev" };
+  const retire = (message, otherwise) => (message.method === "broker/retire" ? { result: { retired: true } } : otherwise(message));
+  const scripted = async (answer, before) => {
+    const stub = await startScriptedRuntime((message) => retire(message, answer), before);
+    t.after(stub.close);
+    return stub;
+  };
+  const list = "thread/backgroundTerminals/list";
+
+  // Nothing kept: the one question is whether it makes way.
+  const idle = await scripted(() => none);
+  assert.equal(await sendBrokerRetire(idle.endpoint), true);
+  assert.deepEqual(idle.methods(), ["broker/retire"]);
+
+  // Codex there does not have the first thread and lists nothing for the second.
+  const stale = await scripted((message) =>
+    message.params.threadId === "thr_gone" ? { error: { code: -32600, message: "thread not found: thr_gone" } } : none
+  );
+  assert.equal(await sendBrokerRetire(stale.endpoint, { keptThreads: ["thr_gone", "thr_ended"] }), true);
+  assert.deepEqual(stale.methods(), [list, list, "broker/retire"]);
+
+  // A command on a later page of the list, with what Codex reports in between passed on first.
+  const running = await scripted(
+    (message) => (message.params.cursor === "page-2" ? { result: { data: [devServer], nextCursor: null } } : { result: { data: [], nextCursor: "page-2" } }),
+    () => [{ method: "warning", params: { threadId: null, message: "a setup warning" } }]
+  );
+  assert.equal(await sendBrokerRetire(running.endpoint, { keptThreads: ["thr_kept"] }), false);
+  assert.deepEqual(running.methods(), [list, list]);
+  assert.equal(running.asked[1].params.cursor, "page-2");
+
+  // Taken by another client, which may be gone again by the time the runtime is asked to stop.
+  const taken = await scripted(() => ({ error: { code: BUSY, message: "Shared Codex broker is busy.", data: { source: "codex-companion-broker", reason: "busy" } } }));
+  assert.equal(await sendBrokerRetire(taken.endpoint, { keptThreads: ["thr_kept"] }), false);
+  assert.deepEqual(taken.methods(), [list]);
+
+  // Codex turned the question away unread.
+  const overloaded = await scripted(() => ({ error: { code: BUSY, message: "Server overloaded; retry later." } }));
+  assert.equal(await sendBrokerRetire(overloaded.endpoint, { keptThreads: ["thr_kept"] }), false);
+  assert.deepEqual(overloaded.methods(), [list]);
+
+  // A list that never ends was not read to its end.
+  const endless = await scripted(() => ({ result: { data: [], nextCursor: "more" } }));
+  assert.equal(await sendBrokerRetire(endless.endpoint, { keptThreads: ["thr_kept"] }), false);
+  assert.equal(endless.methods().includes("broker/retire"), false);
+
+  // No answer about the kept commands within the time the command waits.
+  const quiet = net.createServer((socket) => socket.on("error", () => {}));
+  const quietEndpoint = createBrokerEndpoint(makeTempDir("cxb-"));
+  await new Promise((resolve) => quiet.listen(parseBrokerEndpoint(quietEndpoint).path, resolve));
+  t.after(() => quiet.close());
+  const started = Date.now();
+  assert.equal(await sendBrokerRetire(quietEndpoint, { keptThreads: ["thr_kept"], timeoutMs: 200 }), false);
+  assert.ok(Date.now() - started < 2000);
 });
 
 test("a runtime's code is named by the broker script and what it loads, not by where it is or its line endings", () => {

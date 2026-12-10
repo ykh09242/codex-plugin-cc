@@ -36,6 +36,9 @@ const BROKER_LOCK_STALE_MS = BROKER_STARTUP_TIMEOUT_MS + 15000;
 const BROKER_SHUTDOWN_TIMEOUT_MS = 2000;
 // How long a command waits for a runtime that runs other plugin scripts to say whether it makes way.
 const BROKER_RETIRE_TIMEOUT_MS = 1000;
+// What the shared runtime and Codex refuse a request with when they cannot take it right now
+// (BROKER_BUSY_RPC_CODE in app-server.mjs, which loads this module and so cannot lend it the name).
+const NOT_NOW_RPC_CODE = -32001;
 const DEFAULT_BROKER_SCRIPT = fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
 // The scripts a script loads from beside it: `from "./x.mjs"`, `import "./x.mjs"`, `import("./x.mjs")`.
 const RELATIVE_IMPORT = /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"'\n]+?\.mjs)["']/g;
@@ -439,37 +442,77 @@ export function runsOutdatedCode(theirs, mine) {
 }
 
 /**
- * Whether the repository's jobs still count on the runtime it has: a job of another process that
- * is under way, or commands a finished job left running in it with --keep-processes. A job list
- * that cannot be read counts as in use.
+ * What the repository's jobs still count on in the runtime it has. `busy` when a job of another
+ * process is under way, or the job list cannot be read. `keptThreads` are the threads a finished
+ * job left commands running in with --keep-processes, going by its record. The record outlasts
+ * those commands: nothing takes it back when they end by themselves, or when the runtime they ran
+ * in is gone (Claude Code was killed, or its session ended in another folder), so only the
+ * runtime can say whether anything of them still runs.
  */
-function runtimeIsInUse(cwd) {
+function readRuntimeUse(cwd) {
   let jobs;
   try {
     jobs = fs.existsSync(resolveStateFile(cwd)) ? loadState(cwd).jobs : [];
   } catch {
-    return true;
+    return { busy: true, keptThreads: [] };
   }
-  return jobs.some((job) => {
-    const active = job?.status === "queued" || job?.status === "running";
-    if (active) {
-      return job.pid !== process.pid && isJobWorkerAlive(job);
+  const keptThreads = new Set();
+  for (const job of jobs) {
+    if (job?.status === "queued" || job?.status === "running") {
+      if (job.pid !== process.pid && isJobWorkerAlive(job)) {
+        return { busy: true, keptThreads: [] };
+      }
+      continue;
     }
-    return Array.isArray(job?.keptProcessThreads) && job.keptProcessThreads.some(Boolean);
-  });
+    for (const threadId of Array.isArray(job?.keptProcessThreads) ? job.keptProcessThreads : []) {
+      if (threadId) {
+        keptThreads.add(threadId);
+      }
+    }
+  }
+  return { busy: false, keptThreads: [...keptThreads] };
+}
+
+/**
+ * Whether Codex in a runtime still lists commands running in the background of `threadId`. `ask`
+ * sends one request and resolves with the whole reply. A runtime that another client holds, or a
+ * Codex that turned the request away unread, cannot say, and that counts as running. Any other
+ * refusal means the Codex there does not have the thread, so nothing of it runs in that runtime.
+ */
+async function runsBackgroundCommands(ask, threadId) {
+  let cursor = null;
+  for (let page = 0; page < 5; page += 1) {
+    const reply = await ask("thread/backgroundTerminals/list", { threadId, ...(cursor ? { cursor } : {}) });
+    if (reply?.error) {
+      return reply.error.code === NOT_NOW_RPC_CODE;
+    }
+    if ((reply?.result?.data ?? []).length > 0) {
+      return true;
+    }
+    cursor = reply?.result?.nextCursor ?? null;
+    if (!cursor) {
+      return false;
+    }
+  }
+  // A list that goes on past these pages was not read to its end: not known to be empty.
+  return true;
 }
 
 /**
  * Asks a runtime to stop because the asking command runs other plugin scripts than it does.
- * It stops only when nothing else is connected to it, and answers either way. Resolves with
- * whether it is stopping; a runtime that does not know the request, cannot be reached or does
- * not answer in time is not.
+ * `keptThreads` are the threads the repository's job records name as having commands kept running
+ * in them. The runtime is asked about each first, on the same connection, and is left as it is
+ * when one still has any. It stops only when nothing else is connected to it, and answers either
+ * way. Resolves with whether it is stopping; a runtime that does not know the request, cannot be
+ * reached or does not answer in time is not.
  */
-export async function sendBrokerRetire(endpoint, { timeoutMs = BROKER_RETIRE_TIMEOUT_MS } = {}) {
+export async function sendBrokerRetire(endpoint, { timeoutMs = BROKER_RETIRE_TIMEOUT_MS, keptThreads = [] } = {}) {
   return new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
     let settled = false;
     let buffer = "";
+    let nextId = 1;
+    const waiting = new Map();
     const finish = (retired) => {
       if (settled) {
         return;
@@ -480,24 +523,40 @@ export async function sendBrokerRetire(endpoint, { timeoutMs = BROKER_RETIRE_TIM
       resolve(retired);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
+    const ask = (method, params) =>
+      new Promise((answer) => {
+        const id = nextId;
+        nextId += 1;
+        waiting.set(id, answer);
+        socket.write(`${JSON.stringify({ id, method, params })}\n`);
+      });
+    const askToRetire = async () => {
+      for (const threadId of keptThreads) {
+        if (await runsBackgroundCommands(ask, threadId)) {
+          return false;
+        }
+      }
+      return (await ask("broker/retire", {}))?.result?.retired === true;
+    };
     socket.setEncoding("utf8");
     socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ id: 1, method: "broker/retire", params: {} })}\n`);
+      askToRetire().then(finish, () => finish(false));
     });
     socket.on("data", (chunk) => {
       buffer += chunk;
       for (let newline = buffer.indexOf("\n"); newline !== -1; newline = buffer.indexOf("\n")) {
         const line = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
-        let answer = null;
+        let message = null;
         try {
-          answer = JSON.parse(line);
+          message = JSON.parse(line);
         } catch {
           continue;
         }
-        if (answer?.id === 1) {
-          finish(answer.result?.retired === true);
-          return;
+        // Answers only: while it answers, the runtime also passes on what Codex reports.
+        if (message?.id !== undefined && !message.method) {
+          waiting.get(message.id)?.(message);
+          waiting.delete(message.id);
         }
       }
     });
@@ -513,10 +572,14 @@ export async function sendBrokerRetire(endpoint, { timeoutMs = BROKER_RETIRE_TIM
  */
 async function retireOutdatedBroker(cwd, session, options) {
   const scriptPath = options.scriptPath ?? DEFAULT_BROKER_SCRIPT;
-  if (!runsOutdatedCode(session.code, brokerCodeFor(scriptPath)) || runtimeIsInUse(cwd)) {
+  if (!runsOutdatedCode(session.code, brokerCodeFor(scriptPath))) {
     return false;
   }
-  return sendBrokerRetire(session.endpoint);
+  const use = readRuntimeUse(cwd);
+  if (use.busy) {
+    return false;
+  }
+  return sendBrokerRetire(session.endpoint, { keptThreads: use.keptThreads });
 }
 
 export async function ensureBrokerSession(cwd, options = {}) {
