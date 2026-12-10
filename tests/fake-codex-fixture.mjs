@@ -514,6 +514,7 @@ function finishTurnThenQueued(threadId, turnId, items) {
 
 // A turn played from a list of steps, for sequences the fixed behaviors do not cover:
 //   { wait: ms }                     a pause
+//   { waitFor: file }                a pause until the file exists: the test says when to go on
 //   { started: true }                turn/started for the current turn
 //   { message: text, phase }         a completed agent message (phase defaults to final_answer)
 //   { notify: { method, params } }   any notification; "$thread" and "$turn" are filled in
@@ -533,6 +534,10 @@ function runTurnScript(threadId, firstTurnId, steps) {
     const step = steps[index];
     if (step.wait) {
       setTimeout(() => play(index + 1), step.wait);
+      return;
+    }
+    if (step.waitFor) {
+      setTimeout(() => play(fs.existsSync(step.waitFor) ? index + 1 : index), 10);
       return;
     }
     if (step.started) {

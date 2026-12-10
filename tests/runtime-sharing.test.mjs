@@ -153,6 +153,17 @@ const subagentNamed = (threadId, parentThreadId) => (message) =>
   message.method === "thread/started" && message.params.thread?.id === threadId && message.params.thread.parentThreadId === parentThreadId;
 
 /**
+ * A step for a scripted turn that waits until the test calls `goOn`. The runtime notes for a
+ * stream what the stream's turn says of its subagents, and it has the stream only once its answer
+ * to the turn's start is out. A test that calls `goOn` when it has that answer knows the runtime
+ * is past it, which a fixed pause in the script leaves to how busy the machine is.
+ */
+function scriptGate() {
+  const file = path.join(makeTempDir(), "go-on");
+  return { step: { waitFor: file }, goOn: () => fs.writeFileSync(file, "") };
+}
+
+/**
  * Has the client leave: the way one that was stopped does, or with `settled` the way a run that
  * came to its end does, which says so first. Returns once Codex has told the runtime how the turn
  * of each thread in `asked` stands. The runtime asks for what it does about a thread as that
@@ -326,11 +337,12 @@ test("a turn whose client went away takes its subagents' turns and background co
     await leaveDevServer(unrelated);
 
     const item = (method, thread, turn, fields) => ({ notify: { method, params: { threadId: thread, turnId: turn, item: fields } } });
+    const gate = scriptGate();
     fs.writeFileSync(
       scriptFile,
       JSON.stringify([
         { started: true },
-        { wait: 100 },
+        gate.step,
         // Codex says of a thread it starts whose subagent it is,
         { notify: { method: "thread/started", params: { thread: { id: working, parentThreadId: "$thread" } } } },
         { notify: { method: "thread/started", params: { thread: { id: unrelated, parentThreadId: null } } } },
@@ -350,6 +362,7 @@ test("a turn whose client went away takes its subagents' turns and background co
     );
     const started = await owner.request("turn/start", { threadId, input: text("follow the script") });
     assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    gate.goOn();
     await owner.notified((message) => message.method === "item/started" && message.params.item?.type === "subAgentActivity");
 
     // Claude Code stopped the command that followed the turn.
@@ -385,13 +398,14 @@ test("a turn whose client went away takes its subagents' turns and background co
 // tells it how the client left.
 async function startRunThatEndsUnreported(owner, broker, scriptFile, subagents, work = "") {
   const threadId = await owner.startThread(broker.repo);
+  const gate = scriptGate();
   fs.writeFileSync(
     scriptFile,
     JSON.stringify([
       { started: true },
       // Past the answer to the turn's start: the broker notes what a stream is told, and it has
       // the stream only once that answer is out.
-      { wait: 100 },
+      gate.step,
       ...subagents.map((id) => ({ notify: { method: "thread/started", params: { thread: { id, parentThreadId: "$thread" } } } })),
       { message: "done" },
       { end: "completed", silent: true }
@@ -399,6 +413,7 @@ async function startRunThatEndsUnreported(owner, broker, scriptFile, subagents, 
   );
   const started = await owner.request("turn/start", { threadId, input: text(`follow the script${work}`) });
   assert.ok(started.result?.turn?.id, JSON.stringify(started));
+  gate.goOn();
   await owner.notified(subagentNamed(subagents.at(-1), threadId));
   // Codex has the turn down as over, and has not said so.
   await waitFor(async () => {
@@ -509,12 +524,14 @@ test("a turn that Codex says is running only after the runtime stopped waiting i
     assert.ok(left.result?.turn?.id, JSON.stringify(left));
     await owner.turnCompleted(done);
     const threadId = await owner.startThread(broker.repo);
+    const gate = scriptGate();
     fs.writeFileSync(
       scriptFile,
-      JSON.stringify([{ started: true }, { wait: 100 }, { notify: { method: "thread/started", params: { thread: { id: done, parentThreadId: "$thread" } } } }])
+      JSON.stringify([{ started: true }, gate.step, { notify: { method: "thread/started", params: { thread: { id: done, parentThreadId: "$thread" } } } }])
     );
     const started = await owner.request("turn/start", { threadId, input: text("follow the script and start the dev server") });
     assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    gate.goOn();
     await owner.notified(subagentNamed(done, threadId));
 
     // Claude Code stopped the command that followed the turn, which goes on running.
