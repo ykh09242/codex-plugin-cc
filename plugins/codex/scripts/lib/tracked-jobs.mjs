@@ -265,6 +265,26 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
+/**
+ * What to say when part of a finished run's record could not be written: which part, and what
+ * that costs. The job file holds the result, which /codex:result shows and /codex:undo goes by.
+ * The job list is brought in line with the job file by the next command that lists jobs; with
+ * neither written, that command finds the job still "running" and its worker gone, and records
+ * it as failed. A run whose result is saved is found like any other.
+ *
+ * @param {Array<{ what: "result" | "list" | "log", message: string }>} failures
+ */
+function describeRecordingFailure(failures) {
+  const missed = new Set(failures.map((failure) => failure.what));
+  const reasons = failures.map((failure) => failure.message).join("; ");
+  if (missed.has("result")) {
+    const listed = missed.has("list") ? " and /codex:status will list the job as failed" : "";
+    return `Warning: the run finished, but its result could not be saved, so /codex:result and /codex:undo will not have it${listed}: ${reasons}`;
+  }
+  const parts = [missed.has("list") ? "the job list" : null, missed.has("log") ? "the job's log" : null].filter(Boolean).join(" and ");
+  return `Warning: the run finished and its result is saved, but ${parts} could not be written: ${reasons}`;
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
   // Taken before the record says that the job runs, so that the record names its worker: the
   // process id alone is another process's once the worker is gone (see claimWorkerIdentity).
@@ -335,14 +355,14 @@ async function runAsWorker(job, runner, options, worker) {
   // tried on its own, and the next command that lists jobs brings the index in line with the job
   // file when only the index was missed.
   const recordingErrors = [];
-  const record = (write) => {
+  const record = (what, write) => {
     try {
       write();
     } catch (error) {
-      recordingErrors.push(error instanceof Error ? error.message : String(error));
+      recordingErrors.push({ what, message: error instanceof Error ? error.message : String(error) });
     }
   };
-  record(() =>
+  record("result", () =>
     writeJobFile(job.workspaceRoot, job.id, {
       ...runningRecord,
       status: completionStatus,
@@ -359,7 +379,7 @@ async function runAsWorker(job, runner, options, worker) {
       rendered: execution.rendered
     })
   );
-  record(() =>
+  record("list", () =>
     upsertJob(job.workspaceRoot, {
       id: job.id,
       status: completionStatus,
@@ -375,13 +395,19 @@ async function runAsWorker(job, runner, options, worker) {
       ...resolved
     })
   );
-  record(() => appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered));
+  const logFile = options.logFile ?? job.logFile ?? null;
+  record("log", () => appendLogBlock(logFile, "Final output", execution.rendered));
   if (recordingErrors.length > 0) {
+    const warning = describeRecordingFailure(recordingErrors);
     // Not a `[codex] ` line: those are progress, which the commands and `command-output` leave out
-    // of what the user is shown, and this is the only word of a run the later commands may not find.
-    process.stderr.write(
-      `Warning: the run finished, but part of its record could not be written, so /codex:status, /codex:result, /codex:undo or --resume may not find it: ${recordingErrors.join("; ")}\n`
-    );
+    // of what the user is shown, and this is the only word of what the later commands will lack.
+    process.stderr.write(`${warning}\n`);
+    // The worker of a background job has no stderr that anyone reads: its log is the place left.
+    try {
+      appendLogLine(logFile, warning);
+    } catch {
+      // The log is what could not be written.
+    }
   }
   return execution;
 }

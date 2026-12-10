@@ -292,10 +292,74 @@ test("a final log line that cannot be written does not turn a finished run into 
 
   // The user is told, and in a line that is not taken for progress: the commands leave `[codex] `
   // lines out of what they return, and so does `command-output` for a command that was moved to
-  // the background.
+  // the background. It says what was missed, and that the result is there: the later commands
+  // find this run like any other.
   const warning = written.join("");
-  assert.match(warning, /^Warning: the run finished, but part of its record could not be written, so .*\/codex:result.*: .+\n$/);
+  assert.match(warning, /^Warning: the run finished and its result is saved, but the job's log could not be written: .+\n$/);
+  assert.doesNotMatch(warning, /\/codex:/);
   assert.equal(renderCommandOutput(`[codex] Turn started (turn_1).\n${warning}ok\n\n[exited with code 0]\n`), `${warning}ok\n`);
+});
+
+/** Runs a job to its end while the files named cannot be put in place, as when another program holds them. */
+async function finishWhileHeld(t, jobId, isHeld) {
+  const workspace = makeTempDir();
+  const logFile = path.join(makeTempDir(), "job.log");
+  const job = { id: jobId, workspaceRoot: workspace, title: "Codex Task", jobClass: "task", logFile };
+  const written = [];
+  const originalWrite = process.stderr.write;
+  const originalRename = fs.renameSync;
+  t.after(() => {
+    process.stderr.write = originalWrite;
+  });
+  const execution = await runTrackedJob(job, async () => {
+    // From here on: the record that the job runs is written, its last ones are not.
+    t.mock.method(fs, "renameSync", (from, to) => {
+      if (isHeld(String(to), workspace)) {
+        throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`), { code: "EPERM" });
+      }
+      return originalRename(from, to);
+    });
+    process.stderr.write = (chunk) => {
+      written.push(String(chunk));
+      return true;
+    };
+    return { exitStatus: 0, threadId: "thr_1", turnId: "turn_1", payload: { rawOutput: "ok" }, rendered: "ok\n", summary: "ok" };
+  });
+  process.stderr.write = originalWrite;
+  t.mock.restoreAll();
+  return { workspace, logFile, execution, warning: written.join("") };
+}
+
+test("a result that cannot be saved is said to be what is missing, on stderr and in the job's log", async (t) => {
+  const jobFile = (workspace) => resolveJobFile(workspace, "task-held");
+  const { workspace, logFile, execution, warning } = await finishWhileHeld(t, "task-held", (to, root) => path.resolve(to) === path.resolve(jobFile(root)));
+
+  // The run stands, and the job list has it as finished.
+  assert.equal(execution.payload.rawOutput, "ok");
+  assert.equal(loadState(workspace).jobs.find((entry) => entry.id === "task-held").status, "completed");
+  // The job file is the one from the job's start: it has no result for /codex:result to show
+  // or for /codex:undo to go by, and the warning says that and no more.
+  assert.equal(JSON.parse(fs.readFileSync(jobFile(workspace), "utf8")).status, "running");
+  assert.match(warning, /^Warning: the run finished, but its result could not be saved, so \/codex:result and \/codex:undo will not have it: EPERM.+\n$/);
+  assert.doesNotMatch(warning, /\/codex:status|--resume/);
+  // A background job's worker writes its stderr nowhere: the job's log has the warning too.
+  const log = fs.readFileSync(logFile, "utf8");
+  assert.ok(log.includes(warning.trimEnd()), log);
+  assert.match(log, /Final output\nok\n/);
+});
+
+test("with neither the result nor the job list written, the warning says how the job will be listed", async (t) => {
+  const { workspace, logFile, execution, warning } = await finishWhileHeld(t, "task-lost", () => true);
+
+  assert.equal(execution.payload.rawOutput, "ok");
+  // Both still say that the job runs. The next command that lists jobs finds its worker gone.
+  assert.equal(loadState(workspace).jobs.find((entry) => entry.id === "task-lost").status, "running");
+  assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(workspace, "task-lost"), "utf8")).status, "running");
+  assert.match(
+    warning,
+    /^Warning: the run finished, but its result could not be saved, so \/codex:result and \/codex:undo will not have it and \/codex:status will list the job as failed: EPERM.+; .*EPERM.+\n$/
+  );
+  assert.ok(fs.readFileSync(logFile, "utf8").includes(warning.trimEnd()));
 });
 
 test("result with the id of a job that is still running says so", () => {
