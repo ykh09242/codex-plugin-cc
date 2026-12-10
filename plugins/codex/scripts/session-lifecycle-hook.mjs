@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { isJobWorkerAlive, isProcessAlive, startedBeforeLastBoot, terminateProcessTree } from "./lib/process.mjs";
+import { isJobWorkerAlive, isProcessAlive, startedBeforeLastBoot, terminateProcessTree, terminateProcessTrees } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -84,6 +84,13 @@ function keptProcessThreads(job) {
 
 // Set when a wait on the runtime was given up on: its request still holds the connection open.
 let gaveUpOnAWait = false;
+// Set when part of the cleanup failed. The hook goes on with the rest, and says so as it exits.
+let failed = false;
+
+function reportFailure(message) {
+  failed = true;
+  process.stderr.write(`[codex] ${message}\n`);
+}
 
 /** The promise's value, or `fallback` when it fails or takes longer than `ms`. */
 function within(ms, promise, fallback) {
@@ -176,19 +183,26 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
   }
 
   const stoppedLogs = [];
+  const unwritten = [];
+  // A record that cannot be written (another program holds the file, the disk is full) does not
+  // undo the rest: the list still says what became of every job.
+  const writeRecord = (jobId, payload) => {
+    try {
+      writeJobFile(workspaceRoot, jobId, payload);
+    } catch (error) {
+      unwritten.push(`${jobId} (${error instanceof Error ? error.message : String(error)})`);
+    }
+  };
   updateState(workspaceRoot, (state) => {
     const ending = state.jobs.filter(endsWithSession);
     const active = ending.filter(isActiveJob);
     const stopStartedAt = Date.now();
-    for (const job of active) {
-      try {
-        // On Windows a tree kill also ends the shared runtime when this job's worker started it;
-        // another session's jobs still run there.
-        terminateProcessTree(job.pid ?? Number.NaN, { tree: !keepSharedRuntime });
-      } catch {
-        // Ignore teardown failures during session shutdown.
-      }
-    }
+    // All of them at once: see terminateProcessTrees. On Windows a tree kill also ends the shared
+    // runtime when one of these workers started it; another session's jobs still run there.
+    terminateProcessTrees(
+      active.map((job) => job.pid),
+      { tree: !keepSharedRuntime }
+    );
     waitForWorkersToExit(active.map((job) => job.pid));
 
     // What a worker recorded before it was stopped stands, as it does for /codex:cancel. A failure
@@ -227,7 +241,7 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
         }
         Object.assign(job, kept);
         if (stored && keptProcessThreads(stored).length > 0) {
-          writeJobFile(workspaceRoot, job.id, { ...stored, ...kept });
+          writeRecord(job.id, { ...stored, ...kept });
         }
         continue;
       }
@@ -236,7 +250,7 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
       // What the worker recorded of the run stays (its output so far, the files it changed); the
       // text it rendered for a failed run does not.
       const { rendered: _rendered, ...recorded } = stored ?? job;
-      writeJobFile(workspaceRoot, job.id, { ...recorded, ...patch, cancelledAt: timestamp });
+      writeRecord(job.id, { ...recorded, ...patch, cancelledAt: timestamp });
       stoppedLogs.push(job.logFile ?? stored?.logFile ?? null);
     }
   });
@@ -246,6 +260,22 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
     } catch {
       // The log is for a reader; the record above is what the commands go by.
     }
+  }
+  if (unwritten.length > 0) {
+    reportFailure(`Stopped this session's Codex jobs, but could not write the record of ${unwritten.join(", ")}.`);
+  }
+}
+
+/**
+ * cleanupSessionJobs, with a failure reported instead of thrown. Whatever went wrong with the
+ * job list, the runtime is still stopped, or told to stop what this session's jobs run in it:
+ * by then the workers are stopped, and nothing else would stop what they left there.
+ */
+function stopSessionJobs(cwd, sessionId, options) {
+  try {
+    cleanupSessionJobs(cwd, sessionId, options);
+  } catch (error) {
+    reportFailure(`Could not record this session's Codex jobs as stopped: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -279,7 +309,7 @@ async function handleSessionEnd(input) {
           (job) => job.sessionId === sessionId && ((isActiveJob(job) && !job.runtimeEndpoint) || keptProcessThreads(job).length > 0)
         )
       : [];
-    cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime: true });
+    stopSessionJobs(cwd, sessionId, { keepSharedRuntime: true });
     // Loaded only here: every session start runs this hook too.
     const { stopJobsInSharedRuntime } = await import("./lib/codex.mjs");
     await within(sessionEndWaitMs(800, 100), stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs), null);
@@ -303,7 +333,7 @@ async function handleSessionEnd(input) {
 
   // First what needs no answer from anyone: the session's jobs are stopped and recorded even when
   // the runtime then keeps the hook waiting.
-  cleanupSessionJobs(cwd, sessionId);
+  stopSessionJobs(cwd, sessionId);
 
   // A runtime that works answers at once. One that takes the connection and stays silent gets
   // half a second, not the two that would use up the hook's time before the kill below.
@@ -338,9 +368,12 @@ async function main() {
 
   if (eventName === "SessionEnd") {
     await handleSessionEnd(input);
+    if (failed) {
+      process.exitCode = 1;
+    }
     if (gaveUpOnAWait) {
       // The request that was given up on still holds its connection open.
-      process.exit(0);
+      process.exit(failed ? 1 : 0);
     }
   }
 }

@@ -50,17 +50,22 @@ const RELATIVE_IMPORT = /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"'\n]+?\.mjs)
 // cut off with whatever it had left to do.
 const DEFAULT_SESSION_END_BUDGET_MS = 1500;
 const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+// Claude Code's clock starts before the hook's own: it starts a shell, and the shell starts node.
+// Measured on Windows, that takes about 50 ms through Git Bash and about 150 ms through PowerShell.
+const SESSION_END_START_ALLOWANCE_MS = 150;
 const SHORTEST_SESSION_END_WAIT_MS = 100;
 
 /**
  * How long the session-end hook may wait on the runtime: `limitMs`, or less when that would not
  * leave `reserveMs` of the hook's time for the kills and the state update that follow the wait.
- * `elapsedMs` is how long the hook has been running.
+ * `elapsedMs` is how long the hook has been running by its own clock, which the time it took to
+ * start the hook is added to.
  */
 export function sessionEndWaitMs(limitMs, reserveMs, { env = process.env, elapsedMs = process.uptime() * 1000 } = {}) {
   const raised = Number(env[SESSION_END_BUDGET_ENV]);
   const budgetMs = Number.isFinite(raised) && raised > 0 ? raised : DEFAULT_SESSION_END_BUDGET_MS;
-  return Math.max(SHORTEST_SESSION_END_WAIT_MS, Math.min(limitMs, budgetMs - reserveMs - elapsedMs));
+  const leftMs = budgetMs - SESSION_END_START_ALLOWANCE_MS - reserveMs - elapsedMs;
+  return Math.max(SHORTEST_SESSION_END_WAIT_MS, Math.min(limitMs, leftMs));
 }
 
 /**

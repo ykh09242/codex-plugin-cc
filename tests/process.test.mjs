@@ -3,7 +3,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import process from "node:process";
 
-import { isJobWorkerAlive, spawnInvocation, startedBeforeLastBoot, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import {
+  isJobWorkerAlive,
+  spawnInvocation,
+  startedBeforeLastBoot,
+  terminateProcessTree,
+  terminateProcessTrees
+} from "../plugins/codex/scripts/lib/process.mjs";
 
 const PROCESS_MODULE_URL = new URL("../plugins/codex/scripts/lib/process.mjs", import.meta.url).href;
 
@@ -167,6 +173,62 @@ test("terminateProcessTree treats missing POSIX processes as already stopped", (
 
   assert.equal(outcome.attempted, true);
   assert.equal(outcome.delivered, false);
+});
+
+test("terminateProcessTrees ends several Windows processes with one taskkill", () => {
+  const calls = [];
+  const taskkill = (command, args, options) => {
+    calls.push({ command, args, shell: options.shell });
+    // One of the ids named no process any more: taskkill says so, and ends the others.
+    return { command, args, status: 128, signal: null, stdout: "", stderr: 'ERROR: The process "99" not found.', error: null };
+  };
+
+  terminateProcessTrees([1234, null, 5678, 1234, undefined, 0, 99], { platform: "win32", runCommandImpl: taskkill });
+  assert.deepEqual(calls, [{ command: "taskkill", args: ["/PID", "1234", "/PID", "5678", "/PID", "99", "/T", "/F"], shell: false }]);
+
+  calls.length = 0;
+  terminateProcessTrees([1234, 5678], { platform: "win32", tree: false, runCommandImpl: taskkill });
+  assert.deepEqual(calls[0].args, ["/PID", "1234", "/PID", "5678", "/F"]);
+
+  // One process, or none, goes the way a single kill does.
+  calls.length = 0;
+  terminateProcessTrees([1234], { platform: "win32", runCommandImpl: taskkill, isAliveImpl: () => false });
+  assert.deepEqual(calls[0].args, ["/PID", "1234", "/T", "/F"]);
+  calls.length = 0;
+  terminateProcessTrees([null, undefined], { platform: "win32", runCommandImpl: taskkill });
+  assert.deepEqual(calls, []);
+});
+
+test("terminateProcessTrees never throws, and goes one by one where taskkill cannot be started", () => {
+  const killed = [];
+  const noTaskkill = (command, args) => ({
+    command,
+    args,
+    status: 0,
+    signal: null,
+    stdout: "",
+    stderr: "",
+    error: Object.assign(new Error("spawnSync taskkill ENOENT"), { code: "ENOENT" })
+  });
+  terminateProcessTrees([1234, 5678], { platform: "win32", runCommandImpl: noTaskkill, killImpl: (pid) => killed.push(pid) });
+  assert.deepEqual(killed, [1234, 5678]);
+
+  // Elsewhere each process group gets its signal; one that cannot be signaled does not stop the rest.
+  const signaled = [];
+  terminateProcessTrees([1234, 5678], {
+    platform: "linux",
+    killImpl(pid, signal) {
+      signaled.push([pid, signal]);
+      if (Math.abs(pid) === 1234) {
+        throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      }
+    }
+  });
+  assert.deepEqual(signaled, [
+    [-1234, "SIGTERM"],
+    [1234, "SIGTERM"],
+    [-5678, "SIGTERM"]
+  ]);
 });
 
 test("something that started before the system last did cannot be running any more", () => {

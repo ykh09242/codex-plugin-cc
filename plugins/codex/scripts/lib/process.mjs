@@ -224,6 +224,39 @@ export function terminateProcessTree(pid, options = {}) {
   }
 }
 
+/**
+ * Ends several process trees. Best effort: it does not throw, and an id that names no process is
+ * no failure. On Windows one `taskkill` takes them all. Started once per process it costs over a
+ * tenth of a second each, time a session's end does not have for more than a few jobs.
+ */
+export function terminateProcessTrees(pids, options = {}) {
+  const targets = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  const oneByOne = () => {
+    for (const pid of targets) {
+      try {
+        terminateProcessTree(pid, options);
+      } catch {
+        // Best effort.
+      }
+    }
+  };
+  if ((options.platform ?? process.platform) !== "win32" || targets.length < 2) {
+    oneByOne();
+    return;
+  }
+  const runCommandImpl = options.runCommandImpl ?? runCommand;
+  const result = runCommandImpl("taskkill", [...targets.flatMap((pid) => ["/PID", String(pid)]), ...(options.tree === false ? [] : ["/T"]), "/F"], {
+    cwd: options.cwd,
+    env: options.env,
+    // No shell, for the reason terminateProcessTree gives.
+    shell: false
+  });
+  if (result.error) {
+    // No taskkill to start: each on its own, which falls back to a plain kill.
+    oneByOne();
+  }
+}
+
 export function formatCommandFailure(result) {
   const parts = [`${result.command} ${result.args.join(" ")}`.trim()];
   if (result.signal) {

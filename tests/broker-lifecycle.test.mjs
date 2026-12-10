@@ -39,19 +39,24 @@ test("waitForBrokerEndpoint stops waiting once the broker process has exited", a
 });
 
 test("the session-end hook's waits on the runtime shrink as the hook's time runs out", () => {
-  // Half a second for the runtime's answer, with 350 ms kept for the work after it.
+  // Half a second for the runtime's answer, with 350 ms kept for the work after it. Of the 1.5
+  // seconds Claude Code gives, 150 ms are taken to have passed before the hook's own clock started:
+  // Claude Code starts a shell, and the shell starts node.
   const waitAt = (elapsedMs, env = {}) => sessionEndWaitMs(500, 350, { env, elapsedMs });
   assert.equal(waitAt(250), 500);
-  assert.equal(waitAt(900), 250);
+  assert.equal(waitAt(500), 500);
+  assert.equal(waitAt(750), 250);
   // Never less than a working runtime needs to answer.
-  assert.equal(waitAt(1400), 100);
+  assert.equal(waitAt(900), 100);
   assert.equal(waitAt(5000), 100);
+  // The last wait of a hook that has nothing left to do after it but exit.
+  assert.equal(sessionEndWaitMs(800, 100, { env: {}, elapsedMs: 850 }), 400);
 
   // The user raised the time Claude Code gives SessionEnd hooks.
   assert.equal(waitAt(1400, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "5000" }), 500);
-  assert.equal(waitAt(4400, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "5000" }), 250);
+  assert.equal(waitAt(4250, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "5000" }), 250);
   // A value that is no time at all leaves the default.
-  assert.equal(waitAt(900, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "soon" }), 250);
-  assert.equal(waitAt(900, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "0" }), 250);
-  assert.equal(waitAt(900, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "" }), 250);
+  assert.equal(waitAt(750, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "soon" }), 250);
+  assert.equal(waitAt(750, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "0" }), 250);
+  assert.equal(waitAt(750, { CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "" }), 250);
 });
