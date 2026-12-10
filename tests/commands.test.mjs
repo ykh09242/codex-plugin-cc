@@ -325,6 +325,9 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
   );
   assert.match(readme, /A Codex task that needs longer ends there, and the rescue result says that Claude Code stopped it/);
   assert.match(readme, /set `BASH_DEFAULT_TIMEOUT_MS` to more than the task may take, in milliseconds/);
+  // A rescue subagent in the background meets a second limit in `claude -p`, with a setting of its own.
+  assert.match(readme, /With `--background` under `claude -p` a second limit applies/);
+  assert.match(readme, /also set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` to more than the task may take, or to `0` for no limit/);
   // An answer too long to show comes back as a preview and a file that still has the progress lines.
   assert.match(agent, /print that file once with `command-output "<saved file>"` and return what it prints/);
   assert.match(agent, /return the preview Claude Code shows, followed by one line saying that `\/codex:result` shows the whole answer/);
