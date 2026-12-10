@@ -19,7 +19,7 @@ import {
 } from "./runtime-helpers.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { sendBrokerShutdown, waitForBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
+import { isProcessAlive, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 
 const BROKER_LIFECYCLE = path.join(PLUGIN_ROOT, "scripts", "lib", "broker-lifecycle.mjs");
 
@@ -250,9 +250,76 @@ const hasExited = (child) => child.exitCode !== null || child.signalCode !== nul
 // running then. Its clock starts before it starts the hook's shell; the time taken here starts
 // with node itself, so a hook that passes has that much less to spare in a session.
 const SESSION_END_BUDGET_MS = 1500;
-const withinBudget = (ended) => assert.ok(ended.elapsedMs < SESSION_END_BUDGET_MS, `the hook took ${ended.elapsedMs} ms`);
 
-test("a session's end stops its job and a runtime that never answers within the time Claude Code gives the hook", async (t) => {
+// The hook keeps that time on two assumptions about the machine, which it has built in as the
+// allowance it makes for its own start and as the time it keeps back for stopping the runtime:
+// that starting a process takes no more than 150 ms, and stopping one no more than 350.
+const START_ALLOWANCE_MS = 150;
+const STOP_RESERVE_MS = 350;
+const BUDGET_RUNS = 3;
+
+// How long this machine takes right now to start a process and to stop one the way the hook does:
+// the slower of two tries each.
+async function measureMachine() {
+  const machine = { startMs: 0, stopMs: 0 };
+  for (let sample = 0; sample < 2; sample += 1) {
+    const startedAt = Date.now();
+    await new Promise((resolve) => {
+      spawn(process.execPath, ["-e", ""], { stdio: "ignore", windowsHide: true }).on("close", resolve);
+    });
+    machine.startMs = Math.max(machine.startMs, Date.now() - startedAt);
+
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+    const closed = new Promise((resolve) => child.on("close", resolve));
+    await new Promise((resolve) => child.on("spawn", resolve));
+    const stopAt = Date.now();
+    try {
+      terminateProcessTree(child.pid);
+    } catch {
+      child.kill("SIGKILL");
+    }
+    machine.stopMs = Math.max(machine.stopMs, Date.now() - stopAt);
+    await closed;
+  }
+  return machine;
+}
+
+// A test that also times the hook. What a hook takes in a test run is its own time plus what the
+// other test files' processes take from the machine at that moment: with every file running on
+// Windows, taskkill needed 0.4 to 0.7 seconds to stop a process and the hook 1.6 to 2.0, where
+// alone it needs 0.85. So everything else the scenario checks has to hold on every run, and the
+// time is judged like this: a scenario whose hook ran over is set up and run again, three times
+// at most, and one run within the time is enough, since a hook that waits too long by its own
+// rules is over on every run. When no run is, the two assumptions are measured. On a machine that
+// meets them the hook is at fault and the test fails. On one that does not, the runs say nothing
+// about the hook, and the test is skipped with the figures.
+function testWithinBudget(name, scenario) {
+  test(name, async (t) => {
+    const times = [];
+    for (let run = 0; run < BUDGET_RUNS; run += 1) {
+      let elapsedMs = null;
+      await scenario(t, (ended) => {
+        elapsedMs = ended.elapsedMs;
+      });
+      assert.notEqual(elapsedMs, null, "the scenario did not say what its hook took");
+      if (elapsedMs < SESSION_END_BUDGET_MS) {
+        return;
+      }
+      times.push(`${elapsedMs} ms`);
+    }
+    const machine = await measureMachine();
+    const figures =
+      `the hook took ${times.join(", ")}, each over the ${SESSION_END_BUDGET_MS} ms Claude Code gives it; ` +
+      `starting a process took ${machine.startMs} ms and stopping one ${machine.stopMs} ms`;
+    if (machine.startMs > START_ALLOWANCE_MS || machine.stopMs > STOP_RESERVE_MS) {
+      t.skip(`this machine is too busy to time the hook: ${figures}`);
+      return;
+    }
+    assert.fail(figures);
+  });
+}
+
+testWithinBudget("a session's end stops its job and a runtime that never answers within the time Claude Code gives the hook", async (t, withinBudget) => {
   let worker = null;
   const { repo, env, runtime, brokerFile, connections, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
     worker = sleeper();
@@ -280,7 +347,7 @@ test("a session's end stops its job and a runtime that never answers within the 
   assert.equal(fs.existsSync(brokerFile), false);
 });
 
-test("a session's end does not wait out a silent runtime that stays up for another session's job", async (t) => {
+testWithinBudget("a session's end does not wait out a silent runtime that stays up for another session's job", async (t, withinBudget) => {
   let ownWorker = null;
   let otherWorker = null;
   const { repo, env, runtime, brokerFile, connections, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
@@ -311,7 +378,7 @@ test("a session's end does not wait out a silent runtime that stays up for anoth
   assert.ok(fs.existsSync(brokerFile));
 });
 
-test("a session's end with several running jobs stays within its time while a silent runtime holds another session's dev server", async (t) => {
+testWithinBudget("a session's end with several running jobs stays within its time while a silent runtime holds another session's dev server", async (t, withinBudget) => {
   const workers = [];
   const { repo, env, runtime, brokerFile, connections, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
     for (let index = 0; index < 5; index += 1) {
