@@ -278,9 +278,10 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
   const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
 
   // A run that outlasts the Bash call is moved to the background (after three minutes when the
-  // subagent itself runs in the background), and the call returns without the task's output. With
-  // no rule for that the forwarder watched the output file and the process list with commands of
-  // its own, reported that there was no result yet, and once left a loop that could not end:
+  // subagent itself runs in the background of an interactive session), and the call returns
+  // without the task's output. With no rule for that the forwarder watched the output file and
+  // the process list with commands of its own, reported that there was no result yet, and once
+  // left a loop that could not end:
   // `until ! tasklist | grep -qi codex`, while Codex's own Windows service keeps running.
   assert.match(agent, /Give that `Bash` call the longest `timeout` the tool allows/);
   assert.match(runtimeSkill, /Give the `task` call the longest `timeout` the `Bash` tool allows/);
@@ -328,6 +329,20 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
   // A rescue subagent in the background meets a second limit in `claude -p`, with a setting of its own.
   assert.match(readme, /With `--background` under `claude -p` a second limit applies/);
   assert.match(readme, /also set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` to more than the task may take, or to `0` for no limit/);
+  // The figures of those two limits, which the sentences above would pass with any number in them.
+  assert.match(
+    readme,
+    /30 minutes after the move, or 10 minutes after it when `claude -p` got its prompt as text\. Versions 2\.1\.285 to 2\.1\.287 did so in every session\./
+  );
+  assert.match(
+    readme,
+    /above `1800000` \(`600000` in the text-prompt case\) it replaces that limit, and above `7200000` it also raises Claude Code's two-hour ceiling\./
+  );
+  assert.match(readme, /Claude Code waits at most 10 minutes for work that is still running in the background, then stops it and drops its result\./);
+  assert.match(readme, /or to `0` for no limit \(Claude Code v2\.1\.182 or later\)\./);
+  // The three minutes hold for a subagent in the background of an interactive session: elsewhere
+  // the move comes at the call's timeout.
+  assert.match(agent, /which can be three minutes when this subagent itself runs in the background of an interactive session\./);
   // An answer too long to show comes back as a preview and a file that still has the progress lines.
   assert.match(agent, /print that file once with `command-output "<saved file>"` and return what it prints/);
   assert.match(agent, /return the preview Claude Code shows, followed by one line saying that `\/codex:result` shows the whole answer/);
