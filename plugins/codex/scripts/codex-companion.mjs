@@ -2075,6 +2075,8 @@ async function handleCancel(argv) {
   // A worker in another process namespace was not signalled. The job is cancelled all the same:
   // nothing else clears the record of such a job once its worker is gone. The report says what
   // was not done. With its turn interrupted the worker ends by itself; otherwise it may still run.
+  // Its own last record leaves the cancel in place when its run then fails, as an interrupted run
+  // does, and replaces it when the run completes after all (see runAsWorker).
   const workerNotSignalled = Boolean(workerStop.elsewhere);
 
   // The job may have finished while the interrupt was on its way: its worker then recorded the

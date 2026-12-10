@@ -415,6 +415,154 @@ test("a job list that could not be written gets from the job's own file all that
   assert.equal(job.write, true);
 });
 
+const STOPPED_AT = "2026-01-01T00:00:00.000Z";
+
+/**
+ * Runs a job that is recorded as stopped while its run goes on, as /codex:cancel and a session's
+ * end record a job whose worker they could not stop (it runs in another process namespace, or
+ * outlived its signal), and gives what the run then leaves. `where` says which records get the
+ * stop, and `end` is how the run ends after it.
+ */
+async function finishAfterStop(jobId, where, end) {
+  const workspace = makeTempDir();
+  const logFile = path.join(makeTempDir(), "job.log");
+  const job = { id: jobId, workspaceRoot: workspace, title: "Codex Task", jobClass: "task", summary: "investigate the flaky test", logFile };
+  const stop = { status: "cancelled", phase: "cancelled", pid: null, completedAt: STOPPED_AT, errorMessage: "Cancelled by user." };
+  let error = null;
+  const execution = await runTrackedJob(job, async () => {
+    if (where.file) {
+      const stored = JSON.parse(fs.readFileSync(resolveJobFile(workspace, jobId), "utf8"));
+      writeJobFile(workspace, jobId, { ...stored, ...stop, cancelledAt: STOPPED_AT });
+    }
+    if (where.list) {
+      upsertJob(workspace, { id: jobId, ...stop });
+    }
+    return end();
+  }).catch((caught) => {
+    error = caught;
+    return null;
+  });
+  return {
+    workspace,
+    logFile,
+    execution,
+    error,
+    stored: JSON.parse(fs.readFileSync(resolveJobFile(workspace, jobId), "utf8")),
+    indexed: loadState(workspace).jobs.find((entry) => entry.id === jobId)
+  };
+}
+
+// How a run ends whose turn was interrupted: Codex ends that turn as a failed run.
+const interruptedRun = () => ({
+  exitStatus: 1,
+  threadId: "thr_1",
+  turnId: "turn_1",
+  errorMessage: "Codex Task ended with status interrupted.",
+  payload: { rawOutput: "Half an answer.", failed: true, failureMessage: "Codex Task ended with status interrupted." },
+  rendered: "Codex Task ended with status interrupted. What Codex had written by then:\n\nHalf an answer.\n",
+  summary: "Codex Task ended with status interrupted."
+});
+
+for (const [records, where] of [
+  ["its file and the list", { file: true, list: true }],
+  // A stop recorded between the worker's look at its file and its own write there, which then
+  // replaces it: the list still has it.
+  ["the list alone", { list: true }],
+  ["its file alone", { file: true }]
+]) {
+  test(`a job recorded as stopped in ${records} while its run went on stays stopped when the run then fails`, async () => {
+    const { workspace, stored, indexed } = await finishAfterStop("task-stopped", where, interruptedRun);
+
+    // Written over by the run's own end, the job was listed as failed after its cancel had said
+    // cancelled, and its file and the list could disagree.
+    for (const record of [stored, indexed]) {
+      assert.equal(record.status, "cancelled");
+      assert.equal(record.phase, "cancelled");
+      assert.equal(record.pid, null);
+      assert.equal(record.errorMessage, "Cancelled by user.");
+      assert.equal(record.completedAt, STOPPED_AT);
+      assert.equal(record.threadId, "thr_1");
+      assert.equal(record.turnId, "turn_1");
+    }
+    assert.equal(stored.cancelledAt, STOPPED_AT);
+    // What the run has to show stays, without the text it rendered for a failed run.
+    assert.equal(stored.result.rawOutput, "Half an answer.");
+    assert.equal(stored.rendered, undefined);
+    // The list still says what the job was asked, not how the stopped run ended.
+    assert.equal(indexed.summary, "investigate the flaky test");
+    const shown = renderStoredJobResult(resolveResultJob(workspace, "task-stopped").job, readStoredJob(workspace, "task-stopped"));
+    assert.match(shown, /^Cancelled by user\. What Codex had written by then:\n\nHalf an answer\.\n/);
+    assert.doesNotMatch(shown, /ended with status interrupted/);
+  });
+}
+
+test("a run that throws after its job was recorded as stopped leaves the stop, and one with no stop is failed", async () => {
+  const closed = () => {
+    throw new Error("The connection to the shared Codex runtime closed before it answered.");
+  };
+  for (const where of [{ file: true, list: true }, { list: true }, { file: true }]) {
+    const { error, stored, indexed } = await finishAfterStop("task-threw", where, closed);
+    assert.match(error.message, /connection to the shared Codex runtime closed/);
+    for (const record of [stored, indexed]) {
+      assert.equal(record.status, "cancelled", JSON.stringify(where));
+      assert.equal(record.phase, "cancelled");
+      assert.equal(record.pid, null);
+      assert.equal(record.errorMessage, "Cancelled by user.");
+      assert.equal(record.completedAt, STOPPED_AT);
+    }
+    assert.equal(stored.cancelledAt, STOPPED_AT);
+  }
+
+  const plain = await finishAfterStop("task-threw", {}, closed);
+  assert.match(plain.error.message, /connection to the shared Codex runtime closed/);
+  for (const record of [plain.stored, plain.indexed]) {
+    assert.equal(record.status, "failed");
+    assert.equal(record.phase, "failed");
+    assert.match(record.errorMessage, /connection to the shared Codex runtime closed/);
+    assert.notEqual(record.completedAt, STOPPED_AT);
+  }
+  assert.equal(plain.stored.cancelledAt, undefined);
+});
+
+test("a run that fails with no stop recorded is failed, with what it rendered", async () => {
+  const { stored, indexed } = await finishAfterStop("task-failed", {}, interruptedRun);
+  for (const record of [stored, indexed]) {
+    assert.equal(record.status, "failed");
+    assert.equal(record.phase, "failed");
+    assert.equal(record.errorMessage, "Codex Task ended with status interrupted.");
+  }
+  assert.equal(stored.cancelledAt, undefined);
+  assert.match(stored.rendered, /^Codex Task ended with status interrupted\./);
+  assert.equal(indexed.summary, "Codex Task ended with status interrupted.");
+});
+
+test("a run that completes after its job was recorded as stopped is recorded as completed", async () => {
+  // Nothing had stopped its turn: the answer is there, and a stop left standing would show it as
+  // cut short. A cancel that finds the run already completed keeps it as completed too.
+  const { stored, indexed, logFile } = await finishAfterStop("task-ran-on", { file: true, list: true }, () => ({
+    exitStatus: 0,
+    threadId: "thr_1",
+    turnId: "turn_1",
+    payload: { rawOutput: "The answer." },
+    rendered: "The answer.\n",
+    summary: "The answer."
+  }));
+
+  for (const record of [stored, indexed]) {
+    assert.equal(record.status, "completed");
+    assert.equal(record.phase, "done");
+    assert.equal(record.pid, null);
+    // The stop's message goes with the stop.
+    assert.equal(record.errorMessage, undefined);
+    assert.notEqual(record.completedAt, STOPPED_AT);
+  }
+  assert.equal(stored.cancelledAt, undefined);
+  assert.equal(stored.result.rawOutput, "The answer.");
+  assert.equal(stored.rendered, "The answer.\n");
+  assert.equal(indexed.summary, "The answer.");
+  assert.match(fs.readFileSync(logFile, "utf8"), /Final output\nThe answer\.\n\[[^\]]+\] The run finished after the job had been recorded as stopped/);
+});
+
 test("result with the id of a job that is still running says so", () => {
   const workspace = makeTempDir();
   upsertJob(workspace, { id: "task-busy", status: "running", jobClass: "task", pid: process.pid });

@@ -440,9 +440,19 @@ export function generateJobId(prefix = "job") {
 }
 
 export function upsertJob(cwd, jobPatch) {
+  return upsertJobWith(cwd, jobPatch.id, () => jobPatch);
+}
+
+/**
+ * upsertJob with the patch decided under the state lock: `decide` gets the job's entry as it
+ * stands then, or null for a job that is not listed, and returns what to put into it, its id
+ * included. For a change that depends on what another process may just have recorded there.
+ */
+export function upsertJobWith(cwd, jobId, decide) {
   return updateState(cwd, (state) => {
     const timestamp = nowIso();
-    const existingIndex = state.jobs.findIndex((job) => job.id === jobPatch.id);
+    const existingIndex = state.jobs.findIndex((job) => job.id === jobId);
+    const jobPatch = decide(existingIndex === -1 ? null : state.jobs[existingIndex]);
     if (existingIndex === -1) {
       state.jobs.unshift({
         createdAt: timestamp,

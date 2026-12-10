@@ -1168,7 +1168,7 @@ export function renderCancelReport(job, options = {}) {
     lines.push(
       options.turnInterrupted
         ? "- Its worker runs in another process namespace and was not signalled from here: it ends with its turn, which Codex has interrupted."
-        : "- Its worker runs in another process namespace and was not signalled from here, and Codex did not confirm that its turn was interrupted: a worker that still runs goes on until its turn ends."
+        : "- Its worker runs in another process namespace and was not signalled from here, and Codex did not confirm that its turn was interrupted: a worker that still runs goes on until its turn ends, and a run that completes then is recorded as completed."
     );
   }
   const dropped = options.droppedFollowUps ?? [];

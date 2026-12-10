@@ -89,6 +89,6 @@ test("a cancel says when it could not signal the job's worker", () => {
   );
   assert.match(
     renderCancelReport(job, { workerNotSignalled: true, turnInterrupted: false }),
-    /^- Its worker runs in another process namespace and was not signalled from here, and Codex did not confirm that its turn was interrupted: a worker that still runs goes on until its turn ends\.$/m
+    /^- Its worker runs in another process namespace and was not signalled from here, and Codex did not confirm that its turn was interrupted: a worker that still runs goes on until its turn ends, and a run that completes then is recorded as completed\.$/m
   );
 });

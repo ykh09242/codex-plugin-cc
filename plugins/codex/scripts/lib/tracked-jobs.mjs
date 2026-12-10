@@ -2,7 +2,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { claimWorkerIdentity, releaseWorkerIdentity } from "./process.mjs";
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, upsertJobWith, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -305,6 +305,36 @@ function describeRecordingFailure(failures) {
   return `Warning: the run finished and its result is saved, but ${parts} could not be written: ${reasons}`;
 }
 
+/**
+ * The stop that /codex:cancel or a session's end recorded for a job while its run went on: the
+ * first of `records` (the job's own file, its entry in the list) that says so, or null. Both
+ * stop the worker before they record, so only a worker they could not stop gets to its last
+ * writes after one: a worker in another process namespace, which is not signalled (see
+ * terminateJobWorker), or one that outlived its signal.
+ */
+function findRecordedStop(records) {
+  return records.find((record) => record?.status === "cancelled") ?? null;
+}
+
+/** How a job that was stopped ended, for a record of it: what the stop `stop` said. */
+function stoppedFields(stop) {
+  return {
+    status: "cancelled",
+    phase: "cancelled",
+    pid: null,
+    completedAt: stop.completedAt ?? nowIso(),
+    ...(stop.errorMessage ? { errorMessage: stop.errorMessage } : {})
+  };
+}
+
+function readStoredJobQuietly(workspaceRoot, jobId) {
+  try {
+    return readStoredJobOrNull(workspaceRoot, jobId);
+  } catch {
+    return null;
+  }
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
   // Taken before the record says that the job runs, so that the record names its worker: the
   // process id alone is another process's once the worker is gone (see claimWorkerIdentity).
@@ -336,22 +366,32 @@ async function runAsWorker(job, runner, options, worker) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: "failed",
-      phase: "failed",
-      pid: null,
-      errorMessage,
-      completedAt
+    // A stop that was recorded while the run went on stands: the run then failed because it
+    // was stopped (its turn interrupted, its runtime stopped with the session). Written over
+    // the stop, that failure had the job listed as failed after its cancel had said cancelled.
+    const ended = (stop) => (stop ? stoppedFields(stop) : { status: "failed", phase: "failed", errorMessage, pid: null, completedAt });
+    const writeFailure = (stop) =>
+      writeJobFile(job.workspaceRoot, job.id, {
+        ...existing,
+        ...ended(stop),
+        ...(stop ? { cancelledAt: stop.cancelledAt ?? stop.completedAt ?? completedAt } : {}),
+        logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
+      });
+    const stopInFile = findRecordedStop([existing]);
+    writeFailure(stopInFile);
+    upsertJobWith(job.workspaceRoot, job.id, (entry) => {
+      // Looked at again under the lock that a cancel and a session's end record under: one
+      // of them may have recorded its stop since the look above, or in the list alone.
+      const stop = stopInFile ?? findRecordedStop([entry]);
+      if (stop && !stopInFile) {
+        try {
+          writeFailure(stop);
+        } catch {
+          // The job's file keeps the failure written above. The list, which says how the job
+          // ended, keeps the stop, and the error that ended the run is the one to pass on.
+        }
+      }
+      return { id: job.id, ...ended(stop) };
     });
     throw error;
   }
@@ -374,37 +414,70 @@ async function runAsWorker(job, runner, options, worker) {
       recordingErrors.push({ what, message: error instanceof Error ? error.message : String(error) });
     }
   };
-  record("result", () =>
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      pid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      completedAt,
-      ...failure,
-      ...finished,
-      result: execution.payload,
-      rendered: execution.rendered
-    })
-  );
+  // A stop that was recorded while the run went on (see findRecordedStop) stands over a run
+  // that then failed: that failure is the stop taking effect, as it is where a cancel finds
+  // the interrupted run already recorded. The record keeps what the run has to show, without
+  // the text it rendered for a failed run. A run that completed all the same is recorded as
+  // completed, which is what happened: nothing had stopped its turn.
+  const stands = (found) => (completionStatus === "failed" ? found : null);
+  const ended = (stop) =>
+    stop
+      ? stoppedFields(stop)
+      : { status: completionStatus, phase: completionStatus === "completed" ? "done" : "failed", pid: null, completedAt, ...failure };
+  let stopFound = findRecordedStop([readStoredJobQuietly(job.workspaceRoot, job.id)]);
+  let stop = stands(stopFound);
+  let resultError = null;
+  const saveResult = () => {
+    try {
+      writeJobFile(job.workspaceRoot, job.id, {
+        ...runningRecord,
+        threadId: execution.threadId ?? null,
+        turnId: execution.turnId ?? null,
+        ...ended(stop),
+        ...finished,
+        result: execution.payload,
+        ...(stop ? { cancelledAt: stop.cancelledAt ?? stop.completedAt ?? completedAt } : { rendered: execution.rendered })
+      });
+      resultError = null;
+    } catch (error) {
+      resultError = error;
+    }
+  };
+  saveResult();
   record("list", () =>
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      summary: execution.summary,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      pid: null,
-      completedAt,
-      ...failure,
-      ...finished
+    upsertJobWith(job.workspaceRoot, job.id, (entry) => {
+      // Looked at again under the lock that a cancel and a session's end record under: one of
+      // them may have recorded its stop since the look above, or in the list alone. The job
+      // file then follows the list.
+      stopFound ??= findRecordedStop([entry]);
+      if (!stop && stands(stopFound)) {
+        stop = stopFound;
+        saveResult();
+      }
+      return {
+        id: job.id,
+        threadId: execution.threadId ?? null,
+        turnId: execution.turnId ?? null,
+        // A job whose stop stands keeps the line that says what it was asked: the run's own
+        // line would be the failure the stop caused. One that completed after a stop was
+        // recorded no longer has the stop's message.
+        ...(stop ? {} : { summary: execution.summary }),
+        ...(stopFound && !stop ? { errorMessage: undefined } : {}),
+        ...ended(stop),
+        ...finished
+      };
     })
   );
+  if (resultError) {
+    recordingErrors.unshift({ what: "result", message: resultError instanceof Error ? resultError.message : String(resultError) });
+  }
   const logFile = options.logFile ?? job.logFile ?? null;
-  record("log", () => appendLogBlock(logFile, "Final output", execution.rendered));
+  record("log", () => {
+    appendLogBlock(logFile, "Final output", execution.rendered);
+    if (stopFound && !stop) {
+      appendLogLine(logFile, "The run finished after the job had been recorded as stopped: nothing had stopped its turn. Its result is recorded.");
+    }
+  });
   if (recordingErrors.length > 0) {
     const warning = describeRecordingFailure(recordingErrors);
     // Not a `[codex] ` line: those are progress, which the commands and `command-output` leave out
