@@ -124,6 +124,8 @@ async function main() {
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  // The threads of the subagents the stream's turn works with: see noteStreamSubagentThreads.
+  let activeStreamSubagentThreadIds = new Set();
   // While a thread has an active goal, Codex starts turn after turn on its own; the client that set
   // the goal keeps the stream until the goal stops and its last turn ends.
   let activeGoal = null;
@@ -220,15 +222,22 @@ async function main() {
    * It asks Codex rather than remember the turn: Codex does not always report a turn's end (seen
    * after subagent work), so a client can leave in good order while the broker still has its
    * stream, and that turn is over. A Codex that cannot list a thread's turns keeps the turn.
+   * The subagents such a turn worked with go with it. Each runs on a thread of its own, with a
+   * turn of its own and background commands of its own. A run that ends in good order stops
+   * the background commands of every thread it worked with; here nobody is left to do that.
+   * And whether Codex ends a subagent's turn with the turn it works for is not relied on: a
+   * subagent's turn that Codex still reports as running is interrupted as well.
    */
-  async function stopAbandonedStream(threadIds, goal) {
+  async function stopAbandonedStream(threadIds, goal, subagentThreadIds = []) {
     if (goal && !goal.settled) {
       await appClient.request("thread/goal/set", { threadId: goal.threadId, status: "paused", origin: "user" }).catch(() => {});
     }
+    let stoppedTurn = false;
     for (const threadId of threadIds) {
       await dropQueuedFollowUps(threadId);
       const turnId = await readRunningTurnId(threadId);
       if (turnId) {
+        stoppedTurn = true;
         await appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
         // What the turn started in the background (a dev server, a watcher) would go on in this
         // runtime with nothing left to reach it: the job is recorded as lost, which /codex:cancel
@@ -236,6 +245,53 @@ async function main() {
         // that ended in good order has dealt with its own, and may have kept them on purpose
         // (--keep-processes).
         await appClient.request("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
+      }
+    }
+    // Only with a turn that was still running: after a run that ended in good order its
+    // subagents' threads are left as that run left them, like its own.
+    if (!stoppedTurn) {
+      return;
+    }
+    for (const threadId of subagentThreadIds) {
+      const turnId = await readRunningTurnId(threadId);
+      if (turnId) {
+        await appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+      }
+      // Whether its turn was over or not: a subagent can have ended its turn with a command
+      // left running in the background.
+      await appClient.request("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
+    }
+  }
+
+  /**
+   * Notes the threads of the subagents that the stream's turn works with. Codex says of a thread
+   * it starts whose subagent it is, names the threads a collaboration tool call goes to, and
+   * reports a subagent's activity on the thread it works for. A subagent's own subagents are
+   * told of in the same ways on that subagent's thread. A thread that nothing ties to the
+   * stream is not noted: it can be another job's, with background commands that job kept.
+   */
+  function noteStreamSubagentThreads(message) {
+    if (!activeStreamThreadIds) {
+      return;
+    }
+    const ofStream = (threadId) => Boolean(threadId) && (activeStreamThreadIds.has(threadId) || activeStreamSubagentThreadIds.has(threadId));
+    const named = [];
+    if (message.method === "thread/started") {
+      const thread = message.params?.thread;
+      if (ofStream(thread?.parentThreadId)) {
+        named.push(thread.id);
+      }
+    } else if ((message.method === "item/started" || message.method === "item/completed") && ofStream(message.params?.threadId)) {
+      const item = message.params.item;
+      if (item?.type === "collabAgentToolCall" && Array.isArray(item.receiverThreadIds)) {
+        named.push(...item.receiverThreadIds);
+      } else if (item?.type === "subAgentActivity") {
+        named.push(item.agentThreadId);
+      }
+    }
+    for (const threadId of named) {
+      if (typeof threadId === "string" && threadId && !activeStreamThreadIds.has(threadId)) {
+        activeStreamSubagentThreadIds.add(threadId);
       }
     }
   }
@@ -249,14 +305,16 @@ async function main() {
     }
     if (activeStreamSocket === socket) {
       const threadIds = [...(activeStreamThreadIds ?? [])];
+      const subagentThreadIds = [...activeStreamSubagentThreadIds];
       const goal = activeGoal;
       activeStreamSocket = null;
       activeStreamThreadIds = null;
+      activeStreamSubagentThreadIds = new Set();
       activeGoal = null;
       queuedFollowUps = 0;
       // On its own way down the broker closes every connection itself, and Codex with them.
       if (!shuttingDown) {
-        void stopAbandonedStream(threadIds, goal);
+        void stopAbandonedStream(threadIds, goal, subagentThreadIds);
       }
     }
   }
@@ -264,6 +322,7 @@ async function main() {
   function endStream(target) {
     activeStreamSocket = null;
     activeStreamThreadIds = null;
+    activeStreamSubagentThreadIds = new Set();
     activeGoal = null;
     queuedFollowUps = 0;
     if (activeRequestSocket === target) {
@@ -300,6 +359,9 @@ async function main() {
       return;
     }
     send(target, message);
+    if (activeStreamSocket === target) {
+      noteStreamSubagentThreads(message);
+    }
     if (activeGoal && activeStreamSocket === target) {
       if (goalStreamEnded(message)) {
         endStream(target);
@@ -317,6 +379,7 @@ async function main() {
         queuedFollowUps = 0;
         activeStreamSocket = null;
         activeStreamThreadIds = null;
+        activeStreamSubagentThreadIds = new Set();
         if (activeRequestSocket === target) {
           activeRequestSocket = null;
         }
@@ -537,6 +600,7 @@ async function main() {
           if (isStreaming) {
             activeStreamSocket = socket;
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+            activeStreamSubagentThreadIds = new Set();
           } else if (isGoalStart(message) && (!activeStreamSocket || activeStreamSocket === socket)) {
             // Set during the client's own turn, the goal takes over that turn; set on an idle
             // thread, it starts one.
@@ -559,6 +623,7 @@ async function main() {
           }
           if (activeStreamSocket === socket && !isStreaming) {
             activeStreamSocket = null;
+            activeStreamSubagentThreadIds = new Set();
           }
         }
       }

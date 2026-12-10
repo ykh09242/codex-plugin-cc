@@ -309,7 +309,7 @@ Examples:
 /codex:cancel task-abc123
 ```
 
-A run in the foreground stops with the command that runs it. When that command is stopped (you press Esc, or Claude Code ends it at a timeout or with the subagent or session that ran it), the shared Codex runtime sees that nobody follows the turn any more and stops it the way `/codex:cancel` does: it pauses a goal, takes the queued messages off the thread, interrupts the turn and stops the commands the turn left running in the background. `/codex:status` lists such a job as failed, because the command never recorded a result.
+A run in the foreground stops with the command that runs it. When that command is stopped (you press Esc, or Claude Code ends it at a timeout or with the subagent or session that ran it), the shared Codex runtime sees that nobody follows the turn any more and stops it the way `/codex:cancel` does: it pauses a goal, takes the queued messages off the thread, interrupts the turn and stops the commands the turn left running in the background. The subagents Codex started for the turn go with it: a subagent's turn that still runs is interrupted, and the commands the subagents left running in the background are stopped. `/codex:status` lists such a job as failed, because the command never recorded a result.
 
 ### `/codex:steer`
 

@@ -116,6 +116,7 @@ async function openClient(endpoint, { claudePid = null } = {}) {
       waitFor(() => notifications.find((message) => message.method === "turn/completed" && message.params.threadId === threadId) ?? null, {
         timeoutMs: 5000
       }),
+    notified: (matches) => waitFor(() => notifications.find(matches) ?? null, { timeoutMs: 5000 }),
     startThread: async (cwd) => {
       const reply = await requestWhenFree("thread/start", { cwd });
       assert.ok(reply.result?.thread?.id, JSON.stringify(reply));
@@ -255,6 +256,93 @@ test("a client that left after a turn whose end Codex never reported has nothing
     const next = await openClient(broker.endpoint);
     const nextThread = await next.startThread(broker.repo);
     assert.ok(nextThread);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test("a turn whose client went away takes its subagents' turns and background commands with it", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile });
+  try {
+    const owner = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    // The threads below stand for the ones Codex starts for subagents: the test starts them, and
+    // the run's turn names them the way Codex does.
+    const runUntilStopped = async (thread, work = "") => {
+      fs.writeFileSync(scriptFile, JSON.stringify([{ started: true }]));
+      const reply = await owner.request("turn/start", { threadId: thread, input: text(`follow the script${work}`) });
+      assert.ok(reply.result?.turn?.id, JSON.stringify(reply));
+      return reply.result.turn.id;
+    };
+    const leaveDevServer = async (thread) => {
+      const reply = await owner.request("turn/start", { threadId: thread, input: text("start the dev server") });
+      assert.ok(reply.result?.turn?.id, JSON.stringify(reply));
+      await owner.turnCompleted(thread);
+    };
+    // A subagent that is at work, with a dev server running.
+    const working = await owner.startThread(broker.repo);
+    const workingTurn = await runUntilStopped(working, " and start the dev server");
+    // One whose turn is over and has left a dev server.
+    const done = await owner.startThread(broker.repo);
+    await leaveDevServer(done);
+    // One that works for the first subagent.
+    const nested = await owner.startThread(broker.repo);
+    const nestedTurn = await runUntilStopped(nested);
+    // And a thread that is nobody's subagent here: another job's, which kept its dev server.
+    const unrelated = await owner.startThread(broker.repo);
+    await leaveDevServer(unrelated);
+
+    const item = (method, thread, turn, fields) => ({ notify: { method, params: { threadId: thread, turnId: turn, item: fields } } });
+    fs.writeFileSync(
+      scriptFile,
+      JSON.stringify([
+        { started: true },
+        { wait: 100 },
+        // Codex says of a thread it starts whose subagent it is,
+        { notify: { method: "thread/started", params: { thread: { id: working, parentThreadId: "$thread" } } } },
+        { notify: { method: "thread/started", params: { thread: { id: unrelated, parentThreadId: null } } } },
+        // names the threads a collaboration tool call goes to,
+        item("item/completed", "$thread", "$turn", {
+          type: "collabAgentToolCall",
+          id: "collab_1",
+          tool: "spawnAgent",
+          status: "completed",
+          senderThreadId: "$thread",
+          receiverThreadIds: [done],
+          prompt: null
+        }),
+        // and reports what a subagent's own subagent does on that subagent's thread.
+        item("item/started", working, workingTurn, { type: "subAgentActivity", id: "activity_1", kind: "started", agentThreadId: nested, agentPath: "/root/working/nested" })
+      ])
+    );
+    const started = await owner.request("turn/start", { threadId, input: text("follow the script") });
+    assert.ok(started.result?.turn?.id, JSON.stringify(started));
+    await owner.notified((message) => message.method === "item/started" && message.params.item?.type === "subAgentActivity");
+
+    // Claude Code stopped the command that followed the turn.
+    owner.socket.destroy();
+    await waitFor(() => (readFakeState(broker.binDir).backgroundCleaned ?? []).includes(nested));
+    const stopped = readFakeState(broker.binDir);
+    // The run's own turn first, then the turns its subagents still ran: left alone, those would go
+    // on editing files and using Codex for a job that is recorded as lost.
+    assert.deepEqual(stopped.interrupts, [
+      { threadId, turnId: started.result.turn.id },
+      { threadId: working, turnId: workingTurn },
+      { threadId: nested, turnId: nestedTurn }
+    ]);
+    // What the subagents left running in the background goes like what the run's own thread
+    // left, whether their turns were over or not. A run that ends in good order looks at every
+    // thread it worked with.
+    assert.deepEqual(stopped.backgroundCleaned, [threadId, working, done, nested]);
+    // The thread nothing tied to the turn keeps its dev server.
+    const other = await openClient(broker.endpoint);
+    const kept = await other.requestWhenFree("thread/backgroundTerminals/list", { threadId: unrelated });
+    assert.deepEqual(
+      kept.result?.data?.map((entry) => entry.command),
+      ["npm run dev"],
+      JSON.stringify(kept)
+    );
   } finally {
     await broker.stop();
   }
