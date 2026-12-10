@@ -146,6 +146,10 @@ function readTextFile(file) {
   return fs.readFileSync(file, "utf8");
 }
 
+function readLinkTarget(link) {
+  return fs.readlinkSync(link);
+}
+
 function listPipes() {
   return fs.readdirSync(PIPE_DIRECTORY);
 }
@@ -199,13 +203,51 @@ export function readProcessBirth(pid, { platform = process.platform, readFile = 
 }
 
 /**
+ * The process namespace this process runs in, the way Linux names it (`pid:[4026531836]`), or
+ * null where there is none to read. A process id is a number within its namespace. A container
+ * has a namespace of its own, and so has each command Claude Code runs on Linux while it scrubs
+ * the commands' environment (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).
+ *
+ * @param {{ platform?: string, readLink?: (link: string) => string }} [options]
+ * @returns {string | null}
+ */
+export function readPidNamespace({ platform = process.platform, readLink = readLinkTarget } = {}) {
+  if (platform !== "linux") {
+    return null;
+  }
+  try {
+    return String(readLink("/proc/self/ns/pid") ?? "").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the worker `identity` was recorded for runs in another process namespace than this
+ * process. Its process id is then a number of that namespace: here it is nobody's or some other
+ * process's, so it says nothing about the worker, and a signal to it would reach that other
+ * process. False where either namespace is unknown, which leaves everything as it is without
+ * this.
+ *
+ * @param {{ pidNamespace?: string } | null | undefined} identity
+ * @param {{ platform?: string, readLink?: (link: string) => string }} [options]
+ */
+export function isWorkerInAnotherNamespace(identity, options = {}) {
+  if (typeof identity?.pidNamespace !== "string" || !identity.pidNamespace) {
+    return false;
+  }
+  const own = readPidNamespace(options);
+  return own !== null && own !== identity.pidNamespace;
+}
+
+/**
  * Whether the process `pid` is the one `identity` was recorded for (see claimWorkerIdentity and
  * readProcessBirth): true, false, or null where that cannot be told, because nothing was
  * recorded or it cannot be looked up here.
  *
- * @param {{ pipe?: string, bootId?: string, startTicks?: string } | null | undefined} identity
+ * @param {{ pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null | undefined} identity
  * @param {number | null | undefined} pid
- * @param {{ platform?: string, readFile?: (file: string) => string, listPipes?: () => string[], openPipe?: (name: string) => boolean | null }} [options]
+ * @param {{ platform?: string, readFile?: (file: string) => string, readLink?: (link: string) => string, listPipes?: () => string[], openPipe?: (name: string) => boolean | null }} [options]
  * @returns {boolean | null}
  */
 export function matchesProcessIdentity(identity, pid, options = {}) {
@@ -237,6 +279,11 @@ export function matchesProcessIdentity(identity, pid, options = {}) {
     return listed === false && answers === false ? false : null;
   }
   if (typeof identity?.bootId === "string" && typeof identity?.startTicks === "string") {
+    // Seen from another process namespace the number is a different process's, or nobody's:
+    // what the system keeps under it here says nothing about that worker.
+    if (isWorkerInAnotherNamespace(identity, options)) {
+      return null;
+    }
     const birth = readProcessBirth(Number(pid), options);
     return birth ? birth.bootId === identity.bootId && birth.startTicks === identity.startTicks : null;
   }
@@ -249,17 +296,20 @@ export function matchesProcessIdentity(identity, pid, options = {}) {
  *
  * A process id alone does not say that a job's worker still runs: once the worker is gone, the
  * system hands its number to another process, and stopping the job would stop that one. On Linux
- * the record takes what the system keeps of the process (readProcessBirth). Windows keeps
- * nothing a script can read of another process without starting a program for it, so there the
- * worker holds a named pipe open, and only a name that is found again is returned.
+ * the record takes what the system keeps of the process (readProcessBirth), and the process
+ * namespace that the worker's number belongs to (readPidNamespace). Windows keeps nothing a
+ * script can read of another process without starting a program for it, so there the worker
+ * holds a named pipe open, and only a name that is found again is returned.
  *
  * @param {string} jobId
- * @param {{ platform?: string, readFile?: (file: string) => string }} [options]
- * @returns {Promise<{ pipe: string } | { bootId: string, startTicks: string } | null>}
+ * @param {{ platform?: string, readFile?: (file: string) => string, readLink?: (link: string) => string }} [options]
+ * @returns {Promise<{ pipe: string } | { bootId: string, startTicks: string, pidNamespace?: string } | null>}
  */
-export async function claimWorkerIdentity(jobId, { platform = process.platform, readFile } = {}) {
+export async function claimWorkerIdentity(jobId, { platform = process.platform, readFile, readLink } = {}) {
   if (platform !== "win32") {
-    return readProcessBirth(process.pid, { platform, readFile });
+    const birth = readProcessBirth(process.pid, { platform, readFile });
+    const pidNamespace = birth ? readPidNamespace({ platform, readLink }) : null;
+    return birth && pidNamespace ? { ...birth, pidNamespace } : birth;
   }
   const pipe = `${WORKER_PIPE_PREFIX}${process.pid}-${String(jobId).replace(/[^\w.-]/g, "_")}`;
   if (!workerPipes.has(pipe)) {
@@ -311,14 +361,39 @@ export async function releaseWorkerIdentity(identity) {
  * system last did. Without the second check a job whose worker is gone stays "running" for as
  * long as some other process has its number, and stopping the job stops that process.
  *
- * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null, worker?: { pipe?: string, bootId?: string, startTicks?: string } | null } | null | undefined} job
- * @param {{ isAlive?: (pid: number) => boolean, now?: number, uptimeSeconds?: number, matches?: (identity: { pipe?: string, bootId?: string, startTicks?: string } | null | undefined, pid: number | null | undefined) => boolean | null }} [options]
+ * A worker in another process namespace cannot be looked up (see isWorkerInAnotherNamespace),
+ * so its job goes by the number and the clock as well. Whoever signals a worker asks
+ * terminateJobWorker, which leaves such a number alone.
+ *
+ * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null, worker?: { pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null } | null | undefined} job
+ * @param {{ isAlive?: (pid: number) => boolean, now?: number, uptimeSeconds?: number, matches?: (identity: { pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null | undefined, pid: number | null | undefined) => boolean | null }} [options]
  */
 export function isJobWorkerAlive(job, { isAlive = isProcessAlive, now, uptimeSeconds, matches = matchesProcessIdentity } = {}) {
   if (!isAlive(job?.pid)) {
     return false;
   }
   return matches(job?.worker, job?.pid) ?? !startedBeforeLastBoot(job?.startedAt ?? job?.createdAt, { now, uptimeSeconds });
+}
+
+/**
+ * Stops the worker of a job, and no other process. The process id in a job's record is the
+ * worker's only while the worker runs. A command that acts on it later, such as a cancel that
+ * first waited for Codex to interrupt the turn, can find the worker gone and its number handed
+ * to another process. And the number of a worker in another process namespace is another
+ * process's here to begin with. Returns what terminateProcessTree returns, with
+ * `attempted: false` where nothing was signalled.
+ *
+ * @param {{ pid?: number | null, startedAt?: string | null, createdAt?: string | null, worker?: { pipe?: string, bootId?: string, startTicks?: string, pidNamespace?: string } | null } | null | undefined} job
+ * @param {{ tree?: boolean, isElsewhere?: (identity: { pidNamespace?: string } | null | undefined) => boolean, isWorkerAlive?: (job: object | null | undefined) => boolean, terminate?: (pid: number, options: { tree: boolean }) => { attempted: boolean, delivered: boolean, method: string | null } }} [options]
+ */
+export function terminateJobWorker(
+  job,
+  { tree = true, isElsewhere = isWorkerInAnotherNamespace, isWorkerAlive = isJobWorkerAlive, terminate = terminateProcessTree } = {}
+) {
+  if (isElsewhere(job?.worker) || !isWorkerAlive(job)) {
+    return { attempted: false, delivered: false, method: null };
+  }
+  return terminate(job.pid, { tree });
 }
 
 function looksLikeMissingProcessMessage(text) {

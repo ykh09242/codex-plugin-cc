@@ -7,11 +7,14 @@ import { startStandInWorker, WORKERS_ARE_TOLD_APART } from "./runtime-helpers.mj
 import {
   claimWorkerIdentity,
   isJobWorkerAlive,
+  isWorkerInAnotherNamespace,
   matchesProcessIdentity,
+  readPidNamespace,
   readProcessBirth,
   releaseWorkerIdentity,
   spawnInvocation,
   startedBeforeLastBoot,
+  terminateJobWorker,
   terminateProcessTree,
   terminateProcessTrees
 } from "../plugins/codex/scripts/lib/process.mjs";
@@ -263,10 +266,17 @@ test("a worker that recorded nothing of itself counts as running while its proce
   assert.equal(isJobWorkerAlive({ pid: 1, startedAt: "2026-12-09T11:30:00.000Z" }, options), false);
 });
 
-// What Linux keeps under /proc of the processes named, as `{ [pid]: { startTicks, name? } }`.
-function linuxProc(processes, bootId = "boot-1") {
+// What Linux keeps under /proc of the processes named, as `{ [pid]: { startTicks, name? } }`, and
+// the process namespace of whoever reads it (null: not to be read).
+function linuxProc(processes, bootId = "boot-1", pidNamespace = "pid:[4026531836]") {
   return {
     platform: "linux",
+    readLink: (link) => {
+      if (link !== "/proc/self/ns/pid" || !pidNamespace) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, readlink '${link}'`), { code: "ENOENT" });
+      }
+      return pidNamespace;
+    },
     readFile: (file) => {
       if (file === "/proc/sys/kernel/random/boot_id") {
         return `${bootId}\n`;
@@ -396,10 +406,97 @@ test("a worker that recorded who it is counts as running while it is that proces
 
 test("a worker says who it is with what its system keeps of it", async () => {
   const own = linuxProc({ [process.pid]: { startTicks: "777" } });
-  assert.deepEqual(await claimWorkerIdentity("task-a", own), { bootId: "boot-1", startTicks: "777" });
+  // With the process namespace its number belongs to, where Linux names one.
+  assert.deepEqual(await claimWorkerIdentity("task-a", own), { bootId: "boot-1", startTicks: "777", pidNamespace: "pid:[4026531836]" });
+  assert.deepEqual(await claimWorkerIdentity("task-a", linuxProc({ [process.pid]: { startTicks: "777" } }, "boot-1", null)), {
+    bootId: "boot-1",
+    startTicks: "777"
+  });
   // No /proc to read, or a system with neither that nor pipes: only the job's start is left to go by.
   assert.equal(await claimWorkerIdentity("task-a", linuxProc({})), null);
   assert.equal(await claimWorkerIdentity("task-a", { ...own, platform: "darwin" }), null);
+});
+
+test("a worker in another process namespace is not looked up by its number", () => {
+  const recorded = { bootId: "boot-1", startTicks: "8812345", pidNamespace: "pid:[4026532281]" };
+  // Read from the worker's own namespace, the number names the worker or a later process.
+  const here = (processes) => linuxProc(processes, "boot-1", "pid:[4026532281]");
+  assert.equal(isWorkerInAnotherNamespace(recorded, here({})), false);
+  assert.equal(matchesProcessIdentity(recorded, 4242, here({ 4242: { startTicks: "8812345" } })), true);
+  assert.equal(matchesProcessIdentity(recorded, 4242, here({ 4242: { startTicks: "9900000" } })), false);
+
+  // Read from another one (the host's, that of another command Claude Code ran), the number is a
+  // different process's or nobody's: whatever is found under it is not that worker's.
+  const elsewhere = (processes) => linuxProc(processes, "boot-1", "pid:[4026531836]");
+  assert.equal(isWorkerInAnotherNamespace(recorded, elsewhere({})), true);
+  assert.equal(matchesProcessIdentity(recorded, 4242, elsewhere({ 4242: { startTicks: "9900000" } })), null);
+  assert.equal(matchesProcessIdentity(recorded, 4242, elsewhere({ 4242: { startTicks: "8812345" } })), null);
+  assert.equal(matchesProcessIdentity(recorded, 4242, elsewhere({})), null);
+
+  // Nothing to compare: a record without a namespace, a namespace that cannot be read, a system
+  // without any. Everything is then as it is without this.
+  const unreadable = linuxProc({ 4242: { startTicks: "8812345" } }, "boot-1", null);
+  assert.equal(isWorkerInAnotherNamespace({ bootId: "boot-1", startTicks: "8812345" }, elsewhere({})), false);
+  assert.equal(isWorkerInAnotherNamespace(recorded, unreadable), false);
+  assert.equal(matchesProcessIdentity(recorded, 4242, unreadable), true);
+  assert.equal(isWorkerInAnotherNamespace(recorded, { ...elsewhere({}), platform: "win32" }), false);
+  assert.equal(isWorkerInAnotherNamespace(null, elsewhere({})), false);
+  assert.equal(readPidNamespace(elsewhere({})), "pid:[4026531836]");
+  assert.equal(readPidNamespace(unreadable), null);
+  assert.equal(readPidNamespace({ ...elsewhere({}), platform: "darwin" }), null);
+
+  // So its job goes by the number and the clock, as one that recorded nothing does. It is not
+  // taken for lost over a process that has its worker's number in this namespace.
+  const job = { pid: 4242, startedAt: "2026-12-09T11:30:00.000Z", worker: recorded };
+  const running = { isAlive: (pid) => pid === 4242, now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 3600 };
+  const fromElsewhere = (identity, pid) => matchesProcessIdentity(identity, pid, elsewhere({ 4242: { startTicks: "9900000" } }));
+  assert.equal(isJobWorkerAlive(job, { ...running, matches: fromElsewhere }), true);
+  assert.equal(isJobWorkerAlive({ ...job, startedAt: "2026-12-09T09:00:00.000Z" }, { ...running, matches: fromElsewhere }), false);
+  assert.equal(isJobWorkerAlive({ ...job, pid: 4243 }, { ...running, matches: fromElsewhere }), false);
+});
+
+test("stopping a job's worker signals that worker and no other process", () => {
+  const job = { pid: 4242, startedAt: "2026-12-09T11:30:00.000Z", worker: { pipe: "codex-companion-worker-4242-task-a" } };
+  const signalled = [];
+  const terminate = (pid, options) => {
+    signalled.push([pid, options]);
+    return { attempted: true, delivered: true, method: "test" };
+  };
+  const notSignalled = { attempted: false, delivered: false, method: null };
+
+  // The worker runs: it is stopped, with what it started or without.
+  const runs = { isElsewhere: () => false, isWorkerAlive: () => true, terminate };
+  assert.deepEqual(terminateJobWorker(job, { ...runs, tree: false }), { attempted: true, delivered: true, method: "test" });
+  assert.deepEqual(terminateJobWorker(job, runs), { attempted: true, delivered: true, method: "test" });
+  assert.deepEqual(signalled, [
+    [4242, { tree: false }],
+    [4242, { tree: true }]
+  ]);
+
+  // The worker ended while the command was busy elsewhere (a cancel waits for Codex to interrupt
+  // the turn first), and another process has its number: that process is left alone.
+  assert.deepEqual(terminateJobWorker(job, { ...runs, isWorkerAlive: () => false }), notSignalled);
+  // A worker in another process namespace: its number is another process's here, in use or not.
+  assert.deepEqual(terminateJobWorker(job, { ...runs, isElsewhere: () => true }), notSignalled);
+  assert.deepEqual(terminateJobWorker(null, { terminate }), notSignalled);
+  assert.equal(signalled.length, 2);
+
+  // What it asks by default is what the job's record says of its worker.
+  const asked = [];
+  const recordedElsewhere = { bootId: "boot-1", startTicks: "8812345", pidNamespace: "pid:[4026532281]" };
+  terminateJobWorker(
+    { ...job, worker: recordedElsewhere },
+    {
+      isElsewhere: (identity) => {
+        asked.push(identity);
+        return isWorkerInAnotherNamespace(identity, linuxProc({}));
+      },
+      isWorkerAlive: () => assert.fail("a worker in another namespace was looked up by its number"),
+      terminate
+    }
+  );
+  assert.deepEqual(asked, [recordedElsewhere]);
+  assert.equal(signalled.length, 2);
 });
 
 const NOTHING_TO_TELL_BY = WORKERS_ARE_TOLD_APART ? false : "this system has nothing to tell a worker by";

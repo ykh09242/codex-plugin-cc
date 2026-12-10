@@ -51,7 +51,7 @@ import {
   snapshotPatch,
   snapshotWorkingTree
 } from "./lib/git.mjs";
-import { binaryAvailable, isProcessAlive, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, isProcessAlive, terminateJobWorker } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -2066,8 +2066,11 @@ async function handleCancel(argv) {
   // jobs and commands still use: on Windows, end the worker without the processes below it.
   const sharedRuntime =
     interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
-  terminateProcessTree(job.pid ?? Number.NaN, { tree: !sharedRuntime });
-  await waitForProcessExit(job.pid ?? Number.NaN);
+  // Only the worker is stopped. It often ends with its turn, while the interrupt above was on
+  // its way, and its process id can be another process's by now.
+  if (terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime }).attempted) {
+    await waitForProcessExit(job.pid);
+  }
 
   // The job may have finished while the interrupt was on its way: its worker then recorded the
   // result, which a cancel must not write over. Decide under the state lock, from what is stored

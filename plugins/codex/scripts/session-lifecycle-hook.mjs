@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { isJobWorkerAlive, isProcessAlive, terminateProcessTree, terminateProcessTrees } from "./lib/process.mjs";
+import { isJobWorkerAlive, isProcessAlive, isWorkerInAnotherNamespace, terminateProcessTree, terminateProcessTrees } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -198,15 +198,14 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false } = {}) 
   };
   updateState(workspaceRoot, (state) => {
     const ending = state.jobs.filter(endsWithSession);
-    const active = ending.filter(isActiveJob);
+    // A worker in another process namespace is not signalled: its number is another process's
+    // here. Its job ends with the session like the others, and its turn is stopped in the runtime.
+    const workerPids = ending.filter((job) => isActiveJob(job) && !isWorkerInAnotherNamespace(job.worker)).map((job) => job.pid);
     const stopStartedAt = Date.now();
     // All of them at once: see terminateProcessTrees. On Windows a tree kill also ends the shared
     // runtime when one of these workers started it; another session's jobs still run there.
-    terminateProcessTrees(
-      active.map((job) => job.pid),
-      { tree: !keepSharedRuntime }
-    );
-    waitForWorkersToExit(active.map((job) => job.pid));
+    terminateProcessTrees(workerPids, { tree: !keepSharedRuntime });
+    waitForWorkersToExit(workerPids);
 
     // What a worker recorded before it was stopped stands, as it does for /codex:cancel. A failure
     // recorded after the stopping began does not: stopping one job's worker can take the runtime
