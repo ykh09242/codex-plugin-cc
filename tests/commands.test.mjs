@@ -533,11 +533,23 @@ test("the review commands say which ref the estimate of a branch review compares
       source,
       /A clone can lack a local branch `<name>`: `git diff --shortstat <name>\.\.\.HEAD` then fails with `ambiguous argument`, and `<default>` is `origin\/<name>`, which the review compares with as well\./
     );
+    // An origin/HEAD that outlived the branch it names, pruned on the remote: the companion goes
+    // on to the usual names then, and the text had no next step once both comparisons failed.
+    assert.match(
+      source,
+      /which the review compares with as well\. Where `git diff --shortstat origin\/<name>\.\.\.HEAD` fails the same way, `origin\/HEAD` names a branch that is gone: go on as where `git symbolic-ref` fails\. Where `git symbolic-ref` fails,/
+    );
     // Without origin/HEAD, and then without any of the usual names: the estimate ends there,
     // with a recommendation, and no other git command is tried.
     assert.match(
       source,
       /Where `git symbolic-ref` fails, `<default>` is the first of `main`, `master` and `trunk` that `git branch --list main master trunk` lists\. Where it lists none of them either, the size is unclear: recommend background and look no further\./
+    );
+    // The companion looks on the remote for each name before the next (detectDefaultBranch), and
+    // the estimate's one command lists local branches only: the text says where the two differ.
+    assert.match(
+      source,
+      /The review itself looks for each of those names on the remote as well before it goes on to the next: it can find a default branch where none is listed here, or compare with the `origin\/<name>` of an earlier name than the branch listed\. The estimate only decides what to recommend\./
     );
     assert.match(source, /A clean working tree alone never means that there is nothing to review\./);
   }

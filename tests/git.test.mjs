@@ -65,6 +65,14 @@ test("default branch names with special characters are passed to git literally",
   assert.equal(target.baseRef, branchName);
   assert.match(context.content, /Branch Diff/);
   assert.equal(fs.existsSync(helperOutputPath), false);
+
+  // The same name where only the remote has the branch (see the next test): it reaches git as
+  // `origin/<name>`, still as one argument that no shell reads.
+  run("git", ["branch", "-D", branchName], { cwd, shell: false });
+  const remoteOnly = resolveReviewTarget(cwd, {});
+  assert.equal(remoteOnly.baseRef, `origin/${branchName}`);
+  assert.deepEqual(collectReviewContext(cwd, remoteOnly).changedFiles, ["app.js"]);
+  assert.equal(fs.existsSync(helperOutputPath), false);
 });
 
 test("a default branch that only the remote has is compared with as origin/<name>", () => {
@@ -108,6 +116,26 @@ test("a default branch that only the remote has is compared with as origin/<name
   assert.equal(resolveReviewTarget(cwd, {}).baseRef, "origin/master");
   run("git", ["branch", "--no-track", "master", "feature/test~1"], { cwd });
   assert.equal(resolveReviewTarget(cwd, {}).baseRef, "master");
+});
+
+test("a default branch with a slash in its name that only the remote has keeps its whole name", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  run("git", ["update-ref", "refs/remotes/origin/release/v1", "main"], { cwd });
+  run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/v1"], { cwd });
+  run("git", ["checkout", "-b", "feature/test"], { cwd });
+  run("git", ["branch", "-D", "main"], { cwd });
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v2');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "change"], { cwd });
+
+  const target = resolveReviewTarget(cwd, {});
+  assert.equal(target.baseRef, "origin/release/v1");
+  assert.equal(target.label, "branch diff against origin/release/v1");
+  assert.deepEqual(collectReviewContext(cwd, target).changedFiles, ["app.js"]);
 });
 
 test("resolveReviewTarget honors explicit base overrides", () => {
