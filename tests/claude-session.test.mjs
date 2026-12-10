@@ -39,7 +39,7 @@ test("a command in a shell that got none of the session's values uses the state 
   const dataDir = makeTempDir();
   const transcriptPath = path.join(makeTempDir(), "session.jsonl");
   const hookEnv = { ...buildEnv(binDir), CLAUDE_PID: CLAUDE, [PLUGIN_DATA_ENV]: dataDir };
-  // What a PowerShell command gets where the hooks run in PowerShell too, or in a sandbox.
+  // What a PowerShell command gets where the hooks run in PowerShell too.
   const bareEnv = { ...buildEnv(binDir), CLAUDE_PID: CLAUDE };
 
   try {
@@ -76,7 +76,7 @@ test("a command keeps what its environment has and takes only what it lacks", ()
 
     // PowerShell on Windows with Git Bash: the session id arrives, the two paths do not.
     assert.deepEqual(adopted({ CLAUDE_PID: CLAUDE, [SESSION_ID_ENV]: "sess-a" }), whole);
-    // A sandboxed PowerShell command: nothing arrives.
+    // Where the hooks run in PowerShell too: nothing arrives.
     assert.deepEqual(adopted({ CLAUDE_PID: CLAUDE }), whole);
 
     // Values the command was given stay, and the transcript of another session is not taken.
@@ -212,6 +212,8 @@ test("a starting session forgets the files of Claude Code processes that are gon
 });
 
 test("without CLAUDE_PID nothing is written, and the end of a session removes nothing", () => {
+  // Whatever a test before this one left: the folder is not there to begin with.
+  fs.rmSync(sessionsDir(), { recursive: true, force: true });
   try {
     assert.equal(rememberClaudeSession({ sessionId: "sess-a" }, { [PLUGIN_DATA_ENV]: "/data/a" }), false);
     assert.equal(rememberClaudeSession({ sessionId: "sess-a" }, { CLAUDE_PID: "0", [PLUGIN_DATA_ENV]: "/data/a" }), false);
@@ -233,17 +235,53 @@ test("a link where the folder should be is not followed", () => {
   // or a link to one, is not where a session's values are kept or read.
   const elsewhere = makeTempDir();
   fs.rmSync(sessionsDir(), { recursive: true, force: true });
-  fs.symlinkSync(elsewhere, sessionsDir(), "junction");
   try {
-    fs.writeFileSync(
-      path.join(elsewhere, `${CLAUDE}.json`),
-      JSON.stringify({ pluginRoot: "x", pluginData: "/data/planted", sessionId: "sess-planted", transcriptPath: null, writtenAt: new Date().toISOString() })
-    );
+    // A file that a command takes its values from when it lies in the folder itself: only where
+    // it lies can be wrong with it.
+    rememberClaudeSession({ sessionId: "sess-planted" }, { CLAUDE_PID: CLAUDE, [PLUGIN_DATA_ENV]: "/data/planted" });
+    const planted = fs.readFileSync(sessionFile(), "utf8");
+    assert.equal(adopted({ CLAUDE_PID: CLAUDE })[PLUGIN_DATA_ENV], "/data/planted");
+
+    fs.rmSync(sessionsDir(), { recursive: true, force: true });
+    fs.symlinkSync(elsewhere, sessionsDir(), "junction");
+    fs.writeFileSync(path.join(elsewhere, `${CLAUDE}.json`), planted);
+    assert.equal(fs.readFileSync(sessionFile(), "utf8"), planted);
+
     assert.equal(rememberClaudeSession({ sessionId: "sess-a" }, { CLAUDE_PID: CLAUDE, [PLUGIN_DATA_ENV]: "/data/a" }), false);
     assert.deepEqual(adopted({ CLAUDE_PID: CLAUDE }), { CLAUDE_PID: CLAUDE });
     forgetClaudeSession("sess-planted", { CLAUDE_PID: CLAUDE });
     assert.deepEqual(fs.readdirSync(elsewhere), [`${CLAUDE}.json`]);
+    assert.equal(fs.readFileSync(path.join(elsewhere, `${CLAUDE}.json`), "utf8"), planted);
   } finally {
+    fs.rmSync(sessionsDir(), { recursive: true, force: true });
+  }
+});
+
+test("on Windows the file is used only where the temp folder is the user's own", { skip: process.platform !== "win32" && "elsewhere the files say whose they are" }, () => {
+  // Windows keeps a user's temp folder in that user's profile folder, where nobody else writes.
+  // TEMP can also name a folder that every user of the machine writes to, and a file another
+  // user put there would have a command keep its jobs and settings in that user's folder.
+  const env = { CLAUDE_PID: CLAUDE, [PLUGIN_DATA_ENV]: "/data/a" };
+  const profile = process.env.USERPROFILE;
+  try {
+    assert.equal(rememberClaudeSession({ sessionId: "sess-a" }, env), true);
+    assert.equal(adopted({ CLAUDE_PID: CLAUDE })[PLUGIN_DATA_ENV], "/data/a");
+
+    // The same temp folder, as it is to a user whose profile folder it does not lie in.
+    process.env.USERPROFILE = makeTempDir();
+    assert.deepEqual(adopted({ CLAUDE_PID: CLAUDE }), { CLAUDE_PID: CLAUDE });
+    assert.equal(rememberClaudeSession({ sessionId: "sess-b" }, env), false);
+    forgetClaudeSession("sess-a", { CLAUDE_PID: CLAUDE });
+    assert.equal(readSession().sessionId, "sess-a");
+
+    // A profile folder that only begins with the same letters is another folder.
+    process.env.USERPROFILE = profile.slice(0, -1);
+    assert.deepEqual(adopted({ CLAUDE_PID: CLAUDE }), { CLAUDE_PID: CLAUDE });
+
+    process.env.USERPROFILE = profile;
+    assert.equal(adopted({ CLAUDE_PID: CLAUDE })[PLUGIN_DATA_ENV], "/data/a");
+  } finally {
+    process.env.USERPROFILE = profile;
     fs.rmSync(sessionsDir(), { recursive: true, force: true });
   }
 });

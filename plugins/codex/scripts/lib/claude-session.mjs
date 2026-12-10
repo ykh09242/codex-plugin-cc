@@ -2,15 +2,18 @@
 //
 // The hook hands the session id, the transcript path and the plugin's data folder to the session's
 // commands through CLAUDE_ENV_FILE. On Windows a command that runs in PowerShell receives none of
-// the values that are paths, a sandboxed one receives none at all, and where the hooks themselves
-// run in PowerShell (no Git Bash) there is no such file to write. A command without the data
-// folder keeps its jobs and settings in the temp folder, apart from the state its own hooks read:
-// a review gate turned on there never guards a stop, and a session's end never finds the runtime
-// its commands started.
+// the values that are paths, and where the hooks themselves run in PowerShell (no Git Bash) there
+// is no such file to write. A command without the data folder keeps its jobs and settings in the
+// temp folder, apart from the state its own hooks read: a review gate turned on there never guards
+// a stop, and a session's end never finds the runtime its commands started.
 //
 // Claude Code v2.1.214 and later names its own process to hooks and commands alike in CLAUDE_PID.
 // So the hook also leaves the values in a file named after that process, and a command that lacks
 // one of them reads it there.
+//
+// The file lies in the temp folder, so it reaches a command only where that is the folder the
+// hook wrote to. A sandboxed command is given a temp folder of its own (on macOS and Linux;
+// Windows has no sandbox) and finds no file there: it works as it did before there was one.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -48,15 +51,39 @@ function canonical(folder) {
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
+// Whether the system says whose a file is. Windows has no owner that a script reads this way.
+const FILES_NAME_THEIR_OWNER = typeof process.getuid === "function";
+
 function ownedByThisUser(stat) {
-  return typeof process.getuid !== "function" || stat.uid === process.getuid();
+  return !FILES_NAME_THEIR_OWNER || stat.uid === process.getuid();
+}
+
+/**
+ * Whether the temp folder is one that only this user writes to, where the files in it cannot be
+ * asked for their owner. It is when it lies in the user's own profile folder, which is where
+ * Windows puts it. TEMP can also name a folder that every user of the machine writes to.
+ */
+function tempFolderIsThisUsersOwn() {
+  if (FILES_NAME_THEIR_OWNER) {
+    return true;
+  }
+  try {
+    const home = canonical(os.homedir());
+    return canonical(os.tmpdir()).startsWith(home.endsWith(path.sep) ? home : `${home}${path.sep}`);
+  } catch {
+    return false;
+  }
 }
 
 /**
  * The folder the files are kept in, or null where it is not a folder of this user's own: the
- * temp folder can be one that every user of the machine writes to.
+ * temp folder can be one that every user of the machine writes to, and a file that another
+ * user put there would have a command keep its jobs and settings in a folder of that user's.
  */
 function sessionsDir({ create = false } = {}) {
+  if (!tempFolderIsThisUsersOwn()) {
+    return null;
+  }
   const dir = path.join(os.tmpdir(), "codex-companion-claude");
   try {
     if (create) {
