@@ -309,7 +309,8 @@ test("what was recorded of a process says whether the one with its number is sti
 
   // On Windows a worker holds a pipe named after its process id and its job.
   const pipe = "codex-companion-worker-4242-task-a";
-  const pipes = (...names) => ({ listPipes: () => names });
+  // The pipes there are: the list shows them, and each answers by its name.
+  const pipes = (...names) => ({ listPipes: () => names, openPipe: (name) => names.some((listed) => listed.toLowerCase() === name.toLowerCase()) });
   assert.equal(matchesProcessIdentity({ pipe }, 4242, pipes("mojo.1234", "Codex-Companion-Worker-4242-task-a")), true);
   assert.equal(matchesProcessIdentity({ pipe }, 4242, pipes("mojo.1234", "codex-companion-worker-4242-task-b")), false);
   assert.equal(matchesProcessIdentity({ pipe }, 4242, pipes()), false);
@@ -317,18 +318,54 @@ test("what was recorded of a process says whether the one with its number is sti
   assert.equal(matchesProcessIdentity({ pipe }, 424, pipes(pipe)), false);
   assert.equal(matchesProcessIdentity({ pipe }, 42421, pipes(pipe)), false);
   assert.equal(matchesProcessIdentity({ pipe }, null, pipes(pipe)), false);
-  // The pipes cannot be listed: not to be told.
-  const unlistable = {
+  // The pipes cannot be listed: a pipe that answers by its name is there, and one that does not
+  // answer is not to be told from one that is gone.
+  const unlistable = (answers) => ({
     listPipes: () => {
       throw new Error("EACCES");
-    }
-  };
-  assert.equal(matchesProcessIdentity({ pipe }, 4242, unlistable), null);
+    },
+    openPipe: () => answers
+  });
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, unlistable(true)), true);
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, unlistable(false)), null);
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, unlistable(null)), null);
 
   // Nothing recorded: an older record, or a system with nothing to go by.
   for (const nothing of [undefined, null, {}, { pipe: "" }, { bootId: "boot-1" }, { startTicks: "8812345" }, pipe]) {
     assert.equal(matchesProcessIdentity(nothing, 4242, { ...same, ...pipes(pipe) }), null);
   }
+});
+
+test("a pipe the list of pipes leaves out is asked for by its name before its worker counts as gone", () => {
+  const pipe = "codex-companion-worker-4242-task-a";
+  // Windows does not take the list at one instant: read while another process closes an older
+  // pipe, it can leave out a pipe that is there.
+  const asked = [];
+  const leftOut = (answers) => ({
+    listPipes: () => ["mojo.1234"],
+    openPipe: (name) => {
+      asked.push(name);
+      return answers;
+    }
+  });
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, leftOut(true)), true);
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, leftOut(false)), false);
+  // The name could not be asked for either (it may not be opened from here): not to be told.
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, leftOut(null)), null);
+  assert.deepEqual(asked, [pipe, pipe, pipe]);
+
+  // A pipe the list shows is not opened, and neither is one whose name another process took:
+  // the worker is left alone wherever the answer is known without it.
+  const untouched = { listPipes: () => [pipe], openPipe: () => assert.fail("the pipe was opened") };
+  assert.equal(matchesProcessIdentity({ pipe }, 4242, untouched), true);
+  assert.equal(matchesProcessIdentity({ pipe }, 4243, untouched), false);
+
+  // So a running job is not taken for a lost one over a list that left its worker out.
+  const job = { pid: 4242, startedAt: "2026-12-09T11:30:00.000Z", worker: { pipe } };
+  const running = { isAlive: () => true, now: Date.parse("2026-12-09T12:00:00.000Z"), uptimeSeconds: 3600 };
+  const going = (answers) => (identity, pid) => matchesProcessIdentity(identity, pid, leftOut(answers));
+  assert.equal(isJobWorkerAlive(job, { ...running, matches: going(true) }), true);
+  assert.equal(isJobWorkerAlive(job, { ...running, matches: going(false) }), false);
 });
 
 test("a worker that recorded who it is counts as running while it is that process, whatever the clock says", () => {
@@ -393,6 +430,19 @@ test("a job's worker is told from any other process, and is nobody once it is go
   // Another process is not that worker, although it runs and could have started when the job did.
   assert.equal(isJobWorkerAlive({ ...job, pid: process.pid, startedAt: new Date().toISOString() }), false);
 
+  // A list of pipes that leaves the worker's out, as one read while other pipes close can.
+  const leftOut = { listPipes: () => ["mojo.1234"] };
+  if (process.platform === "win32") {
+    // The pipe is asked for by its name then, which opens an end of it in the worker. That is
+    // done as often as a job is looked at, and the worker goes on as before.
+    for (let asked = 0; asked < 8; asked += 1) {
+      assert.equal(matchesProcessIdentity(stand.worker, stand.pid, leftOut), true);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(stand.child.exitCode, null, "the worker ended over being asked for by its name");
+    assert.equal(matchesProcessIdentity(stand.worker, stand.pid), true);
+  }
+
   const gone = new Promise((resolve) => stand.child.once("exit", resolve));
   stand.child.kill("SIGKILL");
   await gone;
@@ -400,6 +450,7 @@ test("a job's worker is told from any other process, and is nobody once it is go
   if (process.platform === "win32") {
     // Its pipe went with it: a process that is handed its number is not taken for it.
     assert.equal(matchesProcessIdentity(stand.worker, stand.pid), false);
+    assert.equal(matchesProcessIdentity(stand.worker, stand.pid, leftOut), false);
     assert.equal(isJobWorkerAlive({ ...job, startedAt: new Date().toISOString() }, { isAlive: () => true }), false);
   }
 });

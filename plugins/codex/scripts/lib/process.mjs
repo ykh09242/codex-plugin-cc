@@ -151,6 +151,29 @@ function listPipes() {
 }
 
 /**
+ * Whether a pipe of that name is there, going by the name itself: an end of it is opened and
+ * closed again. True, false, or null where the answer says neither.
+ */
+function openPipe(name) {
+  let end;
+  try {
+    end = fs.openSync(`${PIPE_DIRECTORY}${name}`, "r");
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return false;
+    }
+    // Every end of it is taken for the moment: it is there. Any other refusal does not say.
+    return error?.code === "EBUSY" ? true : null;
+  }
+  try {
+    fs.closeSync(end);
+  } catch {
+    // It was there, which is what was asked.
+  }
+  return true;
+}
+
+/**
  * What Linux keeps of a running process that no later process with the same id shares: the boot
  * it runs in, and when within that boot it started. Null where that cannot be read: on another
  * system, without a `/proc`, or for a process that is gone.
@@ -182,22 +205,36 @@ export function readProcessBirth(pid, { platform = process.platform, readFile = 
  *
  * @param {{ pipe?: string, bootId?: string, startTicks?: string } | null | undefined} identity
  * @param {number | null | undefined} pid
- * @param {{ platform?: string, readFile?: (file: string) => string, listPipes?: () => string[] }} [options]
+ * @param {{ platform?: string, readFile?: (file: string) => string, listPipes?: () => string[], openPipe?: (name: string) => boolean | null }} [options]
  * @returns {boolean | null}
  */
 export function matchesProcessIdentity(identity, pid, options = {}) {
   if (typeof identity?.pipe === "string" && identity.pipe) {
     // The name has the worker's process id and its job in it, and Windows takes a pipe away with
-    // the process that opened it, however that process ends: listed means that worker runs.
+    // the process that opened it, however that process ends: a pipe of that name means that
+    // worker runs.
     const wanted = identity.pipe.toLowerCase();
     if (!wanted.startsWith(`${WORKER_PIPE_PREFIX}${pid}-`)) {
       return false;
     }
+    // The list of pipes is asked first, which leaves the worker alone. A name it shows is there.
+    // A name it does not show may be there all the same: the list is not taken at one instant,
+    // and one read while another process closes an older pipe can leave a pipe out. So the name
+    // itself is asked before the worker counts as gone.
+    let listed = null;
     try {
-      return (options.listPipes ?? listPipes)().some((name) => String(name).toLowerCase() === wanted);
+      listed = (options.listPipes ?? listPipes)().some((name) => String(name).toLowerCase() === wanted);
     } catch {
-      return null;
+      // Not to be listed here: only a pipe that answers by its name says anything then.
     }
+    if (listed) {
+      return true;
+    }
+    const answers = (options.openPipe ?? openPipe)(identity.pipe);
+    if (answers) {
+      return true;
+    }
+    return listed === false && answers === false ? false : null;
   }
   if (typeof identity?.bootId === "string" && typeof identity?.startTicks === "string") {
     const birth = readProcessBirth(Number(pid), options);
@@ -214,7 +251,7 @@ export function matchesProcessIdentity(identity, pid, options = {}) {
  * system hands its number to another process, and stopping the job would stop that one. On Linux
  * the record takes what the system keeps of the process (readProcessBirth). Windows keeps
  * nothing a script can read of another process without starting a program for it, so there the
- * worker holds a named pipe open, and only a name that the list of pipes shows is returned.
+ * worker holds a named pipe open, and only a name that is found again is returned.
  *
  * @param {string} jobId
  * @param {{ platform?: string, readFile?: (file: string) => string }} [options]
@@ -226,7 +263,12 @@ export async function claimWorkerIdentity(jobId, { platform = process.platform, 
   }
   const pipe = `${WORKER_PIPE_PREFIX}${process.pid}-${String(jobId).replace(/[^\w.-]/g, "_")}`;
   if (!workerPipes.has(pipe)) {
-    const server = net.createServer((socket) => socket.destroy());
+    // Nobody talks over this pipe. A process that asks whether it is there may open an end of it
+    // and close it at once (see matchesProcessIdentity), and nothing else ever arrives.
+    const server = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.destroy();
+    });
     const listening = await new Promise((resolve) => {
       server.once("error", () => resolve(false));
       server.listen(`${PIPE_DIRECTORY}${pipe}`, () => resolve(true));
