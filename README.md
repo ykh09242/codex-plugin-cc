@@ -16,6 +16,8 @@ they already have.
 - **ChatGPT subscription (incl. Free) or OpenAI API key.**
   - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
 - **Node.js 18.18 or later**
+- **On Windows, [Git for Windows](https://git-scm.com/downloads/win)**
+  - Claude Code needs its Git Bash for the Bash tool, and the plugin is written for that tool: the rescue subagent has no other, and `/codex:ask`, `/codex:steer`, `/codex:review` and `/codex:adversarial-review` hand what you typed to the plugin's script through a bash heredoc. Without it Claude Code runs shell commands through PowerShell, and `/codex:ask` and `/codex:steer` stop with Claude Code's message that they need bash. WSL needs nothing extra.
 
 ## Install
 

@@ -380,6 +380,14 @@ test("commands that take free text hand it to the companion on stdin", () => {
     assert.match(source, /^shell: bash$/m);
     assert.match(source, /^allowed-tools: Bash\(node:\*\)$/m);
   }
+  // On Windows bash is Git Bash, which Claude Code itself runs without: the README has to say that
+  // the plugin does not, for the rescue subagent as for the commands with a heredoc.
+  assert.match(read("agents/codex-rescue.md"), /^tools: Bash$/m);
+  const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8").replace(/\r\n/g, "\n");
+  const requirements = readme.slice(readme.indexOf("\n## Requirements\n"), readme.indexOf("\n## Install\n"));
+  assert.match(requirements, /^- \*\*On Windows, \[Git for Windows\]\(https:\/\/git-scm\.com\/downloads\/win\)\*\*$/m);
+  assert.match(requirements, /the rescue subagent has no other, and `\/codex:ask`, `\/codex:steer`, `\/codex:review` and `\/codex:adversarial-review` hand what you typed to the plugin's script through a bash heredoc/);
+  assert.match(requirements, /`\/codex:ask` and `\/codex:steer` stop with Claude Code's message that they need bash/);
 });
 
 test("internal docs use task terminology for rescue runs", () => {
