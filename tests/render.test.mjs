@@ -58,6 +58,25 @@ test("renderStoredJobResult prefers rendered output for structured review jobs",
   assert.match(output, /Resume in Codex: codex resume thr_123/);
 });
 
+test("a job without a stored result is shown with the log that may still have its output", () => {
+  const job = { id: "task-1", status: "completed", title: "Codex Task", jobClass: "task", logFile: "/state/jobs/task-1.log" };
+  // The run's result could not be saved: the job file is the one from the job's start.
+  const output = renderStoredJobResult(job, { id: "task-1", status: "running" });
+  assert.match(
+    output,
+    /^No captured result payload was stored for this job\.\nThe job's log may still have its output, under "Final output": \/state\/jobs\/task-1\.log$/m
+  );
+  // Where the list has no log for the job, the job's own file may.
+  assert.match(
+    renderStoredJobResult({ ...job, logFile: null }, { id: "task-1", status: "running", logFile: "/state/jobs/other.log" }),
+    /under "Final output": \/state\/jobs\/other\.log$/m
+  );
+  assert.doesNotMatch(renderStoredJobResult({ ...job, logFile: null }, null), /log/);
+  // A job with something to show is shown as before.
+  assert.doesNotMatch(renderStoredJobResult(job, { id: "task-1", status: "completed", result: { rawOutput: "The answer." } }), /Final output/);
+  assert.doesNotMatch(renderStoredJobResult({ ...job, status: "failed", errorMessage: "Codex ran out of usage." }, null), /Final output/);
+});
+
 test("a cancel says when it could not signal the job's worker", () => {
   const job = { id: "task-1", status: "cancelled", title: "Codex Task" };
   // The usual case: the worker was stopped, and nothing is said of it.

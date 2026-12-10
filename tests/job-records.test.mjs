@@ -7,11 +7,12 @@ import { spawn } from "node:child_process";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, STOP_HOOK, WORKERS_ARE_TOLD_APART, initCommittedRepo, readFakeState } from "./runtime-helpers.mjs";
+import { SCRIPT, STOP_HOOK, WORKERS_ARE_TOLD_APART, deadPid, initCommittedRepo, readFakeState } from "./runtime-helpers.mjs";
 import { renderCommandOutput } from "../plugins/codex/scripts/lib/command-output.mjs";
 import { isJobWorkerAlive, matchesProcessIdentity, runCommand } from "../plugins/codex/scripts/lib/process.mjs";
 import { loadState, resolveJobFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
-import { resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
+import { readStoredJob, reconcileStaleJobs, resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
+import { renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
 import { createProgressReporter, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 test("a stop-gate review is not the rescue thread that --resume continues or the resume prompt offers", () => {
@@ -300,8 +301,11 @@ test("a final log line that cannot be written does not turn a finished run into 
   assert.equal(renderCommandOutput(`[codex] Turn started (turn_1).\n${warning}ok\n\n[exited with code 0]\n`), `${warning}ok\n`);
 });
 
-/** Runs a job to its end while the files named cannot be put in place, as when another program holds them. */
-async function finishWhileHeld(t, jobId, isHeld) {
+/**
+ * Runs a job to its end while the files named cannot be put in place, as when another program
+ * holds them. `finished` is what the run has to tell of itself besides its answer.
+ */
+async function finishWhileHeld(t, jobId, isHeld, finished = {}) {
   const workspace = makeTempDir();
   const logFile = path.join(makeTempDir(), "job.log");
   const job = { id: jobId, workspaceRoot: workspace, title: "Codex Task", jobClass: "task", logFile };
@@ -323,7 +327,7 @@ async function finishWhileHeld(t, jobId, isHeld) {
       written.push(String(chunk));
       return true;
     };
-    return { exitStatus: 0, threadId: "thr_1", turnId: "turn_1", payload: { rawOutput: "ok" }, rendered: "ok\n", summary: "ok" };
+    return { exitStatus: 0, threadId: "thr_1", turnId: "turn_1", payload: { rawOutput: "ok" }, rendered: "ok\n", summary: "ok", ...finished };
   });
   process.stderr.write = originalWrite;
   t.mock.restoreAll();
@@ -346,6 +350,9 @@ test("a result that cannot be saved is said to be what is missing, on stderr and
   const log = fs.readFileSync(logFile, "utf8");
   assert.ok(log.includes(warning.trimEnd()), log);
   assert.match(log, /Final output\nok\n/);
+  // And /codex:result, which has no result to show for this job, names that log.
+  const shown = renderStoredJobResult(resolveResultJob(workspace, "task-held").job, readStoredJob(workspace, "task-held"));
+  assert.ok(shown.includes(`No captured result payload was stored for this job.\nThe job's log may still have its output, under "Final output": ${logFile}\n`), shown);
 });
 
 test("with neither the result nor the job list written, the warning says how the job will be listed", async (t) => {
@@ -357,9 +364,55 @@ test("with neither the result nor the job list written, the warning says how the
   assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(workspace, "task-lost"), "utf8")).status, "running");
   assert.match(
     warning,
-    /^Warning: the run finished, but its result could not be saved, so \/codex:result and \/codex:undo will not have it and \/codex:status will list the job as failed: EPERM.+; .*EPERM.+\n$/
+    /^Warning: the run finished, but its result could not be saved, so \/codex:result and \/codex:undo will not have it and \/codex:status will list the job as failed, or as cancelled if the session ends first: EPERM.+; .*EPERM.+\n$/
   );
   assert.ok(fs.readFileSync(logFile, "utf8").includes(warning.trimEnd()));
+});
+
+test("a job list that could not be written gets from the job's own file all that the run left there", async (t) => {
+  // A run that left a dev server running on its own thread and on a subagent's (--keep-processes).
+  const finished = {
+    jobClass: "task",
+    model: "gpt-6.2-sol",
+    effort: "medium",
+    tokenUsage: { total: { totalTokens: 1200 } },
+    keptProcessThreads: ["thr_1", "thr_sub"],
+    permissions: ":workspace",
+    write: true
+  };
+  const { workspace, warning } = await finishWhileHeld(t, "task-unlisted", (to) => path.basename(to) === "state.json", finished);
+  const listed = () => loadState(workspace).jobs.find((entry) => entry.id === "task-unlisted");
+
+  // The job file has the run. The list still has the job as running, without any of it.
+  const stored = JSON.parse(fs.readFileSync(resolveJobFile(workspace, "task-unlisted"), "utf8"));
+  assert.equal(stored.status, "completed");
+  assert.deepEqual(stored.keptProcessThreads, ["thr_1", "thr_sub"]);
+  assert.equal(listed().status, "running");
+  assert.equal(listed().keptProcessThreads, undefined);
+  assert.match(warning, /^Warning: the run finished and its result is saved, but the job list could not be written: EPERM.+\n$/);
+
+  // The run's worker is gone, and the next command that lists jobs takes the job for lost. It
+  // was run by this process here, so the list is given a process that is gone.
+  upsertJob(workspace, { id: "task-unlisted", pid: deadPid() });
+  reconcileStaleJobs(workspace, { isAlive: () => false });
+
+  const job = listed();
+  assert.equal(job.status, "completed");
+  assert.equal(job.phase, "done");
+  assert.equal(job.pid, null);
+  assert.equal(job.completedAt, stored.completedAt);
+  assert.equal(job.threadId, "thr_1");
+  assert.equal(job.turnId, "turn_1");
+  // A session's end reads these from the list to stop the dev server, and so does whatever
+  // decides whether the runtime is still needed. With only the status taken over, the server
+  // outlived its session, or lost its runtime to another session's end.
+  assert.deepEqual(job.keptProcessThreads, ["thr_1", "thr_sub"]);
+  // And /codex:status shows these.
+  assert.equal(job.model, "gpt-6.2-sol");
+  assert.equal(job.effort, "medium");
+  assert.deepEqual(job.tokenUsage, { total: { totalTokens: 1200 } });
+  assert.equal(job.permissions, ":workspace");
+  assert.equal(job.write, true);
 });
 
 test("result with the id of a job that is still running says so", () => {

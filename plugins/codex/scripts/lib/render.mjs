@@ -1123,6 +1123,12 @@ export function renderStoredJobResult(job, storedJob) {
     lines.push("", storedJob.errorMessage);
   } else {
     lines.push("", "No captured result payload was stored for this job.");
+    // A run whose result could not be saved still wrote its answer into its log, and after it
+    // the warning that says what was missed (see runAsWorker).
+    const logFile = job.logFile ?? storedJob?.logFile ?? null;
+    if (logFile) {
+      lines.push(`The job's log may still have its output, under "Final output": ${logFile}`);
+    }
   }
 
   return `${lines.join("\n").trimEnd()}\n`;

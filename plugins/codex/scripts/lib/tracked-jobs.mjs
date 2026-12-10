@@ -98,6 +98,24 @@ function pickRuntime(execution) {
   return runtime;
 }
 
+/**
+ * What a finished run adds to its job's records besides its status and its result: what it ran
+ * with, the threads it left commands running in, and what Codex resolved its permissions to.
+ * Taken from the run for the records it writes at its end, and from the job's own file where
+ * the job list has to be brought in line with that file (see reconcileStaleJobs).
+ */
+export function pickFinishedRunFields(source) {
+  return {
+    ...pickRuntime(source),
+    // A session's end reads this to stop what the job left running, and to keep the runtime up for it.
+    ...(source?.keptProcessThreads?.length > 0 ? { keptProcessThreads: source.keptProcessThreads } : {}),
+    // What Codex resolved a permission profile's name to, and whether that profile can edit
+    // files: the job was created with the name as typed and a guess.
+    ...(typeof source?.permissions === "string" && source.permissions ? { permissions: source.permissions } : {}),
+    ...(typeof source?.write === "boolean" && source.jobClass === "task" ? { write: source.write } : {})
+  };
+}
+
 export function createJobRecord(base, options = {}) {
   const env = options.env ?? process.env;
   const sessionId = env[options.sessionIdEnv ?? SESSION_ID_ENV];
@@ -268,9 +286,11 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
 /**
  * What to say when part of a finished run's record could not be written: which part, and what
  * that costs. The job file holds the result, which /codex:result shows and /codex:undo goes by.
- * The job list is brought in line with the job file by the next command that lists jobs; with
- * neither written, that command finds the job still "running" and its worker gone, and records
- * it as failed. A run whose result is saved is found like any other.
+ * The job list is brought in line with the job file by the next command that lists jobs: it
+ * gets from the job file what its own last write would have put there (see reconcileStaleJobs),
+ * all but the run's one-line summary, which the job file does not have. With neither written,
+ * that command finds the job still "running" and its worker gone, and records it as failed,
+ * and a session that ends before any such command records it as stopped with the session.
  *
  * @param {Array<{ what: "result" | "list" | "log", message: string }>} failures
  */
@@ -278,7 +298,7 @@ function describeRecordingFailure(failures) {
   const missed = new Set(failures.map((failure) => failure.what));
   const reasons = failures.map((failure) => failure.message).join("; ");
   if (missed.has("result")) {
-    const listed = missed.has("list") ? " and /codex:status will list the job as failed" : "";
+    const listed = missed.has("list") ? " and /codex:status will list the job as failed, or as cancelled if the session ends first" : "";
     return `Warning: the run finished, but its result could not be saved, so /codex:result and /codex:undo will not have it${listed}: ${reasons}`;
   }
   const parts = [missed.has("list") ? "the job list" : null, missed.has("log") ? "the job's log" : null].filter(Boolean).join(" and ");
@@ -341,15 +361,7 @@ async function runAsWorker(job, runner, options, worker) {
   // A turn can fail on the Codex side without throwing; keep its reason with the job.
   const failure =
     completionStatus === "failed" && execution.errorMessage ? { errorMessage: execution.errorMessage } : {};
-  const runtime = pickRuntime(execution);
-  // A session's end reads this to stop what the job left running, and to keep the runtime up for it.
-  const kept = execution.keptProcessThreads?.length > 0 ? { keptProcessThreads: execution.keptProcessThreads } : {};
-  // What Codex resolved a permission profile's name to, and whether that profile can edit files:
-  // the job was created with the name as typed and a guess.
-  const resolved = {
-    ...(typeof execution.permissions === "string" && execution.permissions ? { permissions: execution.permissions } : {}),
-    ...(typeof execution.write === "boolean" && execution.jobClass === "task" ? { write: execution.write } : {})
-  };
+  const finished = pickFinishedRunFields(execution);
   // The run is over and has its result. A record of it that cannot be written (a file Windows or
   // a virus scanner holds, a full disk) must not turn it into a failed run: each record below is
   // tried on its own, and the next command that lists jobs brings the index in line with the job
@@ -372,9 +384,7 @@ async function runAsWorker(job, runner, options, worker) {
       phase: completionStatus === "completed" ? "done" : "failed",
       completedAt,
       ...failure,
-      ...runtime,
-      ...kept,
-      ...resolved,
+      ...finished,
       result: execution.payload,
       rendered: execution.rendered
     })
@@ -390,9 +400,7 @@ async function runAsWorker(job, runner, options, worker) {
       pid: null,
       completedAt,
       ...failure,
-      ...runtime,
-      ...kept,
-      ...resolved
+      ...finished
     })
   );
   const logFile = options.logFile ?? job.logFile ?? null;

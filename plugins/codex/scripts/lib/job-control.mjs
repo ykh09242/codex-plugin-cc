@@ -15,7 +15,7 @@ import {
   updateState,
   writeJobFile
 } from "./state.mjs";
-import { appendLogLine, nowIso, SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { appendLogLine, nowIso, pickFinishedRunFields, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { pendingUndoFiles, readUndoManifest } from "./undo.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -53,7 +53,12 @@ function describeLostJob(job) {
  * Marks queued or running jobs whose process is gone as failed, so a worker that crashed or a
  * foreground run that Claude's Bash timeout killed does not stay "running" forever and block
  * --resume. When the job file already holds a final status (the process died between writing
- * the job file and the index), that status is kept instead.
+ * the job file and the index, or the index could not be written), that status is kept instead,
+ * with what else the run's own last write to the index would have carried and the job file has:
+ * the turn it ended on, what it ran with, and the threads on which it left commands running
+ * (not the run's one-line summary, which only that write has). Those threads are read from the
+ * index by a session's end, which stops the commands, and by whatever decides whether the
+ * runtime is still needed. Until a command gets here, they go by the index as it is.
  */
 export function reconcileStaleJobs(workspaceRoot, options = {}) {
   const jobs = listJobs(workspaceRoot);
@@ -81,7 +86,10 @@ export function reconcileStaleJobs(workspaceRoot, options = {}) {
             phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
             pid: null,
             completedAt: stored.completedAt ?? timestamp,
-            ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {})
+            ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {}),
+            ...(typeof stored.threadId === "string" && stored.threadId ? { threadId: stored.threadId } : {}),
+            ...(typeof stored.turnId === "string" && stored.turnId ? { turnId: stored.turnId } : {}),
+            ...pickFinishedRunFields(stored)
           }
         : {
             status: "failed",
