@@ -471,24 +471,39 @@ export function getRepoRoot(cwd) {
   return root ?? gitChecked(cwd, ["rev-parse", "--show-toplevel"]).stdout.trim();
 }
 
+/**
+ * The ref a branch review compares with where none was named: the branch `origin/HEAD` names,
+ * else the first of the usual names that the repository has. A local branch of the name comes
+ * first, as it always did. Where there is none, the remote's own is the ref (`origin/<name>`):
+ * the bare name is no revision then, and a review of a clone made with `git clone -b <other>`,
+ * or of a checkout whose local default branch was deleted, failed at its first git command.
+ */
 export function detectDefaultBranch(cwd) {
+  const hasRef = (ref) => git(cwd, ["show-ref", "--verify", "--quiet", ref]).status === 0;
+  const localOrRemote = (name) => {
+    if (hasRef(`refs/heads/${name}`)) {
+      return name;
+    }
+    return hasRef(`refs/remotes/origin/${name}`) ? `origin/${name}` : null;
+  };
+
   const symbolic = git(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
   if (symbolic.status === 0) {
     const remoteHead = symbolic.stdout.trim();
     if (remoteHead.startsWith("refs/remotes/origin/")) {
-      return remoteHead.replace("refs/remotes/origin/", "");
+      // `origin/HEAD` can outlive the branch it names (pruned on the remote): the usual names
+      // are tried then.
+      const named = localOrRemote(remoteHead.replace("refs/remotes/origin/", ""));
+      if (named) {
+        return named;
+      }
     }
   }
 
-  const candidates = ["main", "master", "trunk"];
-  for (const candidate of candidates) {
-    const local = git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${candidate}`]);
-    if (local.status === 0) {
-      return candidate;
-    }
-    const remote = git(cwd, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`]);
-    if (remote.status === 0) {
-      return `origin/${candidate}`;
+  for (const candidate of ["main", "master", "trunk"]) {
+    const found = localOrRemote(candidate);
+    if (found) {
+      return found;
     }
   }
 

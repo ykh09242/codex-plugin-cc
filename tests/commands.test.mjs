@@ -502,6 +502,32 @@ test("the review commands pre-approve the git commands of their size estimate in
   }
 });
 
+test("the review commands say which ref the estimate of a branch review compares with", () => {
+  for (const name of ["review", "adversarial-review"]) {
+    const source = read(`commands/${name}.md`);
+    // The ref the user named, or the default branch, which the text has to define: the commands
+    // once used a placeholder that nothing explained.
+    assert.match(
+      source,
+      /use `git diff --shortstat <ref>\.\.\.HEAD`, or `git diff --shortstat <default>\.\.\.HEAD` where no `--base` names a ref\./
+    );
+    assert.match(source, /`git symbolic-ref --short refs\/remotes\/origin\/HEAD` prints it as `origin\/<name>`, and `<default>` is that `<name>`\./);
+    // What the companion does too (detectDefaultBranch): a clone made with `git clone -b <other>`
+    // has the remote's default branch and no local one, and the bare name is no revision there.
+    assert.match(
+      source,
+      /A clone can lack a local branch `<name>`: `git diff --shortstat <name>\.\.\.HEAD` then fails with `ambiguous argument`, and `<default>` is `origin\/<name>`, which the review compares with as well\./
+    );
+    // Without origin/HEAD, and then without any of the usual names: the estimate ends there,
+    // with a recommendation, and no other git command is tried.
+    assert.match(
+      source,
+      /Where `git symbolic-ref` fails, `<default>` is the first of `main`, `master` and `trunk` that `git branch --list main master trunk` lists\. Where it lists none of them either, the size is unclear: recommend background and look no further\./
+    );
+    assert.match(source, /A clean working tree alone never means that there is nothing to review\./);
+  }
+});
+
 test("clear command runs the companion and keeps active jobs", () => {
   const clear = read("commands/clear.md");
   assert.match(clear, /disable-model-invocation: true/);

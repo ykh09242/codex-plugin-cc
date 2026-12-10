@@ -67,6 +67,49 @@ test("default branch names with special characters are passed to git literally",
   assert.equal(fs.existsSync(helperOutputPath), false);
 });
 
+test("a default branch that only the remote has is compared with as origin/<name>", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  // As after `git clone -b feature/test <url>`: origin/HEAD names main, the remote's main is
+  // there, and no local branch has that name.
+  run("git", ["update-ref", "refs/remotes/origin/main", "main"], { cwd });
+  run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd });
+  run("git", ["checkout", "-b", "feature/test"], { cwd });
+  run("git", ["branch", "-D", "main"], { cwd });
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v2');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "change"], { cwd });
+  assert.equal(run("git", ["rev-parse", "--verify", "--quiet", "main"], { cwd }).status, 1);
+
+  // The bare name is no revision here: the review failed with "Not a valid object name main".
+  const target = resolveReviewTarget(cwd, {});
+  assert.equal(target.mode, "branch");
+  assert.equal(target.baseRef, "origin/main");
+  assert.equal(target.label, "branch diff against origin/main");
+  assert.equal(resolveReviewTarget(cwd, { scope: "branch" }).baseRef, "origin/main");
+  const context = collectReviewContext(cwd, target);
+  assert.match(context.summary, /^Reviewing branch feature\/test against origin\/main from merge-base [0-9a-f]+\.$/);
+  assert.deepEqual(context.changedFiles, ["app.js"]);
+  assert.match(context.content, /Branch Diff/);
+
+  // A local branch of the name is what the review compares with, as it always was.
+  run("git", ["branch", "--no-track", "main", "refs/remotes/origin/main"], { cwd });
+  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "main");
+
+  // origin/HEAD can name a branch that is gone, pruned on the remote: the usual names are tried.
+  run("git", ["branch", "-D", "main"], { cwd });
+  run("git", ["update-ref", "-d", "refs/remotes/origin/main"], { cwd });
+  assert.equal(run("git", ["symbolic-ref", "refs/remotes/origin/HEAD"], { cwd }).stdout.trim(), "refs/remotes/origin/main");
+  assert.throws(() => resolveReviewTarget(cwd, {}), /Unable to detect the repository default branch\. Pass --base <ref> or use --scope working-tree\./);
+  run("git", ["update-ref", "refs/remotes/origin/master", "feature/test~1"], { cwd });
+  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "origin/master");
+  run("git", ["branch", "--no-track", "master", "feature/test~1"], { cwd });
+  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "master");
+});
+
 test("resolveReviewTarget honors explicit base overrides", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
