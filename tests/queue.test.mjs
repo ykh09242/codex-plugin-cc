@@ -10,7 +10,7 @@ import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
 
-function setUp(behavior) {
+function setUp(behavior, extraEnv = {}) {
   const repo = makeTempDir();
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -18,7 +18,7 @@ function setUp(behavior) {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   const binDir = makeTempDir();
   installFakeCodex(binDir, behavior);
-  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-queue" };
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-queue", ...extraEnv };
   const readFakeState = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
   return { repo, env, readFakeState };
 }
@@ -40,7 +40,10 @@ function readJob(repo, env, jobId) {
 }
 
 test("steer --queue runs the message as the job's next turn and the job waits for it", async () => {
-  const { repo, env, readFakeState } = setUp("queue-task");
+  // The first turn runs until this file exists, so the message is queued while that turn runs,
+  // however long the commands before it take when the whole suite runs at once.
+  const releaseFile = path.join(makeTempDir(), "release-turn");
+  const { repo, env, readFakeState } = setUp("queue-task", { FAKE_CODEX_TURN_RELEASE: releaseFile });
   const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
   const { jobId } = JSON.parse(launched.stdout);
@@ -55,6 +58,7 @@ test("steer --queue runs the message as the job's next turn and the job waits fo
   assert.match(queued.stdout, /Codex starts a new turn with it when the current one ends/);
   assert.deepEqual(readFakeState().queueAdds.map((entry) => [entry.threadId, entry.text]), [[running.threadId, "also update the docs"]]);
 
+  fs.writeFileSync(releaseFile, "");
   const finished = await waitFor(() => {
     const job = readJob(repo, env, jobId);
     return job.status === "completed" ? job : null;

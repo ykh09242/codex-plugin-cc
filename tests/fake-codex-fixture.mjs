@@ -457,18 +457,26 @@ function emitTurnCompleted(threadId, turnId, item) {
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
 
+// No turn that a test holds lasts longer than this: far longer than a test's commands take on the
+// most loaded machine, so in a test that runs to its end only the test ends such a turn. A test
+// run that is stopped half-way (Ctrl+C on npm test) leaves its jobs running, and these turns then
+// end by themselves, and the jobs' workers with them, as they did when such a turn lasted seconds.
+const HELD_TURN_LIMIT_MS = 10 * 60 * 1000;
+
 // A turn that stays running for a while, so that a test can look at it. A test that runs several
 // commands against the running turn names a file in FAKE_CODEX_TURN_RELEASE: the turn then runs
 // until that file exists, however long those commands take on a loaded machine, in place of a
-// fixed time. clearTimeout stops either handle, and the check for the file does not keep a fake
-// alive whose app-server connection has closed.
+// fixed time. A test that stops the job itself can name a file it never writes. clearTimeout
+// stops either handle, and the check for the file does not keep a fake alive whose app-server
+// connection has closed.
 function holdTurn(delayMs, finish) {
   const releaseFile = process.env.FAKE_CODEX_TURN_RELEASE;
   if (!releaseFile) {
     return setTimeout(finish, delayMs);
   }
+  const limit = Date.now() + HELD_TURN_LIMIT_MS;
   const poll = setInterval(() => {
-    if (fs.existsSync(releaseFile)) {
+    if (fs.existsSync(releaseFile) || Date.now() >= limit) {
       clearInterval(poll);
       finish();
     }
@@ -527,7 +535,7 @@ function runTurnScript(threadId, firstTurnId, steps) {
   const markRunning = () => interruptibleTurns.set(turnId, { threadId, timer: null, onInterrupt: () => { stopped = true; } });
   const fill = (value) => JSON.parse(JSON.stringify(value).split("$thread").join(threadId).split("$turn").join(turnId));
   markRunning();
-  const play = (index) => {
+  const play = (index, limit) => {
     if (stopped || index >= steps.length) {
       return;
     }
@@ -537,7 +545,10 @@ function runTurnScript(threadId, firstTurnId, steps) {
       return;
     }
     if (step.waitFor) {
-      setTimeout(() => play(fs.existsSync(step.waitFor) ? index + 1 : index), 10);
+      // Like the check in holdTurn: it does not keep a fake alive whose connection has closed,
+      // and the script goes on by itself once HELD_TURN_LIMIT_MS is over.
+      const until = limit || Date.now() + HELD_TURN_LIMIT_MS;
+      setTimeout(() => (fs.existsSync(step.waitFor) || Date.now() >= until ? play(index + 1) : play(index, until)), 10).unref();
       return;
     }
     if (step.started) {
@@ -1650,7 +1661,10 @@ rl.on("line", (line) => {
           }, 60);
         } else if ((BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "interruptible-long-task") && !prompt.includes("and finish at once")) {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
-	          const timer = setTimeout(() => {
+	          // The long task is for a test that stops the job itself: its turn lasts longer than the
+	          // test's commands can take (HELD_TURN_LIMIT_MS), on a timer that does not keep a fake
+	          // alive whose connection has closed. The slow one ends by itself after 5 seconds.
+	          const endTurn = () => {
 	            if (!interruptibleTurns.has(turnId)) {
 	              return;
 	            }
@@ -1661,7 +1675,8 @@ rl.on("line", (line) => {
 	              }
 	            }
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
-	          }, BEHAVIOR === "interruptible-long-task" ? 30000 : 5000);
+	          };
+	          const timer = BEHAVIOR === "interruptible-long-task" ? setTimeout(endTurn, HELD_TURN_LIMIT_MS).unref() : setTimeout(endTurn, 5000);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "queue-task" || BEHAVIOR === "queue-task-slow") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });

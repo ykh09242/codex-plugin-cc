@@ -72,10 +72,13 @@ test("a turn whose completion never arrives takes the outcome Codex reports for 
 });
 
 test("a follow-up queued after the final answer still runs as part of the job", async () => {
+  // The turn goes on after its final answer until this file exists: the follow-up is queued while
+  // the turn still runs, however long the commands before it take on a busy machine.
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
   const { repo, env } = setUp([
     { started: true },
     { message: "First answer." },
-    { wait: 4000 },
+    { waitFor: turnMayEnd },
     { end: "completed" },
     { wait: 300 },
     { nextTurn: true },
@@ -97,6 +100,7 @@ test("a follow-up queued after the final answer still runs as part of the job", 
   await new Promise((resolve) => setTimeout(resolve, 600));
   const queued = run("node", [SCRIPT, "steer", jobId, "--queue", "one more thing"], { cwd: repo, env });
   assert.equal(queued.status, 0, queued.stderr);
+  fs.writeFileSync(turnMayEnd, "");
 
   const finished = await waitFor(
     () => {
@@ -111,9 +115,11 @@ test("a follow-up queued after the final answer still runs as part of the job", 
 });
 
 test("a follow-up turn that fails without an answer says so, with the earlier turn's answer", async () => {
+  // The first turn answers and ends once this file exists: the follow-up is queued while it runs.
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
   const { repo, env } = setUp([
     { started: true },
-    { wait: 3000 },
+    { waitFor: turnMayEnd },
     { message: "The parser is fixed." },
     { end: "completed" },
     { wait: 100 },
@@ -133,6 +139,7 @@ test("a follow-up turn that fails without an answer says so, with the earlier tu
   );
   const queued = run("node", [SCRIPT, "steer", jobId, "--queue", "also update the docs"], { cwd: repo, env });
   assert.equal(queued.status, 0, queued.stderr);
+  fs.writeFileSync(turnMayEnd, "");
 
   const finished = await waitFor(
     () => {

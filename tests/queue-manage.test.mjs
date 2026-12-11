@@ -37,8 +37,10 @@ function start(args, { cwd, env }) {
   });
 }
 
+// A job whose first turn runs until the test stops the job: the file that turn waits for is never
+// written, so no command of the test finds the turn over, however long the ones before it took.
 async function startQueueJob(extraEnv = {}) {
-  const setup = setUp("queue-task-slow", extraEnv);
+  const setup = setUp("queue-task-slow", { FAKE_CODEX_TURN_RELEASE: path.join(makeTempDir(), "never-released"), ...extraEnv });
   const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: setup.repo, env: setup.env });
   assert.equal(launched.status, 0, launched.stderr);
   const { jobId } = JSON.parse(launched.stdout);
@@ -133,13 +135,7 @@ test("steer --queued lists a job's queued messages and --unqueue takes them off 
 });
 
 test("steer --unqueue all empties the queue, and the queue flags stand alone", async () => {
-  const { repo, env } = setUp("queue-task-slow");
-  const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: repo, env });
-  const { jobId } = JSON.parse(launched.stdout);
-  await waitFor(() => {
-    const job = readJob(repo, env, jobId);
-    return job.status === "running" && job.turnId ? job : null;
-  });
+  const { repo, env, jobId } = await startQueueJob();
   run("node", [SCRIPT, "steer", "--queue", "one"], { cwd: repo, env });
   run("node", [SCRIPT, "steer", "--queue", "two"], { cwd: repo, env });
 
@@ -159,7 +155,9 @@ test("steer --unqueue all empties the queue, and the queue flags stand alone", a
 });
 
 test("steer --edit changes a queued message and --send-now sends one into the running turn", async () => {
-  const { repo, env, readFakeState } = setUp("queue-task-slow");
+  // The first turn runs until this file exists, so each of the commands below finds it running.
+  const releaseFile = path.join(makeTempDir(), "release-turn");
+  const { repo, env, readFakeState } = setUp("queue-task-slow", { FAKE_CODEX_TURN_RELEASE: releaseFile });
   const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: repo, env });
   const { jobId } = JSON.parse(launched.stdout);
   const running = await waitFor(() => {
@@ -192,6 +190,8 @@ test("steer --edit changes a queued message and --send-now sends one into the ru
   assert.deepEqual(state.steers, [{ threadId: running.threadId, turnId: running.turnId, text: "run the linter" }]);
   assert.deepEqual(state.queueDeletes, ["queued_3"]);
 
+  const releasedAt = Date.now();
+  fs.writeFileSync(releaseFile, "");
   const finished = await waitFor(() => {
     const job = readJob(repo, env, jobId);
     return job.status === "completed" ? job : null;
@@ -202,18 +202,13 @@ test("steer --edit changes a queued message and --send-now sends one into the ru
   assert.match(log, /Follow-up edited by user: add a changelog entry -> add a CHANGELOG entry under Unreleased/);
   assert.match(log, /Follow-up sent into the running turn by user: run the linter/);
   assert.doesNotMatch(log, /Follow-up handled: run the linter/);
-  // It does not wait for a turn the sent message will never start.
-  assert.ok(Date.parse(finished.completedAt) - Date.parse(finished.startedAt) < 20000);
+  // It does not wait for a turn the sent message will never start, which would take 30 seconds.
+  const sinceRelease = Date.parse(finished.completedAt) - releasedAt;
+  assert.ok(sinceRelease < 20000, `${sinceRelease} ms`);
 });
 
 test("steer --edit and --send-now check what they are given", async () => {
-  const { repo, env } = setUp("queue-task-slow");
-  const launched = run("node", [SCRIPT, "task", "--background", "--write", "--json", "fix the parser"], { cwd: repo, env });
-  const { jobId } = JSON.parse(launched.stdout);
-  await waitFor(() => {
-    const job = readJob(repo, env, jobId);
-    return job.status === "running" && job.turnId ? job : null;
-  });
+  const { repo, env, jobId } = await startQueueJob();
   run("node", [SCRIPT, "steer", "--queue", "one"], { cwd: repo, env });
 
   const noText = run("node", [SCRIPT, "steer", "--edit", "1"], { cwd: repo, env });
