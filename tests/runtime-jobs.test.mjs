@@ -950,7 +950,7 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir, "interruptible-slow-task");
+  installFakeCodex(binDir, "interruptible-long-task");
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
   run("git", ["add", "README.md"], { cwd: repo });

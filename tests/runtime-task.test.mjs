@@ -178,7 +178,7 @@ test("task records the model, effort and tokens of the run and shows them in sta
 test("a running task shows its model in status before it finishes", async () => {
   const repo = initTaskRepo();
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "interruptible-slow-task");
+  installFakeCodex(binDir, "interruptible-long-task");
   const env = buildEnv(binDir);
 
   const launched = run("node", [SCRIPT, "task", "--background", "--json", "--model", "gpt-6-luna", "--effort", "low", "slow work"], {

@@ -1663,7 +1663,8 @@ rl.on("line", (line) => {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          // The long task is for a test that stops the job itself: its turn lasts longer than the
 	          // test's commands can take (HELD_TURN_LIMIT_MS), on a timer that does not keep a fake
-	          // alive whose connection has closed. The slow one ends by itself after 5 seconds.
+	          // alive whose connection has closed. The slow one ends by itself, after 5 seconds or
+	          // when the test lets it (holdTurn).
 	          const endTurn = () => {
 	            if (!interruptibleTurns.has(turnId)) {
 	              return;
@@ -1676,7 +1677,7 @@ rl.on("line", (line) => {
 	            }
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
 	          };
-	          const timer = BEHAVIOR === "interruptible-long-task" ? setTimeout(endTurn, HELD_TURN_LIMIT_MS).unref() : setTimeout(endTurn, 5000);
+	          const timer = BEHAVIOR === "interruptible-long-task" ? setTimeout(endTurn, HELD_TURN_LIMIT_MS).unref() : holdTurn(5000, endTurn);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "queue-task" || BEHAVIOR === "queue-task-slow") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
