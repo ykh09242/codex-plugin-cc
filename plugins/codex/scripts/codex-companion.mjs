@@ -2491,7 +2491,7 @@ async function handleCommandOutput(argv) {
       return;
     }
   }
-  process.stdout.write(renderCommandOutput(fs.readFileSync(file, "utf8")));
+  process.stdout.write(renderCommandOutput(fs.readFileSync(file, "utf8"), { background: Boolean(options.wait) }));
 }
 
 const ARGS_ON_STDIN = "--args-stdin";

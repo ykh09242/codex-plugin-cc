@@ -55,7 +55,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review --ar
 $ARGUMENTS
 CODEX_ARGUMENTS
 ```
-- Return the command stdout verbatim, exactly as-is. The `Bash` result shows the review's progress along with it: a line that starts with `[codex] ` is progress, not stdout, so leave those lines out.
+- Return the command stdout verbatim, exactly as-is. The `Bash` result shows the review's progress along with it: omit only progress lines framed with U+2063 around `[codex] ` and the message. Keep ordinary `[codex] ` lines in the answer.
 - Do not paraphrase, summarize, or add commentary before or after it.
 - Do not fix any issues mentioned in the review output.
 - If the result says that the command was moved to the background, the review has not finished: follow "When the review outlasts the call" below.
@@ -69,7 +69,7 @@ CODEX_ARGUMENTS
 ```
 - Do not read the background command's output or wait for completion in this turn.
 - After launching the command, tell the user: "Codex adversarial review started in the background. Check `/codex:status` for progress."
-- When Claude Code later reports that the command has finished, print its output with the `command-output` call below, without `--wait`, and return what it prints verbatim. Do not fix any issues it mentions.
+- When Claude Code later reports that the command has finished, print its output with the `command-output --wait` call below and return what it prints verbatim. Do not fix any issues it mentions.
 
 When the review outlasts the call:
 - Claude Code moves a foreground command to the background when it runs longer than the `Bash` call may wait. The call's result then says so and names an output file, and it holds no review yet. The review is still running: do not start it again, and do not watch it with commands of your own (no `sleep`, no reading or polling of the output file, no job status).
@@ -77,5 +77,5 @@ When the review outlasts the call:
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "<output file>"
 ```
-- Otherwise you will be notified when the command completes. Tell the user in one line that the review is still running and that its result will follow, and end your turn. When the notification arrives, print the review with the same call without `--wait`.
+- Otherwise you will be notified when the command completes. Tell the user in one line that the review is still running and that its result will follow, and end your turn. When the notification arrives, print the review with the same `command-output --wait` call.
 - Return what `command-output` prints verbatim, as you would the command's stdout. It leaves out Codex's progress lines, and it says so when Claude Code stopped the command before the review finished: pass that on, and do not start the review again.

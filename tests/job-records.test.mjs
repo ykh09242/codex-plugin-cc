@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { SCRIPT, STOP_HOOK, WORKERS_ARE_TOLD_APART, deadPid, initCommittedRepo, readFakeState } from "./runtime-helpers.mjs";
-import { renderCommandOutput } from "../plugins/codex/scripts/lib/command-output.mjs";
+import { formatCapturedProgress, renderCommandOutput } from "../plugins/codex/scripts/lib/command-output.mjs";
 import { isJobWorkerAlive, matchesProcessIdentity, runCommand } from "../plugins/codex/scripts/lib/process.mjs";
 import { loadState, resolveJobFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { readStoredJob, reconcileStaleJobs, resolveResultJob } from "../plugins/codex/scripts/lib/job-control.mjs";
@@ -291,14 +291,15 @@ test("a final log line that cannot be written does not turn a finished run into 
   assert.equal(loadState(workspace).jobs.find((entry) => entry.id === "task-log").status, "completed");
   assert.equal(JSON.parse(fs.readFileSync(resolveJobFile(workspace, "task-log"), "utf8")).status, "completed");
 
-  // The user is told, and in a line that is not taken for progress: the commands leave `[codex] `
-  // lines out of what they return, and so does `command-output` for a command that was moved to
+  // The user is told, and in a line that is not taken for progress: the commands leave framed
+  // progress out of what they return, and so does `command-output` for a command that was moved to
   // the background. It says what was missed, and that the result is there: the later commands
   // find this run like any other.
   const warning = written.join("");
   assert.match(warning, /^Warning: the run finished and its result is saved, but the job's log could not be written: .+\n$/);
   assert.doesNotMatch(warning, /\/codex:/);
-  assert.equal(renderCommandOutput(`[codex] Turn started (turn_1).\n${warning}ok\n\n[exited with code 0]\n`), `${warning}ok\n`);
+  const progress = formatCapturedProgress("Turn started (turn_1).");
+  assert.equal(renderCommandOutput(`${progress}${warning}ok\n\n[exited with code 0]\n`), `${warning}ok\n`);
 });
 
 /**

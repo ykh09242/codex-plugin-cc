@@ -12,6 +12,7 @@ import {
   STOPPED_LINE,
   commandHasExited,
   defaultOutputWaitMs,
+  formatCapturedProgress,
   parseCommandOutput,
   renderCommandOutput,
   waitForCommandExit,
@@ -20,7 +21,8 @@ import {
 
 // What Claude Code leaves in the file: stdout and stderr together, then a blank line and the
 // closing line once the command has ended.
-const RUNNING = "[codex] Starting Codex task thread.\n# Codex Result\n\n[codex] Turn started.\nIt is `done`.\n";
+const ANSWER = "# Codex Result\n\n[codex] Turn started.\nIt is `done`.\n";
+const RUNNING = `${formatCapturedProgress("Starting Codex task thread.\nTurn started.")}${ANSWER}`;
 const DONE = `${RUNNING}\n[exited with code 0]\n`;
 
 function writeOutput(text) {
@@ -40,16 +42,44 @@ test("the closing line Claude Code adds is told apart from the command's own out
   assert.equal(parseCommandOutput(RUNNING).exited, false);
   assert.equal(parseCommandOutput("[exited with code 0]\nand more\n").exited, false);
   assert.equal(parseCommandOutput("").exited, false);
+  for (const body of [
+    "example [exited with code 0]",
+    "example [killed]\n",
+    "example\n[killed]\n",
+    "example\n\n[killed]",
+    "example\n\n[exited with code 0]\n\n"
+  ]) {
+    assert.deepEqual(parseCommandOutput(body), { body, exited: false, exitCode: null, killed: false });
+    assert.equal(commandHasExited(writeOutput(body)), false);
+    assert.equal(renderCommandOutput(body), body);
+  }
+  const quoted = "example\n\n[killed]\n";
+  assert.equal(parseCommandOutput(`${quoted}\n[exited with code 0]\n`).body, quoted);
 });
 
-test("the progress lines and the empty lines around the output are left out", () => {
-  assert.equal(withoutProgressLines(RUNNING), "# Codex Result\n\nIt is `done`.\n");
-  assert.equal(withoutProgressLines("[codex] only progress\n"), "");
-  // Only a line that starts with the companion's own prefix is progress.
-  assert.equal(withoutProgressLines("see [codex] here\n [codex] indented\n"), "see [codex] here\n [codex] indented\n");
-  assert.equal(renderCommandOutput(DONE), "# Codex Result\n\nIt is `done`.\n");
-  assert.equal(renderCommandOutput(`[codex] Starting.\nhalf\n\n[killed]\n`), `half\n\n${STOPPED_LINE}\n`);
-  assert.equal(renderCommandOutput(`[codex] Starting.\n\n[killed]\n`), `${STOPPED_LINE}\n`);
+test("only framed progress is removed, preserving quoted progress and answer whitespace", () => {
+  assert.equal(withoutProgressLines(RUNNING), ANSWER);
+  assert.equal(withoutProgressLines(formatCapturedProgress("only progress").replaceAll("\n", "\r\n")), "");
+  const quoted = "\n[codex] only quoted\nsee [codex] here\n [codex] indented\n\n";
+  assert.equal(withoutProgressLines(quoted), quoted);
+  assert.equal(renderCommandOutput(DONE), ANSWER);
+  assert.equal(renderCommandOutput(`${formatCapturedProgress("Starting.")}half\n\n[killed]\n`), `half\n\n${STOPPED_LINE}\n`);
+  assert.equal(renderCommandOutput(`${formatCapturedProgress("Starting.")}\n[killed]\n`), `${STOPPED_LINE}\n`);
+});
+
+test("the companion's progress writer frames Claude captures but leaves terminal-style text readable", () => {
+  const module = new URL("../plugins/codex/scripts/lib/tracked-jobs.mjs", import.meta.url).href;
+  const args = ["--input-type=module", "-e", `
+    import { createProgressReporter } from ${JSON.stringify(module)};
+    createProgressReporter({ stderr: true })("First line\\nSecond line");
+  `];
+  const direct = run(process.execPath, args, {});
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.equal(direct.stderr, "[codex] First line\nSecond line\n");
+  const capture = run(process.execPath, args, { env: { ...process.env, CLAUDE_PID: "12345" } });
+  assert.equal(capture.status, 0, capture.stderr);
+  assert.equal(capture.stderr, formatCapturedProgress("First line\nSecond line"));
+  assert.equal(renderCommandOutput(`${capture.stderr}${ANSWER}`, { background: false }), ANSWER);
 });
 
 test("one wait ends inside the time a Bash call may run without a timeout of its own", () => {
@@ -77,15 +107,15 @@ test("waiting ends when the closing line is written, or when its time is up", as
 
 test("command-output prints a finished command's output and waits for one that is still running", async () => {
   const done = writeOutput(DONE);
-  for (const args of [[done], ["--wait", done]]) {
-    const printed = run("node", [SCRIPT, "command-output", ...args], {});
-    assert.equal(printed.status, 0, printed.stderr);
-    assert.equal(printed.stdout, "# Codex Result\n\nIt is `done`.\n");
-  }
+  const printed = run("node", [SCRIPT, "command-output", "--wait", done], {});
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.equal(printed.stdout, ANSWER);
 
-  // The file of an oversized result has no closing line, and is printed as it is.
+  // An oversized result has no frame, even if the answer ends with an identical line.
   const saved = run("node", [SCRIPT, "command-output", writeOutput(RUNNING)], {});
-  assert.equal(saved.stdout, "# Codex Result\n\nIt is `done`.\n");
+  assert.equal(saved.stdout, ANSWER);
+  const quotedExit = run("node", [SCRIPT, "command-output", done], {});
+  assert.equal(quotedExit.stdout, `${ANSWER}\n[exited with code 0]\n`);
 
   const running = writeOutput(RUNNING);
   const still = run("node", [SCRIPT, "command-output", "--wait", "--wait-ms", "200", running], {});
@@ -102,18 +132,18 @@ test("command-output prints a finished command's output and waits for one that i
   await new Promise((resolve) => setTimeout(resolve, 300));
   fs.appendFileSync(running, "It failed.\n\n[exited with code 1]\n");
   assert.equal(await exited, 0);
-  assert.equal(stdout, "# Codex Result\n\nIt is `done`.\nIt failed.\n");
+  assert.equal(stdout, `${ANSWER}It failed.\n`);
 });
 
 test("command-output says when Claude Code stopped the command, and refuses what is not one file", () => {
-  const killed = run("node", [SCRIPT, "command-output", "--wait", writeOutput(`[codex] Starting.\nhalf\n\n[killed]\n`)], {});
+  const killed = run("node", [SCRIPT, "command-output", "--wait", writeOutput(`${formatCapturedProgress("Starting.")}half\n\n[killed]\n`)], {});
   assert.equal(killed.status, 0, killed.stderr);
   assert.equal(killed.stdout, `half\n\n${STOPPED_LINE}\n`);
 
   // A path with a space is one file, not two words.
   const spaced = path.join(makeTempDir(), "my output.txt");
-  fs.writeFileSync(spaced, DONE);
-  assert.equal(run("node", [SCRIPT, "command-output", spaced], {}).stdout, "# Codex Result\n\nIt is `done`.\n");
+  fs.writeFileSync(spaced, RUNNING);
+  assert.equal(run("node", [SCRIPT, "command-output", spaced], {}).stdout, ANSWER);
 
   // A mistyped path stops at once instead of being waited for.
   const missing = run("node", [SCRIPT, "command-output", "--wait", path.join(makeTempDir(), "nope.output")], {});

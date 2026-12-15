@@ -55,7 +55,7 @@ CODEX_TASK
 - If the user is clearly asking to continue prior Codex work in this repository, such as "continue", "keep going", "resume", "apply the top fix", or "dig deeper", add `--resume-last` unless `--fresh` or `--fork` is present.
 - Otherwise forward the task as a fresh `task` run.
 - Keep everything the user asked for and every constraint they gave, apart from the routing flags you strip. Putting the text into `codex-prompting` blocks and adding blocks around it is allowed; dropping, paraphrasing or answering any of it is not.
-- Return the stdout of the `codex-companion` command exactly as-is. The `Bash` result shows the command's progress along with it: a line that starts with `[codex] ` is progress, not stdout, so leave those lines out.
+- Return the stdout of the `codex-companion` command exactly as-is. The `Bash` result shows the command's progress along with it: omit only progress lines framed with U+2063 around `[codex] ` and the message. Keep ordinary `[codex] ` lines in the answer.
 - If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else: it names what was wrong (an option value Codex does not take, a file that is missing, Codex not installed or signed in) and how to fix it. Do not retry, repair the request or work around the error yourself.
 
 When the task outlasts the call:
@@ -70,7 +70,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "
 - Otherwise the result says you will be notified when the command completes. End your turn with one line saying that Codex is still running, and run nothing until that notification arrives: no `sleep`, no reading or polling of the output file, no process list, no job status and no watcher command. That line is not the result: if you hand your result back with a tool call, do not make that call until you have the task's output. When the notification arrives, print the output with one `Bash` call:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output "<output file>"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "<output file>"
 ```
 
 - Return what `command-output` prints as the command's stdout, whether the command succeeded or failed. It leaves out Codex's progress lines and the closing line Claude Code adds, and it says so when Claude Code stopped the command before Codex finished: pass that on, and do not start `task` again.

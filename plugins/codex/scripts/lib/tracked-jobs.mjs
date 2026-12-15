@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
+import { formatCapturedProgress } from "./command-output.mjs";
 import { claimWorkerIdentity, releaseWorkerIdentity } from "./process.mjs";
 import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, upsertJobWith, writeJobFile } from "./state.mjs";
 
@@ -275,7 +276,8 @@ export function createProgressReporter({
       if (event.detail) {
         lastItemLineAt = now();
       }
-      process.stderr.write(`[codex] ${stderrMessage}\n`);
+      const captured = !process.stderr.isTTY && process.env.CLAUDE_PID;
+      process.stderr.write(captured ? formatCapturedProgress(stderrMessage) : `[codex] ${stderrMessage}\n`);
     }
     // Progress is reported from inside Codex's notification handler, where a throw would crash
     // the run: a log or job file another process holds (Windows, a virus scanner) or a full disk
@@ -499,8 +501,7 @@ async function runAsWorker(job, runner, options, worker) {
   });
   if (recordingErrors.length > 0) {
     const warning = describeRecordingFailure(recordingErrors);
-    // Not a `[codex] ` line: those are progress, which the commands and `command-output` leave out
-    // of what the user is shown, and this is the only word of what the later commands will lack.
+    // Keep this outside the progress framing. The user needs to know what later commands will lack.
     process.stderr.write(`${warning}\n`);
     // The worker of a background job has no stderr that anyone reads: its log is the place left.
     try {

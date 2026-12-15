@@ -7,16 +7,18 @@
  *   `[exited with code N]`, or `[killed]` when Claude Code stopped it.
  * - A result too long to show is saved to a file whole, with no closing line.
  *
- * Both hold the command's stdout and stderr together, so the `[codex] ...` progress lines of a
- * foreground run are in between. `command-output` waits for the closing line and prints the rest
- * without those lines. It is a `node` command like the one that produced the file, so whoever was
- * allowed to run that may run this, which is not true of a shell loop with `tail`, `grep` and
- * `sleep`: Claude Code asks for approval of each part of such a loop.
+ * Both hold the command's stdout and stderr together. The companion frames captured progress
+ * lines so `command-output` can skip them without removing text quoted in the result. Only
+ * `--wait` expects a closing line. It is a `node` command like the one that produced the file,
+ * so whoever was allowed to run that may run this. Claude Code asks for approval of each part
+ * of a shell loop with `tail`, `grep` and `sleep`.
  */
 import fs from "node:fs";
 
-const CLOSING_LINE = /(?:\r?\n)?\[(?:exited with code (-?\d+)|killed)\]\r?\n?$/;
-const PROGRESS_LINE = /^\[codex\] /;
+// Match the blank separator and the complete closing line at the end of a Claude background file.
+const CLOSING_LINE = /(?<=^|\n)\r?\n\[(?:exited with code (-?\d+)|killed)\]\r?\n(?![\s\S])/;
+const PROGRESS_FRAME = "\u2063";
+const PROGRESS_PREFIX = `${PROGRESS_FRAME}[codex] `;
 // Long enough for any closing line, short enough to read on every look at a growing file.
 const TAIL_BYTES = 128;
 
@@ -59,18 +61,17 @@ export function parseCommandOutput(text) {
   };
 }
 
-/** The output without the companion's progress lines and without empty lines at either end. */
+/** Each captured progress line stays readable even when Claude also prints it directly. */
+export function formatCapturedProgress(message) {
+  return message.split(/\r?\n/).map((line) => `${PROGRESS_PREFIX}${line}${PROGRESS_FRAME}\n`).join("");
+}
+
+/** Skip only framed progress. Keep the command's original answer, including its whitespace. */
 export function withoutProgressLines(text) {
-  const lines = String(text ?? "")
+  return String(text ?? "")
     .split("\n")
-    .filter((line) => !PROGRESS_LINE.test(line));
-  while (lines.length > 0 && !lines[0].trim()) {
-    lines.shift();
-  }
-  while (lines.length > 0 && !lines.at(-1).trim()) {
-    lines.pop();
-  }
-  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+    .filter((line) => !(line.startsWith(PROGRESS_PREFIX) && (line.endsWith(PROGRESS_FRAME) || line.endsWith(`${PROGRESS_FRAME}\r`))))
+    .join("\n");
 }
 
 function readTail(file) {
@@ -108,9 +109,9 @@ export async function waitForCommandExit(file, options = {}) {
   }
 }
 
-/** What to print for the file as it is now: the output, and a line about a command that was stopped. */
-export function renderCommandOutput(text) {
-  const { body, killed } = parseCommandOutput(text);
+/** Known background files have a closing frame. Saved output is just the command's own text. */
+export function renderCommandOutput(text, { background = true } = {}) {
+  const { body, killed } = background ? parseCommandOutput(text) : { body: text, killed: false };
   const output = withoutProgressLines(body);
   return killed ? `${output}${output ? "\n" : ""}${STOPPED_LINE}\n` : output;
 }

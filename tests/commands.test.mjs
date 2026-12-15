@@ -37,7 +37,7 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   // The Bash tool shows stderr along with stdout, and the progress lines there are not the review.
-  assert.match(source, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
+  assert.match(source, /omit only progress lines framed with U\+2063.*Keep ordinary `\[codex\] ` lines in the answer/);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
   assert.match(source, /Treat untracked files or directories as reviewable work/i);
@@ -56,10 +56,10 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /^When the review outlasts the call:$/m);
   assert.match(source, /it holds no review yet. The review is still running: do not start it again, and do not watch it with commands of your own/);
   assert.match(source, /codex-companion.mjs" command-output --wait "<output file>"/);
-  assert.match(source, /When the notification arrives, print the review with the same call without `--wait`/);
+  assert.match(source, /When the notification arrives, print the review with the same `command-output --wait` call/);
   assert.match(source, /it says so when Claude Code stopped the command before the review finished: pass that on, and do not start the review again/);
   // The background flow said what to do in the turn that starts the review, not when it ends.
-  assert.match(source, /When Claude Code later reports that the command has finished, print its output with the `command-output` call below, without `--wait`, and return what it prints verbatim/);
+  assert.match(source, /When Claude Code later reports that the command has finished, print its output with the `command-output --wait` call below and return what it prints verbatim/);
   assert.match(source, /\(Recommended\)/);
   assert.match(source, /does not support staged-only review, unstaged-only review, or extra focus text/i);
   assert.match(source, /argument-hint:.*--commit <ref>/);
@@ -88,7 +88,7 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /Hand the arguments to the command on stdin through the quoted heredoc shown below, not as a quoted word/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
-  assert.match(source, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
+  assert.match(source, /omit only progress lines framed with U\+2063.*Keep ordinary `\[codex\] ` lines in the answer/);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
   assert.match(source, /Treat untracked files or directories as reviewable work/i);
@@ -107,10 +107,10 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /^When the review outlasts the call:$/m);
   assert.match(source, /it holds no review yet. The review is still running: do not start it again, and do not watch it with commands of your own/);
   assert.match(source, /codex-companion.mjs" command-output --wait "<output file>"/);
-  assert.match(source, /When the notification arrives, print the review with the same call without `--wait`/);
+  assert.match(source, /When the notification arrives, print the review with the same `command-output --wait` call/);
   assert.match(source, /it says so when Claude Code stopped the command before the review finished: pass that on, and do not start the review again/);
   // The background flow said what to do in the turn that starts the review, not when it ends.
-  assert.match(source, /When Claude Code later reports that the command has finished, print its output with the `command-output` call below, without `--wait`, and return what it prints verbatim/);
+  assert.match(source, /When Claude Code later reports that the command has finished, print its output with the `command-output --wait` call below and return what it prints verbatim/);
   assert.match(source, /\(Recommended\)/);
   assert.match(source, /uses the same review target selection as `\/codex:review`/i);
   assert.match(source, /supports working-tree review, branch review, `--base <ref>`, and `--commit <ref>`/i);
@@ -234,8 +234,8 @@ test("rescue command absorbs continue semantics", () => {
   assert.doesNotMatch(agent, /spark|gpt-5/);
   assert.match(agent, /Return the stdout of the `codex-companion` command exactly as-is/i);
   // A call that finishes within its wait shows the progress lines too; the forwarder returned them with the answer.
-  assert.match(agent, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
-  assert.match(runtimeSkill, /a line that starts with `\[codex\] ` is progress, not stdout, so leave those lines out/);
+  assert.match(agent, /omit only progress lines framed with U\+2063.*Keep ordinary `\[codex\] ` lines in the answer/);
+  assert.match(runtimeSkill, /omit only progress lines framed with U\+2063.*Keep ordinary `\[codex\] ` lines in the answer/);
   // A failed command's error says what to fix (a bad option value, a missing file), so it is passed on.
   assert.match(agent, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
   assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
@@ -302,7 +302,7 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
     agent,
     /it answers `Still running` when that takes longer than one call may wait: run it again each time it does, one call after another and never two at once/
   );
-  assert.match(agent, /codex-companion\.mjs" command-output "<output file>"/);
+  assert.equal(agent.match(/codex-companion\.mjs" command-output --wait "<output file>"/g)?.length, 2);
   assert.match(agent, /not with a loop of your own \(`until`, `while`, `tail`, `sleep`\)/);
   assert.doesNotMatch(agent, /until tail|grep -v/);
   assert.match(runtimeSkill, /with the `command-output` helper and no loop of your own/);
