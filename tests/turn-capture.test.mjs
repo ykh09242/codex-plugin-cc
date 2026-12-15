@@ -28,6 +28,31 @@ function readJob(repo, env, jobId) {
 
 const STREAM_ERROR = { message: "stream disconnected before completion", codexErrorInfo: null, additionalDetails: null };
 
+for (const lookup of ["error", "empty", "other"]) {
+  test(`a late failure still ends the turn after an inconclusive lookup (${lookup})`, () => {
+    const { repo, env } = setUp([
+      { started: true },
+      { message: "Looks done." },
+      { wait: 700 },
+      { end: "failed", error: STREAM_ERROR }
+    ]);
+    env.FAKE_CODEX_TURN_LOOKUP = lookup;
+    const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeout: 15000 });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stdout, /stream disconnected before completion[\s\S]*Looks done\./);
+    const job = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout).latestFinished;
+    assert.equal(job.status, "failed");
+  });
+}
+
+test("a final answer without a verifiable turn outcome is preserved as unconfirmed", () => {
+  const { repo, env } = setUp([{ started: true }, { message: "Still a draft." }, { end: "completed", silent: true }]);
+  env.FAKE_CODEX_TURN_LOOKUP = "other";
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeout: 15000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /could not confirm[\s\S]*Still a draft\./i);
+});
+
 test("a turn that fails after its final answer fails the run", () => {
   const { repo, env } = setUp([
     { started: true },
@@ -80,6 +105,8 @@ test("a follow-up queued after the final answer still runs as part of the job", 
     { message: "First answer." },
     { waitFor: turnMayEnd },
     { end: "completed" },
+    // A replay of the first turn's completion cannot end the job while it awaits the second.
+    { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "$turn", status: "completed" } } } },
     { wait: 300 },
     { nextTurn: true },
     { message: "Second answer." },
@@ -190,6 +217,23 @@ test("a goal run reports its last turn, and a last turn without an answer does n
   // The turn Codex ran last, not the one the run started with.
   assert.equal(job.turnId, readFakeState().threads[0].lastTurnId);
   assert.notEqual(job.turnId, readFakeState().lastTurnStart.turnId);
+});
+
+test("an earlier turn's delayed completion does not end the last turn of a goal", () => {
+  const { repo, env } = setUp([
+    { started: true },
+    { wait: 300 },
+    { end: "completed" },
+    { nextTurn: true },
+    { notify: { method: "thread/goal/updated", params: { threadId: "$thread", turnId: "$turn", goal: { objective: PROMPT, status: "complete" } } } },
+    { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "earlier-turn", status: "completed" } } } },
+    { wait: 100 },
+    { message: "Final result." },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const result = run("node", [SCRIPT, "task", "--goal", PROMPT], { cwd: repo, env, timeout: 15000 });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stdout, /stream disconnected before completion[\s\S]*Final result\./);
 });
 
 test("the parts of an answer Codex sends before its final message are kept, in order", () => {

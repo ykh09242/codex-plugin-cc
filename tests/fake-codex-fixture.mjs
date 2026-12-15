@@ -1023,6 +1023,15 @@ rl.on("line", (line) => {
 
       case "thread/turns/list": {
         ensureThread(state, message.params.threadId);
+        const lookup = process.env.FAKE_CODEX_TURN_LOOKUP;
+        if (lookup === "error") {
+          throw new Error("turn lookup failed");
+        }
+        if (lookup === "empty" || lookup === "other") {
+          const data = lookup === "empty" ? [] : [{ id: "another-turn", status: "completed" }];
+          send({ id: message.id, result: { data, nextCursor: null } });
+          break;
+        }
         // The answer says how the thread stands when it goes out, which a slow answer says late.
         // Each answer is kept in turnsListed, so a test can tell that Codex has given it.
         const answer = () => {
@@ -1445,6 +1454,9 @@ rl.on("line", (line) => {
 	        };
 	        saveState(state);
         if (process.env.FAKE_CODEX_TURN_SCRIPT && prompt.includes("follow the script")) {
+          if (process.env.FAKE_CODEX_EARLY_TURN_SCRIPT) {
+            runTurnScript(thread.id, turnId, JSON.parse(fs.readFileSync(process.env.FAKE_CODEX_EARLY_TURN_SCRIPT, "utf8")));
+          }
           send({ id: message.id, result: { turn: buildTurn(turnId) } });
           runTurnScript(thread.id, turnId, JSON.parse(fs.readFileSync(process.env.FAKE_CODEX_TURN_SCRIPT, "utf8")));
           break;
@@ -1935,6 +1947,9 @@ rl.on("line", (line) => {
 	      }
 
 	      case "turn/interrupt": {
+        if (process.env.FAKE_CODEX_INTERRUPT_FAILS === "1") {
+          throw new Error("interrupt refused");
+        }
 	        state.lastInterrupt = {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId

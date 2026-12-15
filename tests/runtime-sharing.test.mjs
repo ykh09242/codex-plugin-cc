@@ -11,6 +11,7 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { PLUGIN_ROOT, SCRIPT, SESSION_HOOK, deadPid, initTaskRepo, readFakeState, resolveStateDirFor, waitFor } from "./runtime-helpers.mjs";
 import {
+  BROKER_ENDPOINT_ENV,
   CLAUDE_PROCESS_NOTIFICATION,
   CodexAppServerClient,
   RUN_SETTLED_NOTIFICATION,
@@ -19,6 +20,7 @@ import {
   requestWithin
 } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import {
   brokerPidToSignal,
   ensureBrokerSession,
@@ -304,9 +306,14 @@ test("a client that left after a turn whose end Codex never reported has nothing
   }
 });
 
-test("a turn whose client went away takes its subagents' turns and background commands with it", async () => {
+test("a turn whose client went away takes its subagents' turns and background commands with it", () => checkAbandonedSubagents(false));
+test("subagent notifications already in hand when the start is answered belong to that stream too", () => checkAbandonedSubagents(true));
+
+async function checkAbandonedSubagents(early) {
   const scriptFile = path.join(makeTempDir(), "turn-script.json");
-  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile });
+  const earlyFile = path.join(makeTempDir(), "early.json");
+  fs.writeFileSync(earlyFile, "[]");
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile, ...(early ? { FAKE_CODEX_EARLY_TURN_SCRIPT: earlyFile } : {}) });
   try {
     const owner = await openClient(broker.endpoint);
     const threadId = await owner.startThread(broker.repo);
@@ -338,11 +345,14 @@ test("a turn whose client went away takes its subagents' turns and background co
 
     const item = (method, thread, turn, fields) => ({ notify: { method, params: { threadId: thread, turnId: turn, item: fields } } });
     const gate = scriptGate();
+    fs.writeFileSync(scriptFile, "[]");
     fs.writeFileSync(
-      scriptFile,
+      early ? earlyFile : scriptFile,
       JSON.stringify([
         { started: true },
-        gate.step,
+        ...(early ? [] : [gate.step]),
+        // An old turn on this same thread named a different subagent.
+        item("item/started", "$thread", "previous-turn", { type: "collabAgentToolCall", receiverThreadIds: [unrelated] }),
         // Codex says of a thread it starts whose subagent it is,
         { notify: { method: "thread/started", params: { thread: { id: working, parentThreadId: "$thread" } } } },
         { notify: { method: "thread/started", params: { thread: { id: unrelated, parentThreadId: null } } } },
@@ -362,7 +372,7 @@ test("a turn whose client went away takes its subagents' turns and background co
     );
     const started = await owner.request("turn/start", { threadId, input: text("follow the script") });
     assert.ok(started.result?.turn?.id, JSON.stringify(started));
-    gate.goOn();
+    if (!early) gate.goOn();
     await owner.notified((message) => message.method === "item/started" && message.params.item?.type === "subAgentActivity");
 
     // Claude Code stopped the command that followed the turn.
@@ -388,6 +398,38 @@ test("a turn whose client went away takes its subagents' turns and background co
       ["npm run dev"],
       JSON.stringify(kept)
     );
+  } finally {
+    await broker.stop();
+  }
+}
+
+test("a failed turn lookup and another turn's completion do not give up the owner's stream", async () => {
+  const scriptFile = path.join(makeTempDir(), "turn-script.json");
+  const broker = await startBroker("review-ok", { FAKE_CODEX_TURN_SCRIPT: scriptFile, FAKE_CODEX_TURN_LOOKUP: "error" });
+  try {
+    const owner = await openClient(broker.endpoint);
+    const other = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    const stale = scriptGate();
+    const finish = scriptGate();
+    fs.writeFileSync(scriptFile, JSON.stringify([
+      { started: true },
+      stale.step,
+      { notify: { method: "turn/completed", params: { threadId, turn: { id: "previous-turn", status: "completed" } } } },
+      finish.step,
+      { end: "failed", error: { message: "late failure" } }
+    ]));
+    const start = await owner.request("turn/start", { threadId, input: text("follow the script") });
+    assert.ok(start.result?.turn?.id);
+    assert.match((await owner.request("thread/turns/list", { threadId })).error?.message, /turn lookup failed/);
+    assert.equal((await other.request("thread/start", { cwd: broker.repo })).error?.code, BUSY);
+    stale.goOn();
+    await owner.notified((message) => message.method === "turn/completed" && message.params.turn.id === "previous-turn");
+    assert.equal((await other.request("thread/start", { cwd: broker.repo })).error?.code, BUSY);
+    finish.goOn();
+    const final = await owner.notified((message) => message.method === "turn/completed" && message.params.turn.id === start.result.turn.id);
+    assert.equal(final.params.turn.status, "failed");
+    assert.ok((await other.request("thread/start", { cwd: broker.repo })).result?.thread?.id);
   } finally {
     await broker.stop();
   }
@@ -751,6 +793,8 @@ test("connecting gives up when the runtime takes the connection and never answer
       new Promise((resolve) => setTimeout(() => resolve("still waiting"), 3000))
     ]);
     assert.equal(outcome?.code, "ETIMEDOUT", String(outcome));
+    assert.equal(outcome.transport, "broker");
+    assert.equal(outcome.turnAccepted, false);
     assert.ok(Date.now() - started < 2500);
   } finally {
     for (const socket of sockets) {
@@ -758,6 +802,51 @@ test("connecting gives up when the runtime takes the connection and never answer
     }
     server.close();
   }
+});
+
+for (const explicit of [false, true]) {
+  test(`a silent ${explicit ? "configured" : "discovered"} broker falls back to one direct turn`, async (t) => {
+    const repo = initTaskRepo();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, "review-ok");
+    const stub = await startScriptedRuntime(() => null);
+    t.after(stub.close);
+    saveBrokerSession(repo, { endpoint: stub.endpoint, pid: process.pid });
+    const env = buildEnv(binDir);
+    if (explicit) env[BROKER_ENDPOINT_ENV] = stub.endpoint;
+    const connect = CodexAppServerClient.connect;
+    t.mock.method(CodexAppServerClient, "connect", (cwd, options) => connect(cwd, { ...options, env, connectTimeoutMs: 250 }));
+    await runAppServerTurn(repo, { prompt: "work" });
+    assert.deepEqual(stub.methods(), ["initialize"]);
+    const state = readFakeState(binDir);
+    assert.equal(state.appServerStarts, 1);
+    assert.equal(state.turnStartCount, 1);
+  });
+}
+
+test("a timeout after the broker accepted a turn does not start another turn", async (t) => {
+  const broker = await startBroker("review-ok");
+  t.after(broker.stop);
+  saveBrokerSession(broker.repo, { endpoint: broker.endpoint, pid: process.pid });
+  const connect = CodexAppServerClient.connect;
+  const attempts = [];
+  t.mock.method(CodexAppServerClient, "connect", async (cwd, options) => {
+    const client = await connect(cwd, { ...options, env: buildEnv(broker.binDir) });
+    attempts.push(client.transport);
+    const request = client.request.bind(client);
+    t.mock.method(client, "request", async (method, params) => {
+      const result = await request(method, params);
+      if (method === "turn/start") {
+        assert.equal(client.turnAccepted, true);
+        throw Object.assign(new Error("late timeout"), { code: "ETIMEDOUT" });
+      }
+      return result;
+    });
+    return client;
+  });
+  await assert.rejects(runAppServerTurn(broker.repo, { prompt: "work" }), /late timeout/);
+  assert.deepEqual(attempts, ["broker"]);
+  assert.equal(readFakeState(broker.binDir).turnStartCount, 1);
 });
 
 function endSession(repo, env, sessionId) {
@@ -1279,7 +1368,10 @@ async function startScriptedRuntime(answer, before = () => []) {
         for (const line of before(message)) {
           socket.write(`${JSON.stringify(line)}\n`);
         }
-        socket.write(`${JSON.stringify({ id: message.id, ...answer(message) })}\n`);
+        const reply = answer(message);
+        if (reply) {
+          socket.write(`${JSON.stringify({ id: message.id, ...reply })}\n`);
+        }
       }
     });
   });

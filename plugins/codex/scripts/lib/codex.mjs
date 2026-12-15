@@ -24,6 +24,7 @@
  *   pendingCollaborations: Set<string>,
  *   activeSubagentTurns: Set<string>,
  *   completionTimer: ReturnType<typeof setTimeout> | null,
+ *   unconfirmedLookups: number,
  *   readLatestTurn: (() => Promise<{ id: string, status: string, error?: unknown } | null>) | null,
  *   lastAgentMessage: string,
  *   lastAgentMessageId: string | null,
@@ -79,7 +80,8 @@ import {
   FOLLOW_UP_QUEUED_NOTIFICATION,
   RUN_SETTLED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION,
-  isBrokerBusyError
+  isBrokerBusyError,
+  requestWithin
 } from "./app-server.mjs";
 import { loadBrokerSession, startOwnedBroker } from "./broker-lifecycle.mjs";
 import { binaryAvailable, isProcessAlive } from "./process.mjs";
@@ -526,6 +528,7 @@ function createTurnCaptureState(threadId, options = {}) {
     pendingCollaborations: new Set(),
     activeSubagentTurns: new Set(),
     completionTimer: null,
+    unconfirmedLookups: 0,
     // Asks Codex for the thread's latest turn; set by the capture that owns the client.
     readLatestTurn: null,
     lastAgentMessage: "",
@@ -601,6 +604,7 @@ function beginLaterTurn(state, turnId) {
   state.partialAnswers = [];
   state.proposedPlan = null;
   state.finalAnswerSeen = false;
+  state.unconfirmedLookups = 0;
   state.error = null;
   state.turnId = turnId ?? state.turnId;
   if (state.nextTurnSettings) {
@@ -842,10 +846,10 @@ function completeTurn(state, turn = null, options = {}) {
     if (!state.turnId) {
       state.turnId = turn.id;
     }
-  } else if (!state.finalTurn) {
-    state.finalTurn = {
-      id: state.turnId ?? "inferred-turn",
-      status: "completed"
+  } else {
+    // Keep the answer for the user, without telling the broker that this run ended normally.
+    state.error ??= {
+      message: `Could not confirm the outcome of turn ${state.turnId ?? "(unknown)"} on thread ${state.threadId}. Check its status before starting another run.`
     };
   }
 
@@ -860,6 +864,8 @@ function completeTurn(state, turn = null, options = {}) {
 // once its final answer has arrived and Codex confirms the turn is no longer running.
 const INFERRED_COMPLETION_DELAY_MS = 250;
 const INFERRED_COMPLETION_RECHECK_MAX_MS = 5000;
+const MAX_UNCONFIRMED_LOOKUPS = 3;
+const TERMINAL_TURN_STATUSES = new Set(["completed", "failed", "interrupted"]);
 
 function inferredCompletionBlocked(state) {
   if (state.goalMode || state.completed || state.finalTurn || !state.finalAnswerSeen) {
@@ -894,32 +900,43 @@ async function confirmInferredCompletion(state, lastDelayMs) {
   if (inferredCompletionBlocked(state)) {
     return;
   }
+  const turnId = state.turnId;
   let latest;
   try {
-    latest = state.readLatestTurn ? await state.readLatestTurn() : undefined;
+    latest = await state.readLatestTurn();
   } catch {
-    // A Codex that cannot say (an older one): as before, the final answer ends the turn.
-    latest = undefined;
+    // Leave the stream open for turn/completed and try the lookup again.
   }
   // The turn's end, a later message or a follow-up may have arrived while Codex answered.
-  if (inferredCompletionBlocked(state) || state.completionTimer) {
+  if (turnId !== state.turnId || inferredCompletionBlocked(state) || state.completionTimer) {
     return;
   }
-  const sameTurn = Boolean(latest) && (!state.turnId || latest.id === state.turnId);
-  if (sameTurn && latest.status === "inProgress") {
+  if (!turnId || latest?.id !== turnId || !TERMINAL_TURN_STATUSES.has(latest.status)) {
+    if (turnId && latest?.id === turnId && latest.status === "inProgress") {
+      state.unconfirmedLookups = 0;
+    } else if (++state.unconfirmedLookups >= MAX_UNCONFIRMED_LOOKUPS) {
+      completeTurn(state, null);
+      return;
+    }
     scheduleInferredCompletion(state, Math.min(INFERRED_COMPLETION_RECHECK_MAX_MS, Math.max(1000, lastDelayMs * 2)));
     return;
   }
-  if (sameTurn && latest.error && !state.error) {
+  if (latest.error && !state.error) {
     state.error = latest.error;
   }
-  completeTurn(state, sameTurn ? { id: latest.id, status: latest.status, error: latest.error ?? null } : null, { inferred: true });
+  completeTurn(state, { id: latest.id, status: latest.status, error: latest.error ?? null }, { inferred: true });
 }
 
 function belongsToTurn(state, message) {
   const messageThreadId = extractThreadId(message);
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
+  }
+  // Goal and follow-up runs take a new turn/started, but a delayed or repeated completion
+  // must never finish a different turn or the gap between turns.
+  if (messageThreadId === state.threadId && message.method === "turn/completed") {
+    return !state.awaitingFollowUp && (!state.goalMode || state.goalTurnActive)
+      && (!state.turnId || extractTurnId(message) === state.turnId);
   }
   // A goal run is every turn Codex starts on the thread until the goal stops; a run with a queued
   // follow-up also takes the turn Codex starts for it.
@@ -1132,6 +1149,8 @@ function applyTurnNotification(state, message) {
         startGoalTurn(state, message.params.turn?.id ?? null);
       } else if (state.awaitingFollowUp && (message.params.threadId ?? null) === state.threadId) {
         startFollowUpTurn(state, message.params.turn?.id ?? null);
+      } else if (message.params.threadId === state.threadId) {
+        state.turnId ??= message.params.turn?.id ?? null;
       }
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.add(message.params.threadId);
@@ -1294,10 +1313,7 @@ function applyTurnNotification(state, message) {
 
 async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
-  state.readLatestTurn = async () => {
-    const response = await client.request("thread/turns/list", { threadId: state.threadId, limit: 1, sortDirection: "desc" });
-    return response?.data?.[0] ?? null;
-  };
+  state.readLatestTurn = () => readLatestTurn(client, state.threadId);
   const previousHandler = client.notificationHandler;
   let startResponded = false;
   // The completion may fail before anything awaits it (the start request failing first).
@@ -1334,7 +1350,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   });
 
   try {
-    const response = await startRequest();
+    const response = await startRequest(state);
     options.onResponse?.(response, state);
     state.turnId = response.turn?.id ?? null;
     if (state.turnId) {
@@ -1369,8 +1385,8 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
  * way. Only a run that started a turn has anything to say, and only a runtime of the plugin's
  * is told: Codex itself does not know the notification.
  */
-function leaveInGoodOrder(client) {
-  if (client.transport !== "broker" || !client.turnAccepted) {
+function leaveInGoodOrder(client, result) {
+  if (client.transport !== "broker" || !client.turnAccepted || result?.turn === null) {
     return;
   }
   try {
@@ -1394,14 +1410,14 @@ async function withAppServer(cwd, fn, options = {}) {
   try {
     client = await CodexAppServerClient.connect(cwd);
     const result = await fn(client);
-    leaveInGoodOrder(client);
+    leaveInGoodOrder(client, result);
     await client.close();
     return result;
   } catch (error) {
-    const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
+    const brokerRequested = client?.transport === "broker" || error?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
     busy = client?.transport === "broker" && isBrokerBusyError(error);
     const shouldRetryDirect =
-      !client?.turnAccepted &&
+      !client?.turnAccepted && !error?.turnAccepted &&
       (busy || (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED" || error?.code === "ETIMEDOUT")));
 
     if (client) {
@@ -1422,7 +1438,7 @@ async function withAppServer(cwd, fn, options = {}) {
       if (ownedClient) {
         ownedClient.ownedRuntime = true;
         const result = await fn(ownedClient);
-        leaveInGoodOrder(ownedClient);
+        leaveInGoodOrder(ownedClient, result);
         return result;
       }
     } finally {
@@ -2558,10 +2574,17 @@ function hasJobRuntime(cwd, endpoint) {
   return Boolean(endpoint || process.env[BROKER_ENDPOINT_ENV] || loadBrokerSession(cwd)?.endpoint);
 }
 
+async function readLatestTurn(client, threadId) {
+  const response = await requestWithin(client, "thread/turns/list", { threadId, limit: 1, sortDirection: "desc" }, 5000);
+  if (!Array.isArray(response?.data)) {
+    throw new Error(`Codex did not return a turn list for thread ${threadId}.`);
+  }
+  return response.data[0] ?? null;
+}
+
 async function readRunningTurnId(client, threadId) {
   try {
-    const response = await client.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
-    const turn = response?.data?.[0] ?? null;
+    const turn = await readLatestTurn(client, threadId);
     return turn?.id && turn.status === "inProgress" ? turn.id : null;
   } catch {
     return null;
@@ -3523,6 +3546,39 @@ export function checkGoalObjective(objective) {
   }
 }
 
+// A successful interrupt request acknowledges the request only. A goal can also be rejected
+// after its first turn has already ended. Never interrupt another turn found by a later lookup.
+async function stopRejectedGoalTurn(client, state, started, jobId) {
+  const threadId = state.threadId;
+  const observedTurn = (method, id = null) => state.bufferedNotifications.find((event) =>
+    event.method === method && event.params?.threadId === threadId && (!id || event.params.turn?.id === id)
+  )?.params.turn;
+  const turnId = started?.id ?? observedTurn("turn/started")?.id;
+  const target = `${jobId ? `Job ${jobId}, ` : ""}thread ${threadId}, turn ${turnId ?? "(unknown)"}`;
+  if (!turnId) {
+    return `${target}. Could not identify the turn to interrupt. Check the thread before retrying.`;
+  }
+  const ended = observedTurn("turn/completed", turnId) ?? started;
+  if (TERMINAL_TURN_STATUSES.has(ended?.status)) {
+    return `${target} already ended (${ended.status}). Check its result before retrying.`;
+  }
+  let interrupt = "Interrupt requested.";
+  try {
+    await requestWithin(client, "turn/interrupt", { threadId, turnId }, 5000);
+  } catch (error) {
+    interrupt = `Interrupt request failed (${readableCodexErrorMessage(error)}).`;
+  }
+  const latest = observedTurn("turn/completed", turnId) ?? await readLatestTurn(client, threadId).catch(() => null);
+  if (latest?.id === turnId && latest.status === "interrupted") {
+    return `${target} was stopped. Run the task without --goal, or fix what the message names.`;
+  }
+  if (latest?.id === turnId && TERMINAL_TURN_STATUSES.has(latest.status)) {
+    return `${target} ended (${latest.status}). Check its result before retrying.`;
+  }
+  const status = latest?.id === turnId && latest.status === "inProgress" ? "still running" : "status unknown";
+  return `${target} (${status}). ${interrupt} Could not confirm that the turn stopped. Check the thread before retrying.`;
+}
+
 /**
  * The collaboration mode a task turn sets, or null to keep the thread's. `--plan` runs the turn in
  * Codex's plan mode, which explores without editing and answers with a proposed plan; the mode
@@ -3677,7 +3733,7 @@ export async function runAppServerTurn(cwd, options = {}) {
     const turnState = await captureTurn(
       client,
       threadId,
-      async () => {
+      async (state) => {
         // The first turn carries the run's overrides (model, effort, sandbox), which later turns
         // keep. A goal set while that turn runs takes it over, and Codex keeps starting turns
         // until it marks the goal complete or blocked, or the token budget runs out.
@@ -3707,12 +3763,9 @@ export async function runAppServerTurn(cwd, options = {}) {
           } catch (error) {
             // The turn has started without its goal: left alone it would run as a plain task
             // nobody follows, since this run ends here.
-            const startedTurnId = response.turn?.id ?? (await readRunningTurnId(client, threadId));
-            if (startedTurnId) {
-              await client.request("turn/interrupt", { threadId, turnId: startedTurnId }).catch(() => {});
-            }
+            const outcome = await stopRejectedGoalTurn(client, state, response.turn, options.jobId);
             throw new Error(
-              `Codex did not accept the goal (${readableCodexErrorMessage(error)}), so the turn started for it was stopped. Run the task without --goal, or fix what the message names.`,
+              `Codex did not accept the goal (${readableCodexErrorMessage(error)}). ${outcome}`,
               { cause: error }
             );
           }
@@ -3751,13 +3804,13 @@ export async function runAppServerTurn(cwd, options = {}) {
     }
     // A message still queued when the run ends (its turn was interrupted, or Codex never started
     // it) would start as a turn of its own the next time the thread is resumed.
-    const droppedFollowUps = await dropQueuedFollowUps(client, threadId, { timeoutMs: 1000 });
+    const droppedFollowUps = turnState.finalTurn ? await dropQueuedFollowUps(client, threadId, { timeoutMs: 1000 }) : [];
     if (droppedFollowUps.length > 0) {
       emitProgress(options.onProgress, `Removed ${describeDroppedFollowUps(droppedFollowUps)} that Codex had not started when the run ended.`);
     }
-    const settled = await settleBackgroundTerminals(client, [...turnState.threadIds], {
-      keep: Boolean(options.keepProcesses)
-    });
+    const settled = turnState.finalTurn
+      ? await settleBackgroundTerminals(client, [...turnState.threadIds], { keep: Boolean(options.keepProcesses) })
+      : null;
     const backgroundProcesses = settled ? { stopped: settled.stopped, running: settled.running } : null;
     if (backgroundProcesses?.stopped.length) {
       emitProgress(

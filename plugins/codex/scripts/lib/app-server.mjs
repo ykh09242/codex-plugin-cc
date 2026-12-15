@@ -613,7 +613,6 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         const error = Object.assign(new Error("Timed out connecting to the Codex app-server broker."), {
           code: "ETIMEDOUT"
         });
-        this.socket?.destroy();
         reject(error);
       }, timeoutMs);
     });
@@ -645,6 +644,12 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     handshake.catch(() => {});
     try {
       await Promise.race([handshake, deadline]);
+    } catch (error) {
+      // connect() has no client to return yet. Carry the connection and acceptance state
+      // back to the caller even when it found the broker through the repository record.
+      this.socket?.destroy();
+      this.handleExit(error);
+      throw Object.assign(error, { transport: this.transport, turnAccepted: this.turnAccepted });
     } finally {
       clearTimeout(timer);
     }
