@@ -517,13 +517,14 @@ async function main() {
   }
 
   let shuttingDown = false;
-  async function shutdown(server) {
+  async function shutdown(server, onStoppedListening = null) {
     shuttingDown = true;
     // Stop listening first. A command that comes from here on finds no runtime and starts one,
     // in place of being taken in by one that is on its way out and cannot serve it.
     const listenerClosed = new Promise((resolve) => {
       server.close(() => resolve());
     });
+    onStoppedListening?.();
     for (const socket of sockets) {
       socket.end();
     }
@@ -640,13 +641,14 @@ async function main() {
           // to it right now, and it stays for them.
           const alone =
             !shuttingDown && !activeRequestSocket && !activeStreamSocket && [...sockets].every((other) => other === socket || !spoken.has(other));
-          send(socket, { id: message.id, result: { retired: alone } });
-          if (alone) {
-            process.stderr.write("A command that runs other plugin scripts asked for a new runtime; stopping.\n");
-            await shutdown(server);
-            process.exit(0);
+          if (!alone) {
+            send(socket, { id: message.id, result: { retired: false } });
+            continue;
           }
-          continue;
+          // A client can check the listener as soon as it sees the reply.
+          process.stderr.write("A command that runs other plugin scripts asked for a new runtime; stopping.\n");
+          await shutdown(server, () => send(socket, { id: message.id, result: { retired: true } }));
+          process.exit(0);
         }
 
         if (message.id === undefined) {

@@ -647,16 +647,21 @@ async function retireOutdatedBroker(cwd, session, options) {
 
 export async function ensureBrokerSession(cwd, options = {}) {
   const existing = loadBrokerSession(cwd);
-  if (existing && (await isBrokerEndpointReady(existing.endpoint)) && !(await retireOutdatedBroker(cwd, existing, options))) {
-    return existing;
+  let retiredEndpoint = null;
+  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
+    if (!(await retireOutdatedBroker(cwd, existing, options))) {
+      return existing;
+    }
+    retiredEndpoint = existing.endpoint;
   }
-  return withBrokerStartLock(cwd, () => startBrokerSession(cwd, options));
+  return withBrokerStartLock(cwd, () => startBrokerSession(cwd, options, retiredEndpoint));
 }
 
-async function startBrokerSession(cwd, options) {
-  // Another command may have started one while this one waited for the lock.
+async function startBrokerSession(cwd, options, retiredEndpoint) {
+  // Older brokers replied before closing their listener. Only a different endpoint
+  // can belong to a replacement another command started while we waited for the lock.
   const existing = loadBrokerSession(cwd);
-  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
+  if (existing && existing.endpoint !== retiredEndpoint && (await isBrokerEndpointReady(existing.endpoint))) {
     return existing;
   }
 

@@ -1551,6 +1551,38 @@ test("a shared runtime that was started from other plugin scripts stays while an
   }
 });
 
+for (const replaced of [false, true]) {
+  test(`a runtime still listening after it agreed to retire is not reused (${replaced ? "another command started one" : "no replacement yet"})`, async (t) => {
+    const repo = initTaskRepo();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, "review-ok");
+    const replacement = replaced ? await startScriptedRuntime(() => null) : null;
+    if (replacement) t.after(replacement.close);
+    // Hold the old listener open across the second check, even after the retirement reply.
+    const old = await startScriptedRuntime(({ method }) => {
+      if (method === "thread/backgroundTerminals/list") return { result: { data: [] } };
+      if (method === "broker/retire") {
+        if (replacement) saveBrokerSession(repo, { endpoint: replacement.endpoint, code: readBrokerCode() });
+        return { result: { retired: true } };
+      }
+      return null;
+    });
+    t.after(old.close);
+    saveBrokerSession(repo, { endpoint: old.endpoint, code: readBrokerCode() });
+    recordOtherCode(repo);
+    upsertJob(repo, { id: "task-gone", status: "completed", keptProcessThreads: ["gone"] });
+
+    const current = await ensureBrokerSession(repo, { env: buildEnv(binDir) });
+    if (current.endpoint !== old.endpoint && current.endpoint !== replacement?.endpoint) {
+      t.after(() => sendBrokerShutdown(current.endpoint));
+    }
+    assert.deepEqual(old.methods(), ["thread/backgroundTerminals/list", "broker/retire"]);
+    assert.notEqual(current.endpoint, old.endpoint);
+    if (replacement) assert.equal(current.endpoint, replacement.endpoint);
+    assert.equal(loadBrokerSession(repo).endpoint, current.endpoint);
+  });
+}
+
 test("kept commands that no longer run do not hold a runtime that was started from other plugin scripts", async () => {
   const repo = initTaskRepo();
   const binDir = makeTempDir();
