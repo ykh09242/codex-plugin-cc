@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -6,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { resolveStateRoot, tryAcquireLock, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
@@ -58,6 +60,41 @@ test("clear --delete-threads keeps a thread a kept job still uses, and refuses -
   const both = run("node", [SCRIPT, "clear", "--archive-threads", "--delete-threads"], { cwd: repo, env });
   assert.notEqual(both.status, 0);
   assert.match(both.stderr, /Choose --archive-threads \(reversible with `codex unarchive`\) or --delete-threads \(permanent\), not both\./);
+});
+
+test("clear protects a resume source before the worker records its own thread", () => {
+  const { repo, env, readFakeState } = setUp();
+  const started = run("node", [SCRIPT, "task", "--json", "start the work"], { cwd: repo, env });
+  assert.equal(started.status, 0, started.stderr);
+  const { threadId } = JSON.parse(started.stdout);
+  upsertJob(repo, { id: "task-resuming", jobClass: "task", status: "running", pid: process.pid, resumedFrom: { threadId } });
+  const cleared = run("node", [SCRIPT, "clear", "--delete-threads", "--json"], { cwd: repo, env });
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.deepEqual(JSON.parse(cleared.stdout).deletion, { deleted: [], failed: [], skipped: [threadId] });
+  assert.equal(readFakeState().deletedThreads, undefined);
+});
+
+test("clear holds back a thread claimed for resume after candidate selection", () => {
+  const { repo, env, readFakeState } = setUp();
+  const started = run("node", [SCRIPT, "task", "--json", "start the work"], { cwd: repo, env });
+  assert.equal(started.status, 0, started.stderr);
+  const { threadId } = JSON.parse(started.stdout);
+  const lock = path.join(resolveStateRoot(), "thread-locks", createHash("sha256").update(threadId).digest("hex") + ".run.lock");
+  const release = tryAcquireLock(lock);
+  assert.ok(release);
+  try {
+    const cleared = run("node", [SCRIPT, "clear", "--archive-threads", "--json"], { cwd: repo, env });
+    const outcome = JSON.parse(cleared.stdout);
+    assert.deepEqual(outcome.archive.failed.map((entry) => entry.threadId), [threadId]);
+    assert.equal(outcome.workspaces[0].retry.length, 1);
+    assert.equal(readFakeState().archivedThreads, undefined);
+  } finally {
+    release();
+  }
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "--json", "carry on"], { cwd: repo, env });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  const latest = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout).latestFinished;
+  assert.equal(latest.resumedFrom.threadId, threadId);
 });
 
 test("a job whose Codex thread could not be archived stays, so the same clear can be run again", () => {

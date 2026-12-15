@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -6,8 +7,8 @@ import process from "node:process";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { isProcessAlive } from "./process.mjs";
-import { resolveStateDir } from "./state.mjs";
+import { isJobWorkerAlive, isLockHolderGone, isWorkerInAnotherNamespace, pidNamespaceSuffix, readPidNamespace } from "./process.mjs";
+import { listRuntimeJobs, resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
@@ -33,6 +34,71 @@ const BROKER_STARTUP_TIMEOUT_MS = 15000;
 const BROKER_LOCK_STALE_MS = BROKER_STARTUP_TIMEOUT_MS + 15000;
 // How long a session's end waits for its broker to confirm it is stopping.
 const BROKER_SHUTDOWN_TIMEOUT_MS = 2000;
+// How long a command waits for a runtime that runs other plugin scripts to say whether it makes way.
+const BROKER_RETIRE_TIMEOUT_MS = 1000;
+// What the shared runtime and Codex refuse a request with when they cannot take it right now
+// (BROKER_BUSY_RPC_CODE in app-server.mjs, which loads this module and so cannot lend it the name).
+const NOT_NOW_RPC_CODE = -32001;
+const DEFAULT_BROKER_SCRIPT = fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
+// The scripts a script loads from beside it: `from "./x.mjs"`, `import "./x.mjs"`, `import("./x.mjs")`.
+const RELATIVE_IMPORT = /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"'\n]+?\.mjs)["']/g;
+
+// Claude Code gives the SessionEnd hooks of a session 1.5 seconds together. The user can raise
+// that with CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS, which the hook reads from its environment, or
+// with a longer timeout on a hook in their own settings, which it cannot see; the timeout a
+// plugin's hook declares does not raise it. A hook that is still waiting when the time is up is
+// cut off with whatever it had left to do.
+const DEFAULT_SESSION_END_BUDGET_MS = 1500;
+const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+// Claude Code's clock starts before the hook's own: it starts a shell, and the shell starts node.
+// Measured on Windows, that takes about 50 ms through Git Bash and about 150 ms through PowerShell.
+const SESSION_END_START_ALLOWANCE_MS = 150;
+const SHORTEST_SESSION_END_WAIT_MS = 100;
+// What the hook keeps back, while it waits for the runtime's answer to its request to stop, for
+// stopping the runtime's process and removing its files after that.
+export const SESSION_END_STOP_RESERVE_MS = 350;
+// How long the hook waits, at the most, for a runtime that stays for another session to stop
+// what this session's jobs run in it, and what it keeps back of its time to exit after that.
+export const SESSION_END_STAYING_RUNTIME_WAIT_MS = 800;
+export const SESSION_END_EXIT_RESERVE_MS = 100;
+// The wait one write gets anywhere for a file that another program holds (see writeFileAtomic).
+const RECORD_WAIT_MS = 250;
+
+/**
+ * How long the session-end hook may wait on the runtime: `limitMs`, or less when that would not
+ * leave `reserveMs` of the hook's time for the kills and the state update that follow the wait.
+ * `elapsedMs` is how long the hook has been running by its own clock, which the time it took to
+ * start the hook is added to.
+ */
+export function sessionEndWaitMs(limitMs, reserveMs, { env = process.env, elapsedMs = process.uptime() * 1000 } = {}) {
+  const raised = Number(env[SESSION_END_BUDGET_ENV]);
+  const budgetMs = Number.isFinite(raised) && raised > 0 ? raised : DEFAULT_SESSION_END_BUDGET_MS;
+  const leftMs = budgetMs - SESSION_END_START_ALLOWANCE_MS - reserveMs - elapsedMs;
+  return Math.max(SHORTEST_SESSION_END_WAIT_MS, Math.min(limitMs, leftMs));
+}
+
+/**
+ * How long the session-end hook may wait, all in all, for the job records it writes while another
+ * program holds them: the wait one write gets anywhere at the least, and more where the hook's
+ * time leaves it once the runtime's part, which comes after the records, is allowed for.
+ *
+ * A runtime that stops with the session is kept its shortest wait and the stopping of its
+ * process. One that works answers at once, so a longer wait only serves one that does not answer,
+ * and that wait takes what is left of the hook's time: with a fixed quarter of a second for the
+ * records, those that were held for a moment each were given up, and the time that saved went
+ * into waiting for a silent runtime.
+ *
+ * A runtime that stays for another session (`runtimeStays`) is kept its whole wait. In that time
+ * this session's turns are stopped there, which is worth more than a record whose job the list
+ * has right either way. With the time Claude Code gives by default the records then have the
+ * wait of one write, and more only where the user raised that time.
+ */
+export function sessionEndRecordWaitMs({ runtimeStays = false } = {}, options = {}) {
+  const runtimeMs = runtimeStays
+    ? SESSION_END_STAYING_RUNTIME_WAIT_MS + SESSION_END_EXIT_RESERVE_MS
+    : SHORTEST_SESSION_END_WAIT_MS + SESSION_END_STOP_RESERVE_MS;
+  return Math.max(RECORD_WAIT_MS, sessionEndWaitMs(Infinity, runtimeMs, options));
+}
 
 /**
  * Waits for a broker to accept connections. `isAlive`, when given, ends the wait early once the
@@ -146,6 +212,29 @@ export function isBrokerProcess(pid, endpoint, { platform = process.platform, ru
   } catch {
     return false;
   }
+}
+
+/**
+ * The process id to signal so that the runtime `session` records stops, or null to signal
+ * nobody. The recorded number is the runtime's only while the runtime runs: once it has exited,
+ * the system gives the number to another process, which a kill would take down (with its
+ * children, on Windows). Something answering at the endpoint (`connected`) is the runtime;
+ * failing that, the process has to look like it. And the number of a runtime that a command
+ * started in another process namespace than this process is a number of that namespace (see
+ * isWorkerInAnotherNamespace): here it is another process's or nobody's whoever answers at the
+ * endpoint, and it is never signalled. Such a runtime stops because it is asked to, and one that
+ * does not answer stays.
+ *
+ * @param {{ pid?: number | null, endpoint?: string | null, pidNamespace?: string } | null | undefined} session
+ * @param {{ connected?: boolean, isBroker?: (pid: number, endpoint: string | null) => boolean, isElsewhere?: (identity: { pidNamespace?: string }) => boolean }} [options]
+ * @returns {number | null}
+ */
+export function brokerPidToSignal(session, { connected = false, isBroker = isBrokerProcess, isElsewhere = isWorkerInAnotherNamespace } = {}) {
+  const pid = session?.pid ?? null;
+  if (!Number.isFinite(pid) || isElsewhere({ pidNamespace: session?.pidNamespace })) {
+    return null;
+  }
+  return connected || isBroker(pid, session?.endpoint ?? null) ? pid : null;
 }
 
 /**
@@ -275,8 +364,10 @@ function brokerLockIsStale(lockPath) {
     if (Date.now() - fs.statSync(lockPath).mtimeMs > BROKER_LOCK_STALE_MS) {
       return true;
     }
-    const owner = Number.parseInt(fs.readFileSync(lockPath, "utf8"), 10);
-    return Number.isInteger(owner) && owner !== process.pid && !isProcessAlive(owner);
+    // `<process id>`, and `:<process namespace>` where the owner could read one: an owner in
+    // another namespace is not asked about by its number (see isLockHolderGone).
+    const [ownerText, ...ownerNamespace] = fs.readFileSync(lockPath, "utf8").split(":");
+    return isLockHolderGone(Number.parseInt(ownerText, 10), ownerNamespace.join(":") || null);
   } catch {
     // Released between the failed create and this look, or Windows is still deleting it.
     return false;
@@ -298,7 +389,7 @@ async function withBrokerStartLock(cwd, fn) {
   let acquired = false;
   for (;;) {
     try {
-      fs.writeFileSync(lockPath, String(process.pid), { encoding: "utf8", flag: "wx" });
+      fs.writeFileSync(lockPath, `${process.pid}${pidNamespaceSuffix()}`, { encoding: "utf8", flag: "wx" });
       acquired = true;
       break;
     } catch (error) {
@@ -324,18 +415,253 @@ async function withBrokerStartLock(cwd, fn) {
   }
 }
 
-export async function ensureBrokerSession(cwd, options = {}) {
-  const existing = loadBrokerSession(cwd);
-  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
-    return existing;
+/**
+ * Names the code a runtime started from `scriptPath` runs: the plugin's version, and a digest of
+ * the broker script with every script it loads. A runtime keeps the code it started with for as
+ * long as it runs, while each command reads the plugin's scripts anew, so after an update, or an
+ * edit where the plugin is loaded from a folder, the two are no longer the same code. Null when
+ * the script cannot be read.
+ */
+export function readBrokerCode(scriptPath = DEFAULT_BROKER_SCRIPT) {
+  const root = path.dirname(scriptPath);
+  const sources = new Map();
+  const pending = [scriptPath];
+  while (pending.length > 0) {
+    const file = pending.pop();
+    if (sources.has(file)) {
+      continue;
+    }
+    let source;
+    try {
+      source = fs.readFileSync(file, "utf8");
+    } catch {
+      if (file === scriptPath) {
+        return null;
+      }
+      continue;
+    }
+    // A checkout can hand the same script out with other line endings.
+    sources.set(file, source.replace(/\r\n/g, "\n"));
+    for (const match of source.matchAll(RELATIVE_IMPORT)) {
+      pending.push(path.resolve(path.dirname(file), match[1]));
+    }
   }
-  return withBrokerStartLock(cwd, () => startBrokerSession(cwd, options));
+  const hash = createHash("sha256");
+  for (const file of [...sources.keys()].sort()) {
+    // By the path below the scripts folder: the same scripts in another folder are the same code.
+    hash.update(`${path.relative(root, file).split(path.sep).join("/")}\0${sources.get(file)}\0`);
+  }
+  let version = null;
+  try {
+    version = JSON.parse(fs.readFileSync(path.join(root, "..", ".claude-plugin", "plugin.json"), "utf8")).version;
+  } catch {
+    // A broker script outside a plugin folder has no version; its digest still tells it apart.
+  }
+  return { version: typeof version === "string" ? version : null, digest: hash.digest("hex").slice(0, 16) };
 }
 
-async function startBrokerSession(cwd, options) {
-  // Another command may have started one while this one waited for the lock.
+let ownBrokerCode;
+
+/** The code this process would start a runtime with, read once: early, so it is what the process itself loaded. */
+function brokerCodeFor(scriptPath) {
+  if (scriptPath !== DEFAULT_BROKER_SCRIPT) {
+    return readBrokerCode(scriptPath);
+  }
+  if (ownBrokerCode === undefined) {
+    ownBrokerCode = readBrokerCode(scriptPath);
+  }
+  return ownBrokerCode;
+}
+
+/** -1, 0 or 1 for two dotted versions; 0 when either is not one. */
+function compareVersions(left, right) {
+  const parse = (value) => (typeof value === "string" && /^\d+(\.\d+)*$/.test(value) ? value.split(".").map(Number) : null);
+  const a = parse(left);
+  const b = parse(right);
+  if (!a || !b) {
+    return 0;
+  }
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const difference = (a[index] ?? 0) - (b[index] ?? 0);
+    if (difference !== 0) {
+      return difference < 0 ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Whether a runtime that runs `theirs` should make way for one that runs `mine`: other code, from
+ * the same plugin version or an older one. A runtime of a newer version stays, so two sessions
+ * that have different versions loaded do not take the runtime from each other in turns. A runtime
+ * whose record does not say what it runs was started before runtimes could make way.
+ */
+export function runsOutdatedCode(theirs, mine) {
+  if (!theirs?.digest || !mine?.digest || theirs.digest === mine.digest) {
+    return false;
+  }
+  return compareVersions(theirs.version, mine.version) <= 0;
+}
+
+/**
+ * What the repository's jobs still count on in the runtime it has. `busy` when a job of another
+ * process is under way, or the job list cannot be read. `keptThreads` are the threads a finished
+ * job left commands running in with --keep-processes, going by its record. The record outlasts
+ * those commands: nothing takes it back when they end by themselves, or when the runtime they ran
+ * in is gone (Claude Code was killed, or its session ended in another folder), so only the
+ * runtime can say whether anything of them still runs.
+ */
+function readRuntimeUse(cwd) {
+  let jobs;
+  try {
+    jobs = listRuntimeJobs(cwd);
+  } catch {
+    return { busy: true, keptThreads: [] };
+  }
+  const keptThreads = new Set();
+  for (const job of jobs) {
+    if (job?.status === "queued" || job?.status === "running") {
+      // This process's own number is its own only within its process namespace.
+      if ((job.pid !== process.pid || isWorkerInAnotherNamespace(job.worker)) && isJobWorkerAlive(job)) {
+        return { busy: true, keptThreads: [] };
+      }
+      // Its own file may already name the commands the worker left running.
+    }
+    for (const threadId of Array.isArray(job?.keptProcessThreads) ? job.keptProcessThreads : []) {
+      if (threadId) {
+        keptThreads.add(threadId);
+      }
+    }
+  }
+  return { busy: false, keptThreads: [...keptThreads] };
+}
+
+/**
+ * Whether Codex in a runtime still lists commands running in the background of `threadId`. `ask`
+ * sends one request and resolves with the whole reply. A runtime that another client holds, or a
+ * Codex that turned the request away unread, cannot say, and that counts as running. Any other
+ * refusal means the Codex there does not have the thread, so nothing of it runs in that runtime.
+ */
+async function runsBackgroundCommands(ask, threadId) {
+  let cursor = null;
+  for (let page = 0; page < 5; page += 1) {
+    const reply = await ask("thread/backgroundTerminals/list", { threadId, ...(cursor ? { cursor } : {}) });
+    if (reply?.error) {
+      return reply.error.code === NOT_NOW_RPC_CODE;
+    }
+    if ((reply?.result?.data ?? []).length > 0) {
+      return true;
+    }
+    cursor = reply?.result?.nextCursor ?? null;
+    if (!cursor) {
+      return false;
+    }
+  }
+  // A list that goes on past these pages was not read to its end: not known to be empty.
+  return true;
+}
+
+/**
+ * Asks a runtime to stop because the asking command runs other plugin scripts than it does.
+ * `keptThreads` are the threads the repository's job records name as having commands kept running
+ * in them. The runtime is asked about each first, on the same connection, and is left as it is
+ * when one still has any. It stops only when nothing else is connected to it, and answers either
+ * way. Resolves with whether it is stopping; a runtime that does not know the request, cannot be
+ * reached or does not answer in time is not.
+ */
+export async function sendBrokerRetire(endpoint, { timeoutMs = BROKER_RETIRE_TIMEOUT_MS, keptThreads = [] } = {}) {
+  return new Promise((resolve) => {
+    const socket = connectToEndpoint(endpoint);
+    let settled = false;
+    let buffer = "";
+    let nextId = 1;
+    const waiting = new Map();
+    const finish = (retired) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(retired);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    const ask = (method, params) =>
+      new Promise((answer) => {
+        const id = nextId;
+        nextId += 1;
+        waiting.set(id, answer);
+        socket.write(`${JSON.stringify({ id, method, params })}\n`);
+      });
+    const askToRetire = async () => {
+      for (const threadId of keptThreads) {
+        if (await runsBackgroundCommands(ask, threadId)) {
+          return false;
+        }
+      }
+      return (await ask("broker/retire", {}))?.result?.retired === true;
+    };
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      askToRetire().then(finish, () => finish(false));
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      for (let newline = buffer.indexOf("\n"); newline !== -1; newline = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        let message = null;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        // Answers only: while it answers, the runtime also passes on what Codex reports.
+        if (message?.id !== undefined && !message.method) {
+          waiting.get(message.id)?.(message);
+          waiting.delete(message.id);
+        }
+      }
+    });
+    socket.on("error", () => finish(false));
+    socket.on("close", () => finish(false));
+  });
+}
+
+/**
+ * Stops the repository's runtime when it runs other plugin scripts than this command and nothing
+ * counts on it, so the command goes on with a runtime that runs its own. Without this the runtime
+ * a session started before an update kept answering with the old code until that session ended.
+ */
+async function retireOutdatedBroker(cwd, session, options) {
+  const scriptPath = options.scriptPath ?? DEFAULT_BROKER_SCRIPT;
+  if (!runsOutdatedCode(session.code, brokerCodeFor(scriptPath))) {
+    return false;
+  }
+  const use = readRuntimeUse(cwd);
+  if (use.busy) {
+    return false;
+  }
+  return sendBrokerRetire(session.endpoint, { keptThreads: use.keptThreads });
+}
+
+export async function ensureBrokerSession(cwd, options = {}) {
   const existing = loadBrokerSession(cwd);
+  let retiredEndpoint = null;
   if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
+    if (!(await retireOutdatedBroker(cwd, existing, options))) {
+      return existing;
+    }
+    retiredEndpoint = existing.endpoint;
+  }
+  return withBrokerStartLock(cwd, () => startBrokerSession(cwd, options, retiredEndpoint));
+}
+
+async function startBrokerSession(cwd, options, retiredEndpoint) {
+  // Older brokers replied before closing their listener. Only a different endpoint
+  // can belong to a replacement another command started while we waited for the lock.
+  const existing = loadBrokerSession(cwd);
+  if (existing && existing.endpoint !== retiredEndpoint && (await isBrokerEndpointReady(existing.endpoint))) {
     return existing;
   }
 
@@ -356,9 +682,9 @@ async function startBrokerSession(cwd, options) {
   const endpoint = endpointFactory(sessionDir, options.platform);
   const pidFile = path.join(sessionDir, "broker.pid");
   const logFile = path.join(sessionDir, "broker.log");
-  const scriptPath =
-    options.scriptPath ??
-    fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
+  const scriptPath = options.scriptPath ?? DEFAULT_BROKER_SCRIPT;
+  // Read before the start: what the runtime is about to load.
+  const code = brokerCodeFor(scriptPath);
 
   const child = spawnBrokerProcess({
     scriptPath,
@@ -389,12 +715,16 @@ async function startBrokerSession(cwd, options) {
     return null;
   }
 
+  const pidNamespace = (options.readPidNamespace ?? readPidNamespace)();
   const session = {
     endpoint,
     pidFile,
     logFile,
     sessionDir,
-    pid: child.pid ?? null
+    pid: child.pid ?? null,
+    // The process id is a number of this namespace (see brokerPidToSignal).
+    ...(pidNamespace ? { pidNamespace } : {}),
+    code
   };
   saveBrokerSession(cwd, session);
   return session;

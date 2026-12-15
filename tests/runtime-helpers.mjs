@@ -1,11 +1,14 @@
 // Helpers shared by the runtime test files, which drive the companion script end to end
 // against the fake Codex.
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import process from "node:process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildEnv } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { readProcessBirth } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -117,6 +120,59 @@ export function isolatedEnv(binDir) {
 export function removeRepository(repo, env) {
   run("node", [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo }) });
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+}
+
+/** Whether this system gives a job's worker something to be told by besides its process id. */
+export const WORKERS_ARE_TOLD_APART = process.platform === "win32" || process.platform === "linux";
+
+const PROCESS_MODULE_URL = pathToFileURL(path.join(PLUGIN_ROOT, "scripts", "lib", "process.mjs")).href;
+
+/**
+ * Starts a process that stands in for the worker of the job `jobId`: it makes itself known as
+ * that job's worker the way a real one does, and stays until it is stopped. Resolves to the
+ * child and to what the job's record holds of its worker: `pid`, and `worker`, which is null
+ * where the system has nothing to tell a worker by. With `busy`, it holds its loop once it has
+ * said who it is, and answers nothing from then on, like a worker in the middle of a command it
+ * runs: until it is stopped.
+ */
+export function startStandInWorker(jobId, { busy = false } = {}) {
+  const source = [
+    `import { claimWorkerIdentity } from ${JSON.stringify(PROCESS_MODULE_URL)};`,
+    "const worker = await claimWorkerIdentity(process.argv[1]);",
+    "const line = JSON.stringify({ pid: process.pid, worker }) + String.fromCharCode(10);",
+    "process.stdout.write(line, () => {",
+    "  if (process.argv[2] === 'busy') {",
+    "    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
+    "  }",
+    "});",
+    "setInterval(() => {}, 1000);"
+  ].join("\n");
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source, jobId, ...(busy ? ["busy"] : [])], {
+    stdio: ["ignore", "pipe", "inherit"]
+  });
+  return new Promise((resolve, reject) => {
+    let text = "";
+    child.stdout.on("data", (chunk) => {
+      text += chunk;
+      if (text.includes("\n")) {
+        resolve({ child, ...JSON.parse(text) });
+      }
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`The stand-in worker ended early (${code}).`)));
+  });
+}
+
+/**
+ * What a job's record holds of a worker that is gone, where the process `pid` has its number now.
+ * Null where the system has nothing to tell a worker by.
+ */
+export function workerThatIsGone(pid) {
+  if (process.platform === "win32") {
+    return { pipe: `codex-companion-worker-${pid}-task-gone` };
+  }
+  const birth = readProcessBirth(pid);
+  return birth ? { ...birth, startTicks: "1" } : null;
 }
 
 export function latestJobId(repo, env) {

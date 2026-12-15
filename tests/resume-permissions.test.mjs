@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { describePermissionMismatch } from "../plugins/codex/scripts/lib/resume-permissions.mjs";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { SCRIPT, initCommittedRepo } from "./runtime-helpers.mjs";
@@ -87,6 +88,85 @@ test("a resume under another permission profile reports the profile Codex runs w
   const refused = run("node", [SCRIPT, "task", "--resume-last", "--permissions", ":workspace", "now make the fix"], { cwd: kept.repo, env: kept.env });
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /Codex kept thread thr_1 on the :read-only permission profile instead of the :workspace profile/);
+});
+
+test("a custom profile must be applied even when the old sandbox has the same type", () => {
+  const { repo, env, readFakeState } = setUp();
+  assert.equal(run("node", [SCRIPT, "task", "--write", "start"], { cwd: repo, env }).status, 0);
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "--permissions", "docs-only", "--json", "continue"], { cwd: repo, env });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(JSON.parse(resumed.stdout).permissions, "docs-only");
+  const state = readFakeState();
+  assert.deepEqual(state.unsubscribes, ["thr_1"]);
+  assert.equal(state.threadResumes, 2);
+  assert.equal(state.turnStartCount, 2);
+});
+
+test("a resume stops when the thread still reports no custom profile after reloading", () => {
+  const { repo, env, readFakeState } = setUp("review-ok", { FAKE_CODEX_OTHER_SUBSCRIBER: "1" });
+  assert.equal(run("node", [SCRIPT, "task", "--sandbox", "danger-full-access", "start"], { cwd: repo, env }).status, 0);
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "--permissions", "docs-only", "continue"], { cwd: repo, env });
+  assert.notEqual(resumed.status, 0);
+  assert.match(resumed.stderr, /dangerFullAccess sandbox.*instead of the docs-only profile/);
+  assert.equal(readFakeState().threadResumes, 2);
+  assert.equal(readFakeState().turnStartCount, 1);
+});
+
+test("a resume stops when another subscriber keeps approvals enabled", () => {
+  const { repo, env, readFakeState } = setUp("review-ok", { FAKE_CODEX_OTHER_SUBSCRIBER: "1" });
+  assert.equal(run("node", [SCRIPT, "task", "--auto-review", "start"], { cwd: repo, env }).status, 0);
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "continue"], { cwd: repo, env });
+  assert.notEqual(resumed.status, 0);
+  assert.match(resumed.stderr, /on-request approval policy instead of never/);
+  assert.equal(readFakeState().threadResumes, 2);
+  assert.equal(readFakeState().turnStartCount, 1);
+});
+
+test("auto-review cannot resume with the right policy but a different reviewer", () => {
+  const { repo, env, readFakeState } = setUp("review-ok", { FAKE_CODEX_RESUME_REVIEWER: "user" });
+  assert.equal(run("node", [SCRIPT, "task", "start"], { cwd: repo, env }).status, 0);
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "--auto-review", "continue"], { cwd: repo, env });
+  assert.notEqual(resumed.status, 0);
+  assert.match(resumed.stderr, /user approvals reviewer instead of auto_review/);
+  const state = readFakeState();
+  assert.equal(state.lastThreadResume.approvalPolicy, "on-request");
+  assert.equal(state.lastThreadResume.approvalsReviewer, "auto_review");
+  assert.equal(state.threadResumes, 2);
+  assert.equal(state.turnStartCount, 1);
+});
+
+test("only a built-in profile can be inferred from an older server's sandbox", () => {
+  const legacy = { sandbox: { type: "readOnly" }, approvalPolicy: "never" };
+  const builtin = { permissions: ":read-only" };
+  const custom = { permissions: "docs-only" };
+  assert.equal(describePermissionMismatch(legacy, builtin).access, null);
+  assert.match(describePermissionMismatch(legacy, { permissions: ":workspace" }).access, /readOnly sandbox/);
+  assert.match(describePermissionMismatch({}, builtin).access, /unreported sandbox/);
+  assert.match(describePermissionMismatch(legacy, custom).access, /no reported profile/);
+
+  const current = { ...legacy, activePermissionProfile: null };
+  assert.deepEqual(describePermissionMismatch(current), { access: null, approval: null });
+  assert.deepEqual(describePermissionMismatch(legacy), { access: null, approval: null });
+  assert.match(describePermissionMismatch(current, builtin).access, /no reported profile/);
+  assert.match(describePermissionMismatch(current, custom).access, /no reported profile/);
+  const applied = { ...legacy, activePermissionProfile: { id: "docs-only", extends: ":read-only" } };
+  assert.equal(describePermissionMismatch(applied, custom).access, null);
+  assert.match(describePermissionMismatch(applied, builtin).access, /docs-only permission profile/);
+  const conflicting = { sandbox: { type: "workspaceWrite" }, activePermissionProfile: { id: ":read-only" } };
+  assert.match(describePermissionMismatch(conflicting, builtin).access, /workspaceWrite sandbox/);
+});
+
+test("auto-review requires the requested reviewer, while never disables a retained reviewer", () => {
+  const auto = { approvalPolicy: "on-request", approvalsReviewer: "auto_review" };
+  const response = { sandbox: { type: "readOnly" }, ...auto };
+  assert.equal(describePermissionMismatch(response, auto).approval, null);
+  for (const approvalsReviewer of ["user", null, undefined]) {
+    assert.match(describePermissionMismatch({ ...response, approvalsReviewer }, auto).approval, /reviewer instead of auto_review/);
+  }
+  assert.equal(describePermissionMismatch({ ...response, approvalPolicy: "never" }).approval, null);
+  for (const approvalPolicy of [{ granular: {} }, null, undefined]) {
+    assert.match(describePermissionMismatch({ ...response, approvalPolicy }).approval, /approval policy instead of never/);
+  }
 });
 
 test("a profile of the user's own named read-only has its edits recorded", () => {

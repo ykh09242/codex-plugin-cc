@@ -32,11 +32,29 @@ function emitDecision(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
+/** For Claude Code's debug log only: what a hook that exits 0 writes to stderr reaches nobody. */
 function logNote(message) {
   if (!message) {
     return;
   }
   process.stderr.write(`${message}\n`);
+}
+
+/** Tells the user something at a stop that goes through: Claude Code shows them a hook's `systemMessage`. */
+function emitNotes(notes) {
+  const text = notes.filter(Boolean).join(" ");
+  if (text) {
+    emitDecision({ systemMessage: text });
+  }
+}
+
+/** Saves that a note was shown. One that could not be saved is shown again at a later stop. */
+function rememberNotes(workspaceRoot, sessionKey, patch) {
+  try {
+    updateStopGateSession(workspaceRoot, sessionKey, patch);
+  } catch (error) {
+    logNote(`Could not save the stop gate's session record: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function filterJobsForCurrentSession(jobs, input = {}) {
@@ -168,58 +186,78 @@ function main() {
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
+  const sessionKey = input.session_id || process.env[SESSION_ID_ENV] || "default";
 
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(reconcileStaleJobs(workspaceRoot), input));
-  const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
+  const active = jobs.filter((job) => job.status === "queued" || job.status === "running");
+  // Keep the IDs of active jobs only. A newer job must not hide an older one at every stop.
+  const gateSession = active.length || config.stopReviewGate ? getStopGateSession(workspaceRoot, sessionKey) : {};
+  const notedJobs = new Set(Array.isArray(gateSession.notedRunningJobs) ? gateSession.notedRunningJobs : []);
+  const unseen = active.find((job) => !notedJobs.has(job.id));
+  const runningJob = unseen ?? active[0];
   const runningTaskNote = runningJob
     ? `Codex task ${runningJob.id} is still running. Check /codex:status and use /codex:cancel ${runningJob.id} if you want to stop it before ending the session.`
     : null;
 
+  const unseenTaskNote = unseen ? runningTaskNote : null;
+  const noted = unseen
+    ? { notedRunningJobs: active.map((job) => job.id).filter((id) => id === unseen.id || notedJobs.has(id)) }
+    : {};
+
   if (!config.stopReviewGate) {
-    logNote(runningTaskNote);
+    if (unseenTaskNote) {
+      rememberNotes(workspaceRoot, sessionKey, noted);
+      emitNotes([unseenTaskNote]);
+    }
     return;
   }
 
   const setupNote = buildSetupNote(cwd);
   if (setupNote) {
-    logNote(setupNote);
-    logNote(runningTaskNote);
+    // The gate lets every stop through until Codex works again, so the user has to hear of it:
+    // once per reason, not at every stop.
+    const unseenSetupNote = setupNote === gateSession.lastSetupNote ? null : setupNote;
+    if (unseenSetupNote || unseenTaskNote) {
+      rememberNotes(workspaceRoot, sessionKey, { ...noted, lastSetupNote: setupNote });
+      emitNotes([unseenSetupNote, unseenTaskNote]);
+    }
     return;
   }
+  // Codex works again: if it stops working later, that is said anew.
+  const setupWorks = gateSession.lastSetupNote ? { lastSetupNote: null } : {};
 
-  const sessionKey = input.session_id || process.env[SESSION_ID_ENV] || "default";
-  const gateSession = getStopGateSession(workspaceRoot, sessionKey);
   // stop_hook_active is true while Claude keeps going because a stop hook blocked; a fresh user
   // turn starts the count again.
   const priorBlocks = input.stop_hook_active ? Number(gateSession.consecutiveBlocks) || 0 : 0;
   const fingerprint = getWorkingTreeFingerprint(cwd);
 
   if (fingerprint && fingerprint === gateSession.lastReviewedFingerprint) {
-    updateStopGateSession(workspaceRoot, sessionKey, { consecutiveBlocks: 0 });
+    updateStopGateSession(workspaceRoot, sessionKey, { ...noted, ...setupWorks, consecutiveBlocks: 0 });
     logNote("Codex stop-gate review skipped: nothing in the working tree changed since the last review.");
-    logNote(runningTaskNote);
+    emitNotes([unseenTaskNote]);
     return;
   }
 
   const review = runStopReview(cwd, input, config);
   const reviewed = review.verdict ? { lastReviewedFingerprint: fingerprint } : {};
   if (review.ok) {
-    updateStopGateSession(workspaceRoot, sessionKey, { ...reviewed, consecutiveBlocks: 0 });
-    logNote(runningTaskNote);
+    updateStopGateSession(workspaceRoot, sessionKey, { ...noted, ...setupWorks, ...reviewed, consecutiveBlocks: 0 });
+    emitNotes([unseenTaskNote]);
     return;
   }
 
   const maxBlocks = normalizeMaxBlocks(config.stopReviewMaxBlocks);
   if (maxBlocks > 0 && priorBlocks >= maxBlocks) {
-    updateStopGateSession(workspaceRoot, sessionKey, { ...reviewed, consecutiveBlocks: 0 });
-    emitDecision({
-      systemMessage: `Codex stop gate already blocked ${maxBlocks} time(s) in a row, so this stop was allowed. Unresolved: ${review.reason} Run /codex:review to look again, or change the cap with /codex:setup --review-gate-max-blocks <n>.`
-    });
-    logNote(runningTaskNote);
+    updateStopGateSession(workspaceRoot, sessionKey, { ...noted, ...setupWorks, ...reviewed, consecutiveBlocks: 0 });
+    emitNotes([
+      `Codex stop gate already blocked ${maxBlocks} time(s) in a row, so this stop was allowed. Unresolved: ${review.reason} Run /codex:review to look again, or change the cap with /codex:setup --review-gate-max-blocks <n>.`,
+      unseenTaskNote
+    ]);
     return;
   }
 
-  updateStopGateSession(workspaceRoot, sessionKey, { ...reviewed, consecutiveBlocks: priorBlocks + 1 });
+  // The reason goes to Claude, which is told of the running task each time it is blocked.
+  updateStopGateSession(workspaceRoot, sessionKey, { ...setupWorks, ...reviewed, consecutiveBlocks: priorBlocks + 1 });
   emitDecision({
     decision: "block",
     reason: runningTaskNote ? `${runningTaskNote} ${review.reason}` : review.reason

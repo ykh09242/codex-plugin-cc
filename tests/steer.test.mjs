@@ -78,6 +78,16 @@ test("steer adds a message to the turn a background rescue job is running", asyn
   assert.match(log, /Steered by user: also check the docs/);
   assert.match(log, /Steered by user: skip the tests/);
 
+  const quoted = run("node", [SCRIPT, "steer", "--args-stdin"], {
+    cwd: repo,
+    env,
+    input: String.raw`${jobId} --json 'check \'foo\'  under C:\Space Name'`
+  });
+  assert.equal(quoted.status, 0, quoted.stderr);
+  const message = String.raw`check 'foo'  under C:\Space Name`;
+  assert.equal(JSON.parse(quoted.stdout).message, message);
+  assert.deepEqual(readFakeState().steers.at(-1), { threadId: running.threadId, turnId: running.turnId, text: message });
+
   // The job keeps running: steering is not a cancel.
   assert.equal(readJob(repo, env, jobId).status, "running");
 

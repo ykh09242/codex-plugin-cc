@@ -17,6 +17,7 @@ const readline = require("node:readline");
 	const BEHAVIOR = ${JSON.stringify(behavior)};
 	const interruptibleTurns = new Map();
 let overloadedOnce = false;
+let queueDeleteRefused = false;
 	// Threads this app-server process has open: Codex adds to a thread's history only once it is loaded.
 	const loadedThreads = new Set();
 // How turns ended, for thread/turns/list.
@@ -264,7 +265,12 @@ function sandboxPolicyFor(mode) {
 const BUILTIN_PROFILE_SANDBOX = { ":read-only": "read-only", ":workspace": "workspace-write", ":danger-full-access": "danger-full-access" };
 
 function requestedSettings(params) {
-  return { sandbox: params.sandbox ?? null, permissions: params.permissions ?? null, approvalPolicy: params.approvalPolicy ?? "never" };
+  return {
+    sandbox: params.sandbox ?? null,
+    permissions: params.permissions ?? null,
+    approvalPolicy: params.approvalPolicy ?? "never",
+    approvalsReviewer: params.approvalsReviewer ?? "user"
+  };
 }
 
 // The fields a thread response carries for the permissions the thread runs with.
@@ -272,6 +278,7 @@ function settingsFields(settings) {
   const mode = settings.permissions ? BUILTIN_PROFILE_SANDBOX[settings.permissions] || "workspace-write" : settings.sandbox;
   return {
     approvalPolicy: settings.approvalPolicy,
+    approvalsReviewer: process.env.FAKE_CODEX_RESUME_REVIEWER ?? settings.approvalsReviewer ?? "user",
     sandbox: sandboxPolicyFor(mode),
     activePermissionProfile: settings.permissions ? { id: settings.permissions, extends: null } : null
   };
@@ -335,8 +342,25 @@ function runGoalTurn(threadId, turnId, index) {
   interruptibleTurns.set(turnId, { threadId, timer });
 }
 
+// With FAKE_CODEX_ONE_WRITE, what the handling of one request sends goes out as one write, so
+// what follows an answer reaches the reader together with it: the way it does for a reader
+// that was slow to look. Without it each message is a write of its own, and a reader mostly
+// has the answer before the rest.
+let unsent = "";
 function send(message) {
-  process.stdout.write(JSON.stringify(message) + "\\n");
+  const line = JSON.stringify(message) + "\\n";
+  if (!process.env.FAKE_CODEX_ONE_WRITE) {
+    process.stdout.write(line);
+    return;
+  }
+  if (!unsent) {
+    queueMicrotask(() => {
+      const lines = unsent;
+      unsent = "";
+      process.stdout.write(lines);
+    });
+  }
+  unsent += line;
 }
 
 function nextThread(state, cwd, ephemeral) {
@@ -439,6 +463,34 @@ function emitTurnCompleted(threadId, turnId, item) {
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
 
+// No turn that a test holds lasts longer than this: far longer than a test's commands take on the
+// most loaded machine, so in a test that runs to its end only the test ends such a turn. A test
+// run that is stopped half-way (Ctrl+C on npm test) leaves its jobs running, and these turns then
+// end by themselves, and the jobs' workers with them, as they did when such a turn lasted seconds.
+const HELD_TURN_LIMIT_MS = 10 * 60 * 1000;
+
+// A turn that stays running for a while, so that a test can look at it. A test that runs several
+// commands against the running turn names a file in FAKE_CODEX_TURN_RELEASE: the turn then runs
+// until that file exists, however long those commands take on a loaded machine, in place of a
+// fixed time. A test that stops the job itself can name a file it never writes. clearTimeout
+// stops either handle, and the check for the file does not keep a fake alive whose app-server
+// connection has closed.
+function holdTurn(delayMs, finish) {
+  const releaseFile = process.env.FAKE_CODEX_TURN_RELEASE;
+  if (!releaseFile) {
+    return setTimeout(finish, delayMs);
+  }
+  const limit = Date.now() + HELD_TURN_LIMIT_MS;
+  const poll = setInterval(() => {
+    if (fs.existsSync(releaseFile) || Date.now() >= limit) {
+      clearInterval(poll);
+      finish();
+    }
+  }, 25);
+  poll.unref();
+  return poll;
+}
+
 // Like Codex: when a turn ends, each message queued on the thread starts a turn of its own.
 function finishTurnThenQueued(threadId, turnId, items) {
   const running = interruptibleTurns.get(turnId);
@@ -476,6 +528,7 @@ function finishTurnThenQueued(threadId, turnId, items) {
 
 // A turn played from a list of steps, for sequences the fixed behaviors do not cover:
 //   { wait: ms }                     a pause
+//   { waitFor: file }                a pause until the file exists: the test says when to go on
 //   { started: true }                turn/started for the current turn
 //   { message: text, phase }         a completed agent message (phase defaults to final_answer)
 //   { notify: { method, params } }   any notification; "$thread" and "$turn" are filled in
@@ -488,13 +541,20 @@ function runTurnScript(threadId, firstTurnId, steps) {
   const markRunning = () => interruptibleTurns.set(turnId, { threadId, timer: null, onInterrupt: () => { stopped = true; } });
   const fill = (value) => JSON.parse(JSON.stringify(value).split("$thread").join(threadId).split("$turn").join(turnId));
   markRunning();
-  const play = (index) => {
+  const play = (index, limit) => {
     if (stopped || index >= steps.length) {
       return;
     }
     const step = steps[index];
     if (step.wait) {
       setTimeout(() => play(index + 1), step.wait);
+      return;
+    }
+    if (step.waitFor) {
+      // Like the check in holdTurn: it does not keep a fake alive whose connection has closed,
+      // and the script goes on by itself once HELD_TURN_LIMIT_MS is over.
+      const until = limit || Date.now() + HELD_TURN_LIMIT_MS;
+      setTimeout(() => (fs.existsSync(step.waitFor) || Date.now() >= until ? play(index + 1) : play(index, until)), 10).unref();
       return;
     }
     if (step.started) {
@@ -875,6 +935,7 @@ rl.on("line", (line) => {
         }
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         state.threadResumes = (state.threadResumes || 0) + 1;
+        state.resumeExcludeTurns = message.params.excludeTurns;
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: thread.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, ...settingsFields(threadSettings.get(thread.id)), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
         break;
@@ -911,6 +972,10 @@ rl.on("line", (line) => {
       }
 
       case "thread/queue/list": {
+        const fail = process.env.FAKE_CODEX_QUEUE_LIST_FAILS;
+        if (fail === "always" || (fail === "after-delete" && state.queueDeletes?.length)) {
+          throw new Error("queue lookup failed");
+        }
         if (!state.capabilities || state.capabilities.experimentalApi !== true) {
           throw new Error("thread/queue/list requires experimentalApi capability");
         }
@@ -948,6 +1013,11 @@ rl.on("line", (line) => {
           throw new Error("thread/queue/delete requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
+        // Codex turns one removal down (a message it has begun to start, say) and takes the rest.
+        if (process.env.FAKE_CODEX_QUEUE_DELETE_REFUSES_FIRST && !queueDeleteRefused) {
+          queueDeleteRefused = true;
+          throw new Error("queued submission is being started: " + message.params.queuedSubmissionId);
+        }
         const index = (thread.queuedIds || []).indexOf(message.params.queuedSubmissionId);
         if (index >= 0) {
           thread.queued.splice(index, 1);
@@ -963,11 +1033,34 @@ rl.on("line", (line) => {
       }
 
       case "thread/turns/list": {
-        const thread = ensureThread(state, message.params.threadId);
-        const data = thread.lastTurnId
-          ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : (endedTurns.get(thread.lastTurnId) || { status: "completed" }).status, error: (endedTurns.get(thread.lastTurnId) || { error: null }).error, items: [] }]
-          : [];
-        send({ id: message.id, result: { data, nextCursor: null } });
+        ensureThread(state, message.params.threadId);
+        const lookup = process.env.FAKE_CODEX_TURN_LOOKUP;
+        if (lookup === "error") {
+          throw new Error("turn lookup failed");
+        }
+        if (lookup === "empty" || lookup === "other") {
+          const data = lookup === "empty" ? [] : [{ id: "another-turn", status: "completed" }];
+          send({ id: message.id, result: { data, nextCursor: null } });
+          break;
+        }
+        // The answer says how the thread stands when it goes out, which a slow answer says late.
+        // Each answer is kept in turnsListed, so a test can tell that Codex has given it.
+        const answer = () => {
+          const current = loadState();
+          const thread = ensureThread(current, message.params.threadId);
+          const data = thread.lastTurnId
+            ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : (endedTurns.get(thread.lastTurnId) || { status: "completed" }).status, error: (endedTurns.get(thread.lastTurnId) || { error: null }).error, items: [] }]
+            : [];
+          current.turnsListed = (current.turnsListed || []).concat([thread.id]);
+          saveState(current);
+          send({ id: message.id, result: { data, nextCursor: null } });
+        };
+        const slowFor = Number(process.env.FAKE_CODEX_SLOW_TURNS_LIST) || 0;
+        if (slowFor > 0) {
+          setTimeout(answer, slowFor);
+        } else {
+          answer();
+        }
         break;
       }
 
@@ -1130,6 +1223,12 @@ rl.on("line", (line) => {
           send({ id: message.id, error: { code: -32601, message: "Unsupported method: permissionProfile/list" } });
           break;
         }
+        if (BEHAVIOR === "long-permission-list") {
+          const page = Number(message.params.cursor || 1);
+          const data = page === 1 ? PERMISSION_PROFILES : page === 11 ? [{ id: "workspace", allowed: false }] : [];
+          send({ id: message.id, result: { data, nextCursor: page < 11 ? String(page + 1) : null } });
+          break;
+        }
         // A profile of the user's own may carry a built-in one's name without its ":" prefix.
         const ownReadOnly = process.env.FAKE_CODEX_USER_READ_ONLY_PROFILE
           ? [{ id: "read-only", description: "Reads everywhere, writes under docs", allowed: true }]
@@ -1207,8 +1306,8 @@ rl.on("line", (line) => {
         const sourcePath = fs.realpathSync(session.path);
         // Codex canonicalizes with Rust, which on Windows answers in the verbatim form.
         const backslash = String.fromCharCode(92);
-        const recordedPath =
-          process.env.FAKE_CODEX_IMPORT_VERBATIM_PATHS === "1" ? backslash + backslash + "?" + backslash + sourcePath : sourcePath;
+        const recordedPath = process.env.FAKE_CODEX_LEDGER_ALIAS ||
+          (process.env.FAKE_CODEX_IMPORT_VERBATIM_PATHS === "1" ? backslash + backslash + "?" + backslash + sourcePath : sourcePath);
         const contents = fs.readFileSync(sourcePath, "utf8");
         const contentSha256 = crypto.createHash("sha256").update(contents).digest("hex");
         const ledger = loadImportLedger();
@@ -1366,6 +1465,9 @@ rl.on("line", (line) => {
 	        };
 	        saveState(state);
         if (process.env.FAKE_CODEX_TURN_SCRIPT && prompt.includes("follow the script")) {
+          if (process.env.FAKE_CODEX_EARLY_TURN_SCRIPT) {
+            runTurnScript(thread.id, turnId, JSON.parse(fs.readFileSync(process.env.FAKE_CODEX_EARLY_TURN_SCRIPT, "utf8")));
+          }
           send({ id: message.id, result: { turn: buildTurn(turnId) } });
           runTurnScript(thread.id, turnId, JSON.parse(fs.readFileSync(process.env.FAKE_CODEX_TURN_SCRIPT, "utf8")));
           break;
@@ -1588,7 +1690,11 @@ rl.on("line", (line) => {
           }, 60);
         } else if ((BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "interruptible-long-task") && !prompt.includes("and finish at once")) {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
-	          const timer = setTimeout(() => {
+	          // The long task is for a test that stops the job itself: its turn lasts longer than the
+	          // test's commands can take (HELD_TURN_LIMIT_MS), on a timer that does not keep a fake
+	          // alive whose connection has closed. The slow one ends by itself, after 5 seconds or
+	          // when the test lets it (holdTurn).
+	          const endTurn = () => {
 	            if (!interruptibleTurns.has(turnId)) {
 	              return;
 	            }
@@ -1599,12 +1705,13 @@ rl.on("line", (line) => {
 	              }
 	            }
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
-	          }, BEHAVIOR === "interruptible-long-task" ? 30000 : 5000);
+	          };
+	          const timer = BEHAVIOR === "interruptible-long-task" ? setTimeout(endTurn, HELD_TURN_LIMIT_MS).unref() : holdTurn(5000, endTurn);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "queue-task" || BEHAVIOR === "queue-task-slow") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          // A running turn, so it can be steered or interrupted like Codex's.
-	          const timer = setTimeout(() => finishTurnThenQueued(thread.id, turnId, items), BEHAVIOR === "queue-task-slow" ? 7000 : 2500);
+	          const timer = holdTurn(BEHAVIOR === "queue-task-slow" ? 7000 : 2500, () => finishTurnThenQueued(thread.id, turnId, items));
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
@@ -1700,14 +1807,14 @@ rl.on("line", (line) => {
 	            { step: "Fix the off-by-one", status: "inProgress" },
 	            { step: "Run the tests", status: "pending" }
 	          ]));
-	          setTimeout(() => {
+	          holdTurn(2500, () => {
 	            send(planUpdate(thread.id, [
 	              { step: "Read the parser", status: "completed" },
 	              { step: "Fix the off-by-one", status: "completed" },
 	              { step: "Run the tests", status: "completed" }
 	            ]));
 	            emitTurnCompleted(thread.id, turnId, items);
-	          }, 2500);
+	          });
 	        } else if (BEHAVIOR === "turn-fails-with-error") {
 	          const turnError = {
 	            message: 'unexpected status 400 Bad Request: {\\n  "error": {\\n    "message": "Unsupported value: ultra is not supported with this model.",\\n    "type": "invalid_request_error"\\n  }\\n}',
@@ -1851,6 +1958,9 @@ rl.on("line", (line) => {
 	      }
 
 	      case "turn/interrupt": {
+        if (process.env.FAKE_CODEX_INTERRUPT_FAILS === "1") {
+          throw new Error("interrupt refused");
+        }
 	        state.lastInterrupt = {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId

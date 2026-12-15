@@ -108,6 +108,37 @@ const QUOTES = new Set(["'", "\""]);
 // regex (\d+) or a Windows path keeps its backslashes.
 const ESCAPABLE = new Set(["'", "\"", "\\", " ", "\t"]);
 
+function readQuotedText(text, start, quote) {
+  let value = "";
+  for (let index = start; index < text.length; index += 1) {
+    if (text[index] === quote) {
+      return { value, closing: index };
+    }
+    if (text[index] !== "\\") {
+      value += text[index];
+      continue;
+    }
+
+    const slashesStart = index;
+    while (text[index + 1] === "\\") {
+      index += 1;
+    }
+    const slashes = index - slashesStart + 1;
+    if (text[index + 1] !== quote) {
+      value += text.slice(slashesStart, index + 1);
+      continue;
+    }
+    // Preserve quoted paths and regexes. Only a run directly before this quote escapes it
+    // (odd length) or escapes its own backslashes and leaves the quote as the closer (even).
+    value += "\\".repeat(Math.floor(slashes / 2));
+    if (slashes % 2 === 1) {
+      value += quote;
+      index += 1;
+    }
+  }
+  return null;
+}
+
 /**
  * Splits a slash command's raw argument string into tokens. Quotes group words only when they
  * open a token (or follow "=") and have a matching closing quote, so apostrophes in ordinary
@@ -139,11 +170,11 @@ export function splitRawArgumentString(raw) {
 
     const opensQuote = QUOTES.has(character) && (!started || current.endsWith("="));
     if (opensQuote) {
-      const closing = text.indexOf(character, index + 1);
-      if (closing !== -1) {
-        current += text.slice(index + 1, closing);
+      const quoted = readQuotedText(text, index + 1, character);
+      if (quoted) {
+        current += quoted.value;
         started = true;
-        index = closing;
+        index = quoted.closing;
         continue;
       }
     }

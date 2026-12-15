@@ -182,10 +182,13 @@ test("/codex:undo puts back only the files Codex reported editing unless --all i
   const task = runWritingTask(repo, env);
   const id = latestJobId(repo, env);
   assert.deepEqual(task.undoUnreported, ["gen/out.txt", "notes.txt"]);
+  assert.equal(task.undoUnverified, true);
   const shown = companion(repo, env, ["result"]);
+  assert.ok(shown.stdout.includes(`Undo: /codex:undo ${id}\n`), shown.stdout);
+  assert.match(shown.stdout, /no Codex patch is available.*edits made to those files by others during the run/);
   assert.ok(
     shown.stdout.includes(
-      `Undo: /codex:undo ${id}\nUndo leaves 2 of these, which changed during the run without an edit Codex reported (gen/out.txt, notes.txt); /codex:undo ${id} --all puts them back too.\n`
+      `Undo leaves 2 of these, which changed during the run without an edit Codex reported (gen/out.txt, notes.txt); /codex:undo ${id} --all puts them back too.\n`
     ),
     shown.stdout
   );
@@ -193,6 +196,7 @@ test("/codex:undo puts back only the files Codex reported editing unless --all i
   const dryRun = companion(repo, env, ["undo", "--dry-run"]);
   assert.equal(dryRun.status, 0, dryRun.stderr);
   assert.match(dryRun.stdout, /would put back the files task-[\w-]+ \([^)]*\) changed:\n {2}restored README\.md\n/);
+  assert.match(dryRun.stdout, /no Codex patch is available:\n {2}README\.md\nUndo also reverts any edits/);
   assert.match(
     dryRun.stdout,
     new RegExp(

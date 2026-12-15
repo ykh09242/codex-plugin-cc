@@ -46,7 +46,7 @@ test("status shows what runs in other repositories and other sessions", async ()
   const here = initRepo("app-here");
   const other = initRepo("app-other");
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "interruptible-slow-task");
+  installFakeCodex(binDir, "interruptible-long-task");
   const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-me" };
   const otherSessionEnv = { ...env, CODEX_COMPANION_SESSION_ID: "sess-other" };
 

@@ -28,6 +28,31 @@ function readJob(repo, env, jobId) {
 
 const STREAM_ERROR = { message: "stream disconnected before completion", codexErrorInfo: null, additionalDetails: null };
 
+for (const lookup of ["error", "empty", "other"]) {
+  test(`a late failure still ends the turn after an inconclusive lookup (${lookup})`, () => {
+    const { repo, env } = setUp([
+      { started: true },
+      { message: "Looks done." },
+      { wait: 700 },
+      { end: "failed", error: STREAM_ERROR }
+    ]);
+    env.FAKE_CODEX_TURN_LOOKUP = lookup;
+    const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeout: 15000 });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stdout, /stream disconnected before completion[\s\S]*Looks done\./);
+    const job = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout).latestFinished;
+    assert.equal(job.status, "failed");
+  });
+}
+
+test("a final answer without a verifiable turn outcome is preserved as unconfirmed", () => {
+  const { repo, env } = setUp([{ started: true }, { message: "Still a draft." }, { end: "completed", silent: true }]);
+  env.FAKE_CODEX_TURN_LOOKUP = "other";
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeout: 15000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /could not confirm[\s\S]*Still a draft\./i);
+});
+
 test("a turn that fails after its final answer fails the run", () => {
   const { repo, env } = setUp([
     { started: true },
@@ -72,11 +97,16 @@ test("a turn whose completion never arrives takes the outcome Codex reports for 
 });
 
 test("a follow-up queued after the final answer still runs as part of the job", async () => {
+  // The turn goes on after its final answer until this file exists: the follow-up is queued while
+  // the turn still runs, however long the commands before it take on a busy machine.
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
   const { repo, env } = setUp([
     { started: true },
     { message: "First answer." },
-    { wait: 4000 },
+    { waitFor: turnMayEnd },
     { end: "completed" },
+    // A replay of the first turn's completion cannot end the job while it awaits the second.
+    { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "$turn", status: "completed" } } } },
     { wait: 300 },
     { nextTurn: true },
     { message: "Second answer." },
@@ -97,6 +127,7 @@ test("a follow-up queued after the final answer still runs as part of the job", 
   await new Promise((resolve) => setTimeout(resolve, 600));
   const queued = run("node", [SCRIPT, "steer", jobId, "--queue", "one more thing"], { cwd: repo, env });
   assert.equal(queued.status, 0, queued.stderr);
+  fs.writeFileSync(turnMayEnd, "");
 
   const finished = await waitFor(
     () => {
@@ -111,9 +142,11 @@ test("a follow-up queued after the final answer still runs as part of the job", 
 });
 
 test("a follow-up turn that fails without an answer says so, with the earlier turn's answer", async () => {
+  // The first turn answers and ends once this file exists: the follow-up is queued while it runs.
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
   const { repo, env } = setUp([
     { started: true },
-    { wait: 3000 },
+    { waitFor: turnMayEnd },
     { message: "The parser is fixed." },
     { end: "completed" },
     { wait: 100 },
@@ -133,6 +166,7 @@ test("a follow-up turn that fails without an answer says so, with the earlier tu
   );
   const queued = run("node", [SCRIPT, "steer", jobId, "--queue", "also update the docs"], { cwd: repo, env });
   assert.equal(queued.status, 0, queued.stderr);
+  fs.writeFileSync(turnMayEnd, "");
 
   const finished = await waitFor(
     () => {
@@ -185,6 +219,23 @@ test("a goal run reports its last turn, and a last turn without an answer does n
   assert.notEqual(job.turnId, readFakeState().lastTurnStart.turnId);
 });
 
+test("an earlier turn's delayed completion does not end the last turn of a goal", () => {
+  const { repo, env } = setUp([
+    { started: true },
+    { wait: 300 },
+    { end: "completed" },
+    { nextTurn: true },
+    { notify: { method: "thread/goal/updated", params: { threadId: "$thread", turnId: "$turn", goal: { objective: PROMPT, status: "complete" } } } },
+    { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "earlier-turn", status: "completed" } } } },
+    { wait: 100 },
+    { message: "Final result." },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const result = run("node", [SCRIPT, "task", "--goal", PROMPT], { cwd: repo, env, timeout: 15000 });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stdout, /stream disconnected before completion[\s\S]*Final result\./);
+});
+
 test("the parts of an answer Codex sends before its final message are kept, in order", () => {
   const { repo, env } = setUp([
     { started: true },
@@ -226,7 +277,25 @@ test("a later turn's answer does not carry an earlier turn's parts, and a final 
   assert.doesNotMatch(result.stdout, /first turn/i);
 });
 
-test("an auto-review approval does not take the reason of an earlier denial", () => {
+test("an answer keeps distinct partial results even when their text occurs in the final paragraph", () => {
+  const repeated = {
+    method: "item/completed",
+    params: { threadId: "$thread", turnId: "$turn", item: { type: "agentMessage", id: "p1", phase: "partial_answer", text: "FAILED" } }
+  };
+  const { repo, env } = setUp([
+    { started: true },
+    { notify: repeated },
+    { notify: repeated },
+    { message: "Another failure.", phase: "partial_answer" },
+    { message: "0 FAILED checks on module Y." },
+    { end: "completed" }
+  ]);
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "FAILED\n\nAnother failure.\n\n0 FAILED checks on module Y.\n");
+});
+
+test("an auto-review warning without a review id is logged separately from every decision", () => {
   const review = (id, status, riskLevel, rationale, command) => ({
     method: "item/autoApprovalReview/completed",
     params: {
@@ -250,6 +319,7 @@ test("an auto-review approval does not take the reason of an earlier denial", ()
     // Codex can also send a denial's warning after the decision it belongs to.
     { notify: review("rev_c", "denied", "high", "Pushes to a remote nobody named.", "git push mirror") },
     { notify: warning("Automatic approval review denied (risk: high): Pushes to a remote nobody named.") },
+    { notify: review("rev_e", "denied", "medium", null, "other command") },
     { notify: review("rev_d", "approved", "low", "", "npm run lint") },
     { message: "Done." },
     { end: "completed" }
@@ -262,10 +332,11 @@ test("an auto-review approval does not take the reason of an earlier denial", ()
       status: "denied",
       riskLevel: "high",
       action: "rm -rf ../other",
-      rationale: "Automatic approval review denied (risk: high): Deletes files outside the workspace."
+      rationale: null
     },
     { status: "approved", riskLevel: "low", action: "npm test", rationale: null },
     { status: "denied", riskLevel: "high", action: "git push mirror", rationale: "Pushes to a remote nobody named." },
+    { status: "denied", riskLevel: "medium", action: "other command", rationale: null },
     { status: "approved", riskLevel: "low", action: "npm run lint", rationale: null }
   ]);
 
@@ -274,4 +345,5 @@ test("an auto-review approval does not take the reason of an earlier denial", ()
   const log = fs.readFileSync(job.logFile, "utf8");
   assert.match(log, /Auto-review warning\n[^\n]*Deletes files outside the workspace\./);
   assert.match(log, /Auto-review warning\n[^\n]*Pushes to a remote nobody named\./);
+  assert.equal((log.match(/Auto-review warning\n/g) ?? []).length, 2);
 });

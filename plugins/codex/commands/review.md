@@ -2,7 +2,7 @@
 description: Run a Codex code review against local git state
 argument-hint: '[--wait|--background] [--base <ref> | --commit <ref>] [--scope auto|working-tree|branch] [--model <model>]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
+allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git status --short --untracked-files=all), Bash(git diff --shortstat), Bash(git diff --shortstat --cached), Bash(git symbolic-ref refs/remotes/origin/HEAD), Bash(git show-ref main master trunk), AskUserQuestion
 ---
 
 Run a Codex review through the shared built-in reviewer.
@@ -19,12 +19,15 @@ Execution mode rules:
 - If the raw arguments include `--wait`, do not ask. Run the review in the foreground.
 - If the raw arguments include `--background`, do not ask. Run the review in a Claude background task.
 - Otherwise, estimate the review size before asking:
-  - For working-tree review, start with `git status --short --untracked-files=all`.
-  - For working-tree review, also inspect both `git diff --shortstat --cached` and `git diff --shortstat`.
-  - For base-branch review, use `git diff --shortstat <base>...HEAD`.
-  - For a single-commit review (`--commit <ref>`), use `git show --shortstat --format= <ref>`.
-  - Treat untracked files or directories as reviewable work even when `git diff --shortstat` is empty.
-  - Only conclude there is nothing to review when the relevant working-tree status is empty or the explicit branch diff is empty.
+  - With `--commit <ref>` estimate the changes against the first parent, including for merges. Use `git show --diff-merges=first-parent --shortstat --format= <ref> --`.
+  - With `--base <ref>` or `--scope branch` it covers the branch, against that ref or against the repository's default branch: use `git diff --shortstat <ref>...HEAD`, or `git diff --shortstat <default>...HEAD` where no `--base` names a ref.
+  - Otherwise start with `git status --short --untracked-files=all`. If it lists anything, or with `--scope working-tree`, the review covers the working tree: also inspect both `git diff --shortstat --cached` and `git diff --shortstat`, and treat untracked files or directories as reviewable work even when `git diff --shortstat` is empty.
+  - If it lists nothing and the arguments have no `--scope working-tree`, the review covers the branch against the repository's default branch instead: estimate that with `git diff --shortstat <default>...HEAD`. A clean working tree alone never means that there is nothing to review.
+  - To find `<default>`, run `git symbolic-ref refs/remotes/origin/HEAD`. For a result of `refs/remotes/origin/<name>`, try `git diff --shortstat refs/heads/<name>...HEAD --` first. If the local branch is missing, try `git diff --shortstat refs/remotes/origin/<name>...HEAD --`. Keep full refs so a tag with the same name cannot change the estimate.
+  - If `origin/HEAD` is missing or neither branch exists, use `git show-ref main master trunk`. For each of `main`, `master` and `trunk` in order, check for an exact `refs/heads/<name>` then `refs/remotes/origin/<name>` and use the first match as `<default>`. Ignore tags. If none match, recommend background and look no further.
+  - Treat ref names as literal single arguments. If a ref looks like an option or cannot be quoted safely, skip the estimate and recommend background.
+  - Run the git commands of this estimate the way they are written here, and no other git command: they only read, and a review changes nothing in the repository.
+  - Only conclude there is nothing to review when the scope the review covers is actually empty.
   - Recommend waiting only when the review is clearly tiny, roughly 1-2 files total and no sign of a broader directory-sized change.
   - In every other case, including unclear size, recommend background.
   - When in doubt, run the review instead of declaring that there is nothing to review.
@@ -35,6 +38,7 @@ Execution mode rules:
 Argument handling:
 - Preserve the user's arguments exactly.
 - Do not strip `--wait` or `--background` yourself.
+- Hand the arguments to the command on stdin through the quoted heredoc shown below, not as a quoted word, so quotes, backticks and `$` in them arrive unchanged.
 - Do not add extra review instructions or rewrite the user's intent.
 - The companion script parses `--wait` and `--background`, but Claude Code's `Bash(..., run_in_background: true)` is what actually detaches the run.
 - `/codex:review` is native-review only. It does not support staged-only review, unstaged-only review, or extra focus text.
@@ -43,22 +47,33 @@ Argument handling:
 - If the user needs custom review instructions or more adversarial framing, they should use `/codex:adversarial-review`.
 
 Foreground flow:
-- Run:
+- Run this with one `Bash` call, and give that `Bash` call the longest `timeout` the tool allows: a review often takes minutes.
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review "$ARGUMENTS"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review --args-stdin <<'CODEX_ARGUMENTS'
+$ARGUMENTS
+CODEX_ARGUMENTS
 ```
-- Return the command stdout verbatim, exactly as-is.
+- Return the command stdout verbatim, exactly as-is. The `Bash` result shows the review's progress along with it: omit only progress lines framed with U+2063 around `[codex] ` and the message. Keep ordinary `[codex] ` lines in the answer.
 - Do not paraphrase, summarize, or add commentary before or after it.
 - Do not fix any issues mentioned in the review output.
+- If the result says that the command was moved to the background, the review has not finished: follow "When the review outlasts the call" below.
 
 Background flow:
-- Launch the review with `Bash` in the background:
-```typescript
-Bash({
-  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review "$ARGUMENTS"`,
-  description: "Codex review",
-  run_in_background: true
-})
+- Launch the review with one `Bash` call that has `run_in_background: true` and the description `Codex review`. Its command is the one of the foreground flow, and the line `CODEX_ARGUMENTS` that ends it stands alone:
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review --args-stdin <<'CODEX_ARGUMENTS'
+$ARGUMENTS
+CODEX_ARGUMENTS
 ```
 - Do not read the background command's output or wait for completion in this turn.
 - After launching the command, tell the user: "Codex review started in the background. Check `/codex:status` for progress."
+- When Claude Code later reports that the command has finished, print its output with the `command-output --wait` call below and return what it prints verbatim. Do not fix any issues it mentions.
+
+When the review outlasts the call:
+- Claude Code moves a foreground command to the background when it runs longer than the `Bash` call may wait. The call's result then says so and names an output file, and it holds no review yet. The review is still running: do not start it again, and do not watch it with commands of your own (no `sleep`, no reading or polling of the output file, no job status).
+- If that result says the command is terminated when you give your final response, or tells you to wait for it before you reply, do not end your turn. Wait with this `Bash` call. It prints the review as soon as the command has exited, and it answers `Still running` when that takes longer than one call may wait: run it again each time it does, one call after another and never two at once.
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "<output file>"
+```
+- Otherwise you will be notified when the command completes. Tell the user in one line that the review is still running and that its result will follow, and end your turn. When the notification arrives, print the review with the same `command-output --wait` call.
+- Return what `command-output` prints verbatim, as you would the command's stdout. It leaves out Codex's progress lines, and it says so when Claude Code stopped the command before the review finished: pass that on, and do not start the review again.

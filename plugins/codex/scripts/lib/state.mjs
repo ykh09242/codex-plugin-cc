@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { isProcessAlive, runCommand } from "./process.mjs";
+import { isLockHolderGone, pidNamespaceSuffix, runCommand } from "./process.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
@@ -18,13 +18,12 @@ const MAX_JOBS = 50;
 const LOCK_WAIT_MS = 5000;
 const LOCK_MAX_WAIT_MS = 30000;
 const LOCK_RETRY_MS = 15;
-const LOCK_STALE_MS = 30000;
 const RENAME_RETRIES = 5;
 const LOCK_BUSY_CODES = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
 const MAX_STOP_GATE_SESSIONS = 20;
 export const DEFAULT_STOP_REVIEW_MAX_BLOCKS = 3;
 
-// Re-entrancy depth per state file, so updateState can call saveState under the same lock.
+// Reentrant calls share the outer caller's lock until that caller returns.
 const heldLocks = new Map();
 
 // Workspace roots pinned to the state directory they were found in. Commands that act on another
@@ -42,22 +41,28 @@ function sleepSync(ms) {
 /**
  * Writes through a temp file and a rename, so a reader never sees a half-written file. Several
  * companion processes (background workers, status, hooks) read these files while others write.
+ * A rename that Windows refused is tried again, after a longer pause each time: all the tries
+ * together take about a quarter of a second. `retryUntil` is a time after which the caller has
+ * none left for that: no pause is begun that would end later, so a caller with several files
+ * to write can give them one such wait between them.
  */
-export function writeFileAtomic(filePath, content) {
+export function writeFileAtomic(filePath, content, { retryUntil = Infinity, beforeRename = () => {} } = {}) {
   const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tempPath, content, "utf8");
   for (let attempt = 0; ; attempt += 1) {
     try {
+      beforeRename();
       fs.renameSync(tempPath, filePath);
       return;
     } catch (error) {
       // Windows refuses to replace a file another process has open; that clears quickly.
       const retryable = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY";
-      if (!retryable || attempt >= RENAME_RETRIES) {
+      const pauseMs = LOCK_RETRY_MS * (attempt + 1);
+      if (!retryable || attempt >= RENAME_RETRIES || Date.now() + pauseMs > retryUntil) {
         fs.rmSync(tempPath, { force: true });
         throw error;
       }
-      sleepSync(LOCK_RETRY_MS * (attempt + 1));
+      sleepSync(pauseMs);
     }
   }
 }
@@ -67,76 +72,114 @@ function readLockContent(lockPath) {
 }
 
 /**
- * Looks at the lock another process holds: `holder` names that hold (what it wrote and when it was
- * taken), `stale` says whether its owner died or the hold is too old to be a live one, and
- * `staleAt` is when a live owner's hold becomes too old.
+ * A suspended writer may resume at any time. Only a known dead owner lets us
+ * break the lock. Age and an unfamiliar process namespace prove nothing.
  */
-function inspectLock(lockPath) {
+export function inspectLock(lockPath, options = {}) {
   try {
     const stat = fs.statSync(lockPath);
     const content = readLockContent(lockPath);
-    const owner = Number.parseInt(content, 10);
+    // `<process id>:<random>`, and `:<process namespace>` where the owner could read one.
+    const [ownerText, , ...ownerNamespace] = content.split(":");
+    const owner = Number(ownerText);
     const holder = `${content}:${stat.mtimeMs}`;
-    const staleAt = stat.mtimeMs + LOCK_STALE_MS;
-    if (Date.now() > staleAt) {
-      return { holder, stale: true, staleAt };
-    }
-    if (!Number.isInteger(owner) || owner === process.pid || isProcessAlive(owner)) {
-      return { holder, stale: false, staleAt };
+    if (!(owner > 0) || !isLockHolderGone(owner, ownerNamespace.join(":") || null, options)) {
+      return { holder: content ? holder : null, stale: false };
     }
     // The owner may have released the lock and exited after the read above, and another process
     // may hold a new lock by now: only a lock that still names the dead owner is stale.
-    return { holder, stale: readLockContent(lockPath) === content, staleAt };
+    return { holder, stale: readLockContent(lockPath) === content };
   } catch {
     // The lock vanished between the failed create and this check, or Windows is still deleting
     // it; just retry.
-    return { holder: null, stale: false, staleAt: null };
+    return { holder: null, stale: false };
   }
 }
 
-/**
- * Takes the lock and returns the token written into it, or null when no lock can be taken here at
- * all (a state directory that refuses the file, say), in which case the caller goes on without
- * one rather than wedging every command.
- */
-function acquireLock(lockPath) {
-  const token = `${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
-  const startedAt = Date.now();
-  let deadline = startedAt + LOCK_WAIT_MS;
-  let lastHolder = null;
-  for (;;) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeSync(fd, token);
-      } finally {
-        fs.closeSync(fd);
-      }
-      return token;
-    } catch (error) {
-      // Windows refuses to create the lock file while the last holder's delete is still pending
-      // (EPERM), which means the lock is about to be free, not that locking cannot work.
-      if (!LOCK_BUSY_CODES.has(error?.code)) {
-        return null;
-      }
-    }
-    const { holder, stale, staleAt } = inspectLock(lockPath);
-    if (stale) {
-      fs.rmSync(lockPath, { force: true });
-      continue;
-    }
-    const now = Date.now();
-    // Many processes taking turns is progress, not a stuck lock: wait out each holder in turn
-    // (slow disks make a queue of them take seconds), up to an overall cap.
-    if (holder !== null && holder !== lastHolder) {
-      lastHolder = holder;
-      deadline = Math.min(now + LOCK_WAIT_MS, startedAt + LOCK_MAX_WAIT_MS);
-    }
-    // A holder that is alive keeps the lock until it lets go or its hold turns stale and is taken
-    // over above. Writing without the lock while it works would drop its change or ours.
-    const waitedOut = staleAt === null || now > staleAt + LOCK_WAIT_MS || now >= startedAt + LOCK_MAX_WAIT_MS + LOCK_STALE_MS;
-    if (now >= deadline && waitedOut) {
+function createLock(lockPath) {
+  if (fs.existsSync(lockPath)) {
+    return null;
+  }
+  const token = `${process.pid}:${Math.random().toString(36).slice(2, 10)}${pidNamespaceSuffix()}`;
+  // Publish an already complete token without replacing another writer's lock. A worker
+  // killed while writing its candidate must not strand an empty, ownerless lock.
+  const candidate = `${lockPath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  fs.writeFileSync(candidate, token, { flag: "wx" });
+  try {
+    fs.linkSync(candidate, lockPath);
+  } catch (error) {
+    // Windows can refuse a create while the last holder's delete is pending.
+    if (LOCK_BUSY_CODES.has(error?.code)) {
       return null;
+    }
+    throw error;
+  } finally {
+    try {
+      fs.unlinkSync(candidate);
+    } catch {
+      // A temporary name left over here cannot block the next writer.
+    }
+  }
+  return token;
+}
+
+function takeLock(lockPath) {
+  const token = createLock(lockPath);
+  if (token) {
+    return token;
+  }
+  const { holder, stale } = inspectLock(lockPath);
+  if (!stale) {
+    return null;
+  }
+
+  // Two contenders can both have seen the same dead owner. Only one may
+  // recheck and remove it at a time, or the second could unlink the winner.
+  const release = tryAcquireLock(`${lockPath}.reap`);
+  if (!release) {
+    return null;
+  }
+  try {
+    const current = inspectLock(lockPath);
+    if (current.stale && current.holder === holder) {
+      fs.rmSync(lockPath, { force: true });
+    }
+    return createLock(lockPath);
+  } finally {
+    release();
+  }
+}
+
+/** One nonblocking attempt. The caller releases the lock in its own finally block. */
+export function tryAcquireLock(lockPath) {
+  const token = takeLock(lockPath);
+  return token ? () => releaseLock(lockPath, token) : null;
+}
+
+function lockError(lockPath, cause = undefined) {
+  return Object.assign(new Error(`Could not acquire the plugin's state lock ${lockPath}. Try again in a moment.`, { cause }), {
+    code: "ELOCKED"
+  });
+}
+
+function acquireLock(lockPath, retryUntil) {
+  const startedAt = Date.now();
+  const deadline = Math.min(startedAt + LOCK_MAX_WAIT_MS, retryUntil);
+  for (;;) {
+    let token;
+    try {
+      token = takeLock(lockPath);
+    } catch (error) {
+      throw lockError(lockPath, error);
+    }
+    if (token) {
+      return token;
+    }
+    const nextTry = Date.now() + LOCK_RETRY_MS;
+    // A writer can release its lock between the failed claim and this check.
+    // A missing lock gives the next attempt a chance to acquire it.
+    if (nextTry > deadline || (nextTry > startedAt + LOCK_WAIT_MS && !inspectLock(lockPath).holder && fs.existsSync(lockPath))) {
+      throw lockError(lockPath);
     }
     sleepSync(LOCK_RETRY_MS);
   }
@@ -145,7 +188,7 @@ function acquireLock(lockPath) {
 /** Removes the lock only while it is still ours: one judged stale may belong to someone else by now. */
 function releaseLock(lockPath, token) {
   try {
-    if (readLockContent(lockPath) === token) {
+    if (readFileRetrying(lockPath, { retries: 1 }) === token) {
       fs.rmSync(lockPath, { force: true });
     }
   } catch {
@@ -158,28 +201,26 @@ function releaseLock(lockPath, token) {
  * background worker's progress update and a foreground command could each read the same state and
  * the later write would drop the other's change.
  */
-export function withStateLock(cwd, fn) {
+export function withStateLock(cwd, fn, { retryUntil = Infinity } = {}) {
   ensureStateDir(cwd);
   const lockPath = path.join(resolveStateDir(cwd), LOCK_FILE_NAME);
-  const depth = heldLocks.get(lockPath) ?? 0;
-  if (depth > 0) {
-    heldLocks.set(lockPath, depth + 1);
-    try {
-      return fn();
-    } finally {
-      heldLocks.set(lockPath, heldLocks.get(lockPath) - 1);
-    }
+  if (heldLocks.has(lockPath)) {
+    return fn();
   }
 
-  const token = acquireLock(lockPath);
-  heldLocks.set(lockPath, 1);
+  const token = acquireLock(lockPath, retryUntil);
+  heldLocks.set(lockPath, token);
   try {
     return fn();
   } finally {
     heldLocks.delete(lockPath);
-    if (token) {
-      releaseLock(lockPath, token);
-    }
+    releaseLock(lockPath, token);
+  }
+}
+
+function checkStateLock(lockPath) {
+  if (readLockContent(lockPath) !== heldLocks.get(lockPath)) {
+    throw lockError(lockPath);
   }
 }
 
@@ -264,15 +305,31 @@ export function listWorkspaceStates() {
   return workspaces.sort((left, right) => left.workspaceRoot.localeCompare(right.workspaceRoot));
 }
 
-/** Deletes a workspace's whole state directory (jobs, logs, settings). */
+/** Drop an empty workspace only if it stayed empty since clear selected its jobs. */
 export function removeWorkspaceState(cwd) {
   const stateDir = resolveStateDir(cwd);
-  fs.rmSync(stateDir, { recursive: true, force: true });
+  const removedDir = withStateLock(cwd, () => {
+    const { state, corrupt } = readState(cwd);
+    if (corrupt || state.jobs.length || state.keptProcessOwners?.length) {
+      return null;
+    }
+    // Move the lock with the directory. A writer that comes next gets a
+    // fresh directory and its own lock, both out of reach of the removal.
+    const retired = `${stateDir}.removing-${generateJobId("state")}`;
+    checkStateLock(path.join(stateDir, LOCK_FILE_NAME));
+    fs.renameSync(stateDir, retired);
+    return retired;
+  });
+  if (!removedDir) {
+    return false;
+  }
+  fs.rmSync(removedDir, { recursive: true, force: true });
   for (const [workspaceRoot, pinned] of pinnedStateDirs) {
     if (pinned === stateDir) {
       pinnedStateDirs.delete(workspaceRoot);
     }
   }
+  return true;
 }
 
 export function resolveStateFile(cwd) {
@@ -291,16 +348,17 @@ export function ensureStateDir(cwd) {
  * Reads a file another process may be replacing: Windows briefly refuses to open a file that a
  * rename or a virus scan holds. Reading it as missing would drop every job in it on the next save.
  */
-function readFileRetrying(filePath) {
+function readFileRetrying(filePath, { retryUntil = Infinity, retries = RENAME_RETRIES } = {}) {
   for (let attempt = 0; ; attempt += 1) {
     try {
       return fs.readFileSync(filePath, "utf8");
     } catch (error) {
       const retryable = error?.code === "EPERM" || error?.code === "EACCES" || error?.code === "EBUSY";
-      if (!retryable || attempt >= RENAME_RETRIES) {
+      const pauseMs = LOCK_RETRY_MS * (attempt + 1);
+      if (!retryable || attempt >= retries || Date.now() + pauseMs > retryUntil) {
         throw error;
       }
-      sleepSync(LOCK_RETRY_MS * (attempt + 1));
+      sleepSync(pauseMs);
     }
   }
 }
@@ -323,11 +381,11 @@ function normalizeState(parsed) {
  * retries) throws: taking it for "no jobs yet" let the next save delete every job's files. One
  * that is not JSON is reported as `corrupt`, with the default state.
  */
-function readState(cwd) {
+function readState(cwd, options = {}) {
   const stateFile = resolveStateFile(cwd);
   let text;
   try {
-    text = readFileRetrying(stateFile);
+    text = readFileRetrying(stateFile, options);
   } catch (error) {
     if (error?.code === "ENOENT") {
       return { state: defaultState(), corrupt: false };
@@ -352,11 +410,85 @@ export function loadState(cwd) {
 }
 
 /**
+ * Runtime ownership outlives the command history. An active entry can also
+ * have a finished record on disk when the worker missed its final index
+ * update. Keep the worker details for the caller's independent liveness check.
+ */
+export function listRuntimeJobs(cwd, state = undefined, { endingSessionId = null } = {}) {
+  if (!state) {
+    const result = readState(cwd);
+    if (result.corrupt) {
+      throw new Error("Could not determine runtime owners from the plugin's state file.");
+    }
+    state = result.state;
+  }
+  const jobsDir = resolveJobsDir(cwd);
+  const retryUntil = Date.now() + LOCK_RETRY_MS * 2;
+  const jobs = state.jobs.map((job) => {
+    if (job.status !== "running" && job.status !== "queued") {
+      return job;
+    }
+    let stored;
+    try {
+      stored = readJobFile(path.join(jobsDir, `${job.id}.json`), { retryUntil });
+    } catch (error) {
+      if (error?.code === "ENOENT" || (endingSessionId && job.sessionId === endingSessionId)) {
+        return job;
+      }
+      throw error;
+    }
+    if (!Array.isArray(stored?.keptProcessThreads) || stored.keptProcessThreads.length === 0) {
+      return job;
+    }
+    return {
+      ...job,
+      sessionId: job.sessionId ?? stored.sessionId,
+      keptProcessThreads: [...new Set([...(job.keptProcessThreads ?? []), ...stored.keptProcessThreads])]
+    };
+  });
+  return jobs.concat(state.keptProcessOwners ?? []);
+}
+
+/**
+ * The shared runtime confirmed this thread has no commands left. Remove old ownership
+ * under the same lock as job completion before a new session starts commands on it.
+ * The saved result still describes the run as it was when it finished.
+ */
+export function releaseKeptThread(cwd, threadId) {
+  updateState(cwd, (state) => {
+    const withoutThread = (job) => (job.keptProcessThreads ?? []).filter((id) => id !== threadId);
+    const owners = listRuntimeJobs(cwd, state).filter((job) => job.keptProcessThreads?.includes(threadId));
+    const jobs = new Map(state.jobs.map((job) => [job.id, job]));
+    for (const owner of owners) {
+      const job = jobs.get(owner.id);
+      if (!job) {
+        continue;
+      }
+      let stored;
+      try {
+        stored = readJobFile(resolveJobFile(cwd, owner.id));
+      } catch (error) {
+        if (error?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+      if (stored?.keptProcessThreads?.includes(threadId)) {
+        writeJobFile(cwd, owner.id, { ...stored, keptProcessThreads: withoutThread(stored) });
+      }
+      job.keptProcessThreads = withoutThread(owner);
+    }
+    state.keptProcessOwners = (state.keptProcessOwners ?? [])
+      .map((owner) => ({ ...owner, keptProcessThreads: withoutThread(owner) }))
+      .filter((owner) => owner.keptProcessThreads.length > 0);
+  });
+}
+
+/**
  * The state to change and save. A state file that is not JSON is moved aside first, so the save
  * does not write over the only copy of what it held; the jobs' own files stay where they are.
  */
-function loadStateForUpdate(cwd) {
-  const { state, corrupt } = readState(cwd);
+function loadStateForUpdate(cwd, options) {
+  const { state, corrupt } = readState(cwd, options);
   if (corrupt) {
     const stateFile = resolveStateFile(cwd);
     try {
@@ -379,20 +511,45 @@ function pruneJobs(jobs) {
   return newestFirst.filter((job) => kept.has(job) || job.status === "queued" || job.status === "running");
 }
 
-function removeFileIfExists(filePath) {
-  if (filePath && fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-  }
-}
-
 export function saveState(cwd, state) {
-  return withStateLock(cwd, () => saveStateLocked(cwd, state, loadStateForUpdate(cwd).jobs));
+  return withStateLock(cwd, () => saveStateLocked(cwd, state, loadStateForUpdate(cwd)));
 }
 
-/** Writes the state; `previousJobs` are the jobs it held before, whose files go when they left it. */
-function saveStateLocked(cwd, state, previousJobs) {
-  ensureStateDir(cwd);
+// Cleanup uses only plugin-owned names, never a path supplied by a job.
+function removeJobArtifacts(jobsDir, id) {
+  for (const ext of ["json", "log", "diff"]) {
+    fs.rmSync(path.join(jobsDir, `${id}.${ext}`), { force: true });
+  }
+  fs.rmSync(path.join(jobsDir, `${id}.undo`), { recursive: true, force: true });
+}
+
+function saveStateLocked(cwd, state, previous, { retryUntil = Infinity } = {}) {
+  const stateDir = resolveStateDir(cwd);
+  const lockPath = path.join(stateDir, LOCK_FILE_NAME);
+  const stateFile = path.join(stateDir, STATE_FILE_NAME);
   const nextJobs = pruneJobs(state.jobs ?? []);
+  const retainedIds = new Set(nextJobs.map((job) => job.id));
+  const dropped = new Map();
+  for (const job of [...previous.jobs, ...(state.jobs ?? [])]) {
+    if (!retainedIds.has(job.id)) {
+      dropped.set(job.id, job);
+    }
+  }
+
+  // A command kept by a session can run long after its job falls off the
+  // history or is cleared. Carry only the information needed to stop it.
+  const owners = [...(state.keptProcessOwners ?? previous.keptProcessOwners ?? [])];
+  for (const { id, sessionId, threadId, keptProcessThreads } of dropped.values()) {
+    if (Array.isArray(keptProcessThreads) && keptProcessThreads.length) {
+      owners.push({ id, sessionId, ...(threadId ? { threadId } : {}), status: "completed", keptProcessThreads });
+    }
+  }
+  // Commit the cleanup list along with the index. Even after a crash in the
+  // middle of cleanup a later save can retry, excluding IDs now in use again.
+  const retainedNames = new Set(nextJobs.map((job) => String(job.id).toLowerCase()));
+  const pending = [...new Set([...(previous.pendingJobCleanup ?? []), ...dropped.keys()])].filter(
+    (id) => typeof id === "string" && /^[\w.-]+$/.test(id) && !retainedNames.has(id.toLowerCase())
+  );
   const nextState = {
     version: STATE_VERSION,
     workspaceRoot: state.workspaceRoot ?? resolveWorkspaceRoot(cwd),
@@ -400,33 +557,52 @@ function saveStateLocked(cwd, state, previousJobs) {
       ...defaultState().config,
       ...(state.config ?? {})
     },
-    jobs: nextJobs
+    jobs: nextJobs,
+    ...(owners.length ? { keptProcessOwners: owners } : {}),
+    ...(pending.length ? { pendingJobCleanup: pending } : {})
   };
 
-  const retainedIds = new Set(nextJobs.map((job) => job.id));
-  for (const job of previousJobs) {
-    if (retainedIds.has(job.id)) {
-      continue;
-    }
-    removeJobFile(resolveJobFile(cwd, job.id));
-    removeFileIfExists(job.logFile);
-    removeFileIfExists(resolveJobDiffFile(cwd, job.id));
-    fs.rmSync(resolveJobUndoDir(cwd, job.id), { recursive: true, force: true });
-  }
+  const beforeRename = () => checkStateLock(lockPath);
+  writeFileAtomic(stateFile, `${JSON.stringify(nextState, null, 2)}\n`, { beforeRename, retryUntil });
 
-  writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
+  const remaining = pending.filter((id) => {
+    // A SessionEnd hook may be out of time. Leave the remaining files for
+    // the next writer instead of delaying the shutdown of its runtime.
+    if (Date.now() >= retryUntil) {
+      return true;
+    }
+    try {
+      checkStateLock(lockPath);
+      removeJobArtifacts(path.join(stateDir, JOBS_DIR_NAME), id);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  if (remaining.length < pending.length) {
+    const cleaned = { ...nextState, pendingJobCleanup: remaining };
+    if (!remaining.length) {
+      delete cleaned.pendingJobCleanup;
+    }
+    try {
+      writeFileAtomic(stateFile, `${JSON.stringify(cleaned, null, 2)}\n`, { beforeRename, retryUntil: 0 });
+      return cleaned;
+    } catch {
+      // The index is already committed. Repeating cleanup on the next save is safe.
+    }
+  }
   return nextState;
 }
 
-export function updateState(cwd, mutate) {
+export function updateState(cwd, mutate, options = {}) {
   return withStateLock(cwd, () => {
     // One read serves both the change and the list of jobs that were there before it: a second
     // read that saw more jobs than the first would delete the files of every job the first missed.
-    const state = loadStateForUpdate(cwd);
-    const previousJobs = [...state.jobs];
+    const state = loadStateForUpdate(cwd, options);
+    const previous = { ...state, jobs: [...state.jobs] };
     mutate(state);
-    return saveStateLocked(cwd, state, previousJobs);
-  });
+    return saveStateLocked(cwd, state, previous, options);
+  }, options);
 }
 
 export function generateJobId(prefix = "job") {
@@ -435,9 +611,19 @@ export function generateJobId(prefix = "job") {
 }
 
 export function upsertJob(cwd, jobPatch) {
+  return upsertJobWith(cwd, jobPatch.id, () => jobPatch);
+}
+
+/**
+ * upsertJob with the patch decided under the state lock: `decide` gets the job's entry as it
+ * stands then, or null for a job that is not listed, and returns what to put into it, its id
+ * included. For a change that depends on what another process may just have recorded there.
+ */
+export function upsertJobWith(cwd, jobId, decide) {
   return updateState(cwd, (state) => {
     const timestamp = nowIso();
-    const existingIndex = state.jobs.findIndex((job) => job.id === jobPatch.id);
+    const existingIndex = state.jobs.findIndex((job) => job.id === jobId);
+    const jobPatch = decide(existingIndex === -1 ? null : state.jobs[existingIndex]);
     if (existingIndex === -1) {
       state.jobs.unshift({
         createdAt: timestamp,
@@ -520,21 +706,15 @@ export function updateStopGateSession(cwd, sessionKey, patch) {
   });
 }
 
-export function writeJobFile(cwd, jobId, payload) {
+export function writeJobFile(cwd, jobId, payload, options = {}) {
   ensureStateDir(cwd);
   const jobFile = resolveJobFile(cwd, jobId);
-  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`);
+  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`, options);
   return jobFile;
 }
 
-export function readJobFile(jobFile) {
-  return JSON.parse(fs.readFileSync(jobFile, "utf8"));
-}
-
-function removeJobFile(jobFile) {
-  if (fs.existsSync(jobFile)) {
-    fs.unlinkSync(jobFile);
-  }
+export function readJobFile(jobFile, { retryUntil = Infinity } = {}) {
+  return JSON.parse(readFileRetrying(jobFile, { retryUntil, retries: 1 }));
 }
 
 export function resolveJobLogFile(cwd, jobId) {

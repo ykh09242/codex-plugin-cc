@@ -40,6 +40,7 @@ import {
     setUpWindowsSandbox
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
+import { STILL_RUNNING_LINE, defaultOutputWaitMs, renderCommandOutput, waitForCommandExit } from "./lib/command-output.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import {
   collectReviewContext,
@@ -50,7 +51,7 @@ import {
   snapshotPatch,
   snapshotWorkingTree
 } from "./lib/git.mjs";
-import { binaryAvailable, isProcessAlive, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, isProcessAlive, terminateJobWorker } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -80,6 +81,7 @@ import {
   resolveUndoableJob,
   sortJobsNewestFirst
 } from "./lib/job-control.mjs";
+import { adoptClaudeSession } from "./lib/claude-session.mjs";
 import { applyUndo, planUndo, readUndoManifest, recordUndoSnapshot } from "./lib/undo.mjs";
 import {
   appendLogLine,
@@ -88,6 +90,7 @@ import {
   createJobRecord,
   createProgressReporter,
   nowIso,
+  pickFinishedJobFields,
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
@@ -113,7 +116,8 @@ import {
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
-const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
+// The longest `status --wait` waits when no --timeout-ms says; see defaultStatusWaitMs.
+const LONGEST_DEFAULT_STATUS_WAIT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const VALID_SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
@@ -513,7 +517,9 @@ function describeConfiguredModelProblems(models, config) {
     }
     const entry = findCatalogModel(models, model);
     if (!entry) {
-      warnings.push(`${label} is ${model}, which Codex does not offer to this account.`);
+      warnings.push(models.incomplete
+        ? `${label} is ${model}. Codex returned an incomplete model list, so availability could not be verified.`
+        : `${label} is ${model}, which Codex does not offer to this account.`);
       continue;
     }
     const upgrade = describeModelUpgrade(entry);
@@ -866,8 +872,20 @@ function findLatestResumableTaskJob(jobs) {
   );
 }
 
+/**
+ * How long `status --wait` waits when no --timeout-ms says. /codex:status runs the command while
+ * the slash command loads, where Claude Code gives a command the Bash tool's default time: two
+ * minutes unless BASH_DEFAULT_TIMEOUT_MS says otherwise. A wait that outlasts it is moved to the
+ * background, or stopped where background tasks are off, and neither shows the user a status. So
+ * the wait ends inside that time and reports a job that is still running. Where a command may run
+ * for longer it takes four minutes at most, as it always did.
+ */
+function defaultStatusWaitMs(env = process.env) {
+  return Math.min(LONGEST_DEFAULT_STATUS_WAIT_MS, defaultOutputWaitMs(env));
+}
+
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
-  const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
+  const timeoutMs = Math.max(0, Number(options.timeoutMs) || defaultStatusWaitMs());
   const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
   const deadline = Date.now() + timeoutMs;
   let snapshot = buildSingleJobSnapshot(cwd, reference);
@@ -898,7 +916,8 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
 
   const trackedTask = findLatestResumableTaskJob(visibleJobs);
   if (trackedTask) {
-    return { id: trackedTask.threadId };
+    const source = resolveTaskSourceJob(workspaceRoot, trackedTask.id, { action: "resume", excludeJobId: options.excludeJobId });
+    return { id: source.threadId, jobId: source.id };
   }
 
   if (sessionId) {
@@ -1039,16 +1058,20 @@ async function executeReviewRun(request) {
 
 
 /**
- * Without a working tree snapshot (outside a Git repository), saves Codex's own diff of the edits
- * it made with its patch tool, for `/codex:result --diff`. Returns the file, or null.
+ * A patch is optional. A failed write must not lose the turn's answer or prevent an undo backup.
  */
-function recordCodexTurnDiff(workspaceRoot, turnDiff, jobId) {
-  if (!jobId || !turnDiff?.trim()) {
+function recordJobDiff(workspaceRoot, jobId, patch, warnings) {
+  if (!jobId || !patch?.trim()) {
     return null;
   }
-  const diffFile = resolveJobDiffFile(workspaceRoot, jobId);
-  fs.writeFileSync(diffFile, turnDiff, "utf8");
-  return diffFile;
+  try {
+    const diffFile = resolveJobDiffFile(workspaceRoot, jobId);
+    fs.writeFileSync(diffFile, patch, "utf8");
+    return diffFile;
+  } catch (error) {
+    warnings.push(`Could not save the diff for ${jobId}: ${error.message}`);
+    return null;
+  }
 }
 
 /**
@@ -1056,9 +1079,11 @@ function recordCodexTurnDiff(workspaceRoot, turnDiff, jobId) {
  * its edits relative to the folder it ran in, or in full when they are outside it.
  */
 function reportedRepoPaths(fileChangeList, workspaceRoot, repoRoot) {
-  const reported = new Set();
+  const reportedPaths = new Set();
+  const reportedMoves = new Map();
   const roots = [...new Set([repoRoot, realPathOrSelf(repoRoot)])];
   for (const entry of fileChangeList ?? []) {
+    const moveSources = new Map();
     for (const file of [entry.path, entry.movedTo]) {
       if (!file) {
         continue;
@@ -1069,14 +1094,20 @@ function reportedRepoPaths(fileChangeList, workspaceRoot, repoRoot) {
       for (const root of roots) {
         for (const candidate of candidates) {
           const relative = path.relative(root, candidate);
-          if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
-            reported.add(relative.split(path.sep).join("/"));
+          if (relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+            const name = relative.split(path.sep).join("/");
+            reportedPaths.add(name);
+            if (file === entry.path) {
+              moveSources.set(root, name);
+            } else if (moveSources.has(root)) {
+              reportedMoves.set(name, moveSources.get(root));
+            }
           }
         }
       }
     }
   }
-  return reported;
+  return { reportedPaths, reportedMoves };
 }
 
 function realPathOrSelf(target) {
@@ -1091,36 +1122,53 @@ function realPathOrSelf(target) {
  * Compares the working tree with the snapshot taken before the run and saves the patch next to the
  * job, for `/codex:result --diff`, and the earlier version of the changed files, for `/codex:undo`,
  * which also needs to know which of them Codex reported editing (`fileChangeList`).
- * Returns `{ root, changes, diffFile, undoFile, undoUnreported }`, or null without a snapshot.
+ * The turn's own patch helps distinguish other edits to the very same file.
  */
-function recordWorkingTreeChanges(workspaceRoot, before, jobId, fileChangeList = []) {
+function recordWorkingTreeChanges(workspaceRoot, before, jobId, result, warnings) {
   if (!before) {
     return null;
   }
-  const after = snapshotWorkingTree(workspaceRoot);
-  const changes = diffSnapshots(before, after);
+  let after;
+  let changes;
+  try {
+    after = snapshotWorkingTree(workspaceRoot);
+    changes = diffSnapshots(before, after);
+  } catch (error) {
+    warnings.push(`Could not compare the working tree for undo: ${error.message}`);
+    return null;
+  }
   if (!changes) {
+    warnings.push("Could not compare the working tree. No undo backup was created.");
     return null;
   }
   let diffFile = null;
   let undoFile = null;
-  const patch = changes.length > 0 && jobId ? snapshotPatch(before, after) : null;
-  if (patch) {
-    diffFile = resolveJobDiffFile(workspaceRoot, jobId);
-    fs.writeFileSync(diffFile, patch, "utf8");
-  }
   if (changes.length > 0 && jobId) {
     try {
       undoFile = recordUndoSnapshot(before, after, resolveJobUndoDir(workspaceRoot, jobId), {
-        reportedPaths: reportedRepoPaths(fileChangeList, workspaceRoot, before.root)
+        ...reportedRepoPaths(result.fileChangeList, workspaceRoot, before.root),
+        turnDiff: result.turnDiff
       });
-    } catch {
-      // The result stands without it; /codex:undo then says the job cannot be undone.
-      undoFile = null;
+      if (!undoFile) {
+        warnings.push(`No undo backup was created for ${jobId}.`);
+      }
+    } catch (error) {
+      warnings.push(`Could not save the undo backup for ${jobId}: ${error.message}`);
+    }
+    try {
+      const patch = snapshotPatch(before, after);
+      if (patch === null) {
+        warnings.push(`Git could not produce the diff for ${jobId}.`);
+      }
+      diffFile = recordJobDiff(workspaceRoot, jobId, patch, warnings);
+    } catch (error) {
+      warnings.push(`Could not generate the diff for ${jobId}: ${error.message}`);
     }
   }
-  const undoUnreported = (readUndoManifest(undoFile)?.files ?? []).filter((entry) => entry.reported === false).map((entry) => entry.path);
-  return { root: before.root, changes, diffFile, undoFile, undoUnreported };
+  const files = readUndoManifest(undoFile)?.files ?? [];
+  const undoUnreported = files.filter((entry) => !entry.unsafeReason && entry.reported === false).map((entry) => entry.path);
+  const undoUnverified = files.some((entry) => !entry.unsafeReason && entry.reported !== false && entry.patchVerified == null);
+  return { root: before.root, changes, diffFile, undoFile, undoUnreported, undoUnverified };
 }
 
 /**
@@ -1175,11 +1223,8 @@ async function executeTaskRun(request) {
     const sourceJob = request.sourceJob
       ? resolveTaskSourceJob(workspaceRoot, request.sourceJob, { action: "resume", excludeJobId: request.jobId })
       : null;
-    if (sourceJob && request.jobId) {
-      upsertJob(workspaceRoot, { id: request.jobId, resumedFrom: { jobId: sourceJob.id, threadId: sourceJob.threadId } });
-    }
     const latestThread = sourceJob
-      ? { id: sourceJob.threadId }
+      ? { id: sourceJob.threadId, jobId: sourceJob.id }
       : await resolveLatestTrackedTaskThread(workspaceRoot, {
           excludeJobId: request.jobId
         });
@@ -1187,6 +1232,9 @@ async function executeTaskRun(request) {
       throw new Error("No previous Codex task thread was found for this repository.");
     }
     resumeThreadId = latestThread.id;
+    if (request.jobId) {
+      upsertJob(workspaceRoot, { id: request.jobId, resumedFrom: { jobId: latestThread.jobId ?? null, threadId: resumeThreadId } });
+    }
   }
 
   let forkSource = null;
@@ -1216,6 +1264,8 @@ async function executeTaskRun(request) {
   const readOnlyRequested = permissions ? isReadOnlyProfile(permissions) : sandbox === "read-only";
   const before = readOnlyRequested ? null : snapshotWorkingTree(workspaceRoot);
   const result = await runAppServerTurn(workspaceRoot, {
+    jobId: request.jobId ?? null,
+    sessionId: getCurrentClaudeSessionId(),
     resumeThreadId,
     forkThreadId: forkSource?.threadId ?? null,
     prompt: request.prompt,
@@ -1249,8 +1299,9 @@ async function executeTaskRun(request) {
   // What Codex ran with decides, not the name it was asked for.
   const readOnly = permissions ? isReadOnlyProfile(result.permissions ?? permissions) : sandbox === "read-only";
   const write = permissions ? !readOnly : Boolean(request.write);
-  const snapshot = recordWorkingTreeChanges(workspaceRoot, readOnly ? null : before, request.jobId, result.fileChangeList);
-  const codexDiffFile = snapshot || readOnly ? null : recordCodexTurnDiff(workspaceRoot, result.turnDiff, request.jobId);
+  const warnings = [...(result.warnings ?? [])];
+  const snapshot = recordWorkingTreeChanges(workspaceRoot, readOnly ? null : before, request.jobId, result, warnings);
+  const codexDiffFile = snapshot || readOnly ? null : recordJobDiff(workspaceRoot, request.jobId, result.turnDiff, warnings);
   const diffFile = snapshot?.diffFile ?? codexDiffFile;
   const diffSource = snapshot?.diffFile ? "workingTree" : codexDiffFile ? "codex" : null;
   const fileChanges = snapshot ? mergeFileChanges(result.fileChangeList, snapshot.changes) : result.fileChangeList;
@@ -1276,6 +1327,7 @@ async function executeTaskRun(request) {
       diffFile,
       undoFile: snapshot?.undoFile ?? null,
       undoUnreported: snapshot?.undoUnreported ?? [],
+      undoUnverified: snapshot?.undoUnverified ?? false,
       autoReviews: result.autoReviews,
       questions: result.questions ?? [],
       proposedPlan: Boolean(result.proposedPlan),
@@ -1288,7 +1340,7 @@ async function executeTaskRun(request) {
       goalTurns: result.goalTurns ?? null,
       droppedFollowUps: result.droppedFollowUps ?? [],
       nextTurnSettings: result.nextTurnSettings ?? null,
-      warnings: result.warnings
+      warnings
     },
     {
       title: taskMetadata.title,
@@ -1308,6 +1360,7 @@ async function executeTaskRun(request) {
     ...(diffSource ? { diffSource } : {}),
     ...(snapshot?.undoFile ? { undoFile: snapshot.undoFile } : {}),
     ...(snapshot?.undoUnreported?.length > 0 ? { undoUnreported: snapshot.undoUnreported } : {}),
+    ...(snapshot?.undoUnverified ? { undoUnverified: true } : {}),
     autoReviews: result.autoReviews ?? [],
     questions: result.questions ?? [],
     ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
@@ -1319,7 +1372,7 @@ async function executeTaskRun(request) {
     ...(result.permissions ? { permissions: result.permissions } : {}),
     ...(result.droppedFollowUps?.length > 0 ? { droppedFollowUps: result.droppedFollowUps } : {}),
     ...(result.nextTurnSettings ? { nextTurnSettings: result.nextTurnSettings } : {}),
-    warnings: result.warnings ?? [],
+    warnings,
     reasoningSummary: result.reasoningSummary,
     ...(request.reasoningSummary ? { reasoningSummaryMode: request.reasoningSummary } : {})
   };
@@ -1555,8 +1608,13 @@ function enqueueBackgroundTask(cwd, job, request) {
     });
   } else {
     const failure = { status: "failed", phase: "failed", errorMessage: "The background worker could not be started.", completedAt: nowIso() };
-    writeJobFile(job.workspaceRoot, job.id, { ...queuedRecord, ...failure });
-    upsertJob(job.workspaceRoot, { id: job.id, ...failure });
+    updateState(job.workspaceRoot, (state) => {
+      const queued = state.jobs.find((entry) => entry.id === job.id);
+      if (queued?.status === "queued" && !queued.pid) {
+        writeJobFile(job.workspaceRoot, job.id, { ...queuedRecord, ...failure });
+        Object.assign(queued, failure, { updatedAt: failure.completedAt });
+      }
+    });
     throw new Error(failure.errorMessage);
   }
 
@@ -1801,7 +1859,7 @@ async function handleTaskWorker(argv) {
         ...request,
         onProgress: progress
       }),
-    { logFile }
+    { logFile, requireQueued: true }
   );
 }
 
@@ -1819,7 +1877,11 @@ async function handleStatus(argv) {
           })
         : buildSingleJobSnapshot(lookupCwd, reference)
     );
-    if (snapshot.waitTimedOut) {
+    // A wait that ends with the job still running is a report, not a failure. /codex:status runs
+    // this command as the slash command's own shell line, where Claude Code takes a non-zero exit
+    // for a failed command: it shows an error in place of the status, and Claude never sees it. A
+    // script asks for --json, reads `waitTimedOut` there, and gets the exit status it always got.
+    if (snapshot.waitTimedOut && options.json) {
       process.exitCode = 1;
     }
     outputCommandResult(
@@ -1946,9 +2008,12 @@ async function handleClear(argv) {
   let archive = null;
   let deletion = null;
   const heldBack = targets.map(() => new Set());
+  let plans = null;
   if (options["archive-threads"] || options["delete-threads"]) {
-    const plans = targets.map((target) => clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), dryRun: true }));
-    const keptThreads = new Set(plans.flatMap((plan) => plan.remaining.map((job) => job.threadId)).filter(Boolean));
+    plans = targets.map((target) => clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), dryRun: true }));
+    const keptThreads = new Set(plans.flatMap((plan) => plan.remaining.flatMap((job) =>
+      isActiveJobStatus(job.status) ? [job.threadId, job.resumedFrom?.threadId, job.forkedFrom?.threadId] : [job.threadId]
+    )).filter(Boolean));
     const outcome = { done: [], failed: [], skipped: [] };
     const handled = new Set();
     for (const [index, plan] of plans.entries()) {
@@ -1984,7 +2049,7 @@ async function handleClear(argv) {
   }
 
   const results = targets.map((target, index) =>
-    clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), holdBack: heldBack[index] })
+    clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), holdBack: heldBack[index], plan: plans?.[index] })
   );
 
   const report = {
@@ -2023,7 +2088,8 @@ async function handleCancel(argv) {
     workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
   const pauseGoal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
   const interruptSentAt = Date.now();
-  const interrupt = await interruptAppServerTurn(interruptCwd, {
+  const alreadyFinished = ["completed", "failed"].includes(existing.status);
+  const interrupt = alreadyFinished ? { attempted: false, interrupted: false } : await interruptAppServerTurn(interruptCwd, {
     threadId,
     turnId,
     pauseGoal,
@@ -2047,8 +2113,18 @@ async function handleCancel(argv) {
   // jobs and commands still use: on Windows, end the worker without the processes below it.
   const sharedRuntime =
     interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
-  terminateProcessTree(job.pid ?? Number.NaN, { tree: !sharedRuntime });
-  await waitForProcessExit(job.pid ?? Number.NaN);
+  // Only the worker is stopped. It often ends with its turn, while the interrupt above was on
+  // its way, and its process id can be another process's by now.
+  const workerStop = alreadyFinished ? { attempted: false } : terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
+  if (workerStop.attempted) {
+    await waitForProcessExit(job.pid);
+  }
+  // A worker in another process namespace was not signalled. The job is cancelled all the same:
+  // nothing else clears the record of such a job once its worker is gone. The report says what
+  // was not done. With its turn interrupted the worker ends by itself; otherwise it may still run.
+  // Its own last record leaves the cancel in place when its run then fails, as an interrupted run
+  // does, and replaces it when the run completes after all (see runAsWorker).
+  const workerNotSignalled = Boolean(workerStop.elsewhere);
 
   // The job may have finished while the interrupt was on its way: its worker then recorded the
   // result, which a cancel must not write over. Decide under the state lock, from what is stored
@@ -2083,13 +2159,7 @@ async function handleCancel(argv) {
       finished = { ...job, ...(indexed ?? {}), status: final.status };
       if (indexed && indexed.status !== final.status) {
         // The worker wrote its job file and was stopped before it reached the index.
-        Object.assign(indexed, {
-          status: final.status,
-          phase: final.phase ?? (final.status === "completed" ? "done" : "failed"),
-          pid: null,
-          completedAt: final.completedAt ?? completedAt,
-          updatedAt: completedAt
-        });
+        Object.assign(indexed, pickFinishedJobFields(final, completedAt), { updatedAt: completedAt });
       }
       return;
     }
@@ -2142,15 +2212,24 @@ async function handleCancel(argv) {
     turnInterruptAttempted: interrupt.attempted,
     turnInterrupted: interrupt.interrupted,
     backgroundStopped: Boolean(interrupt.backgroundStopped),
-    ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {})
+    ...(droppedFollowUps.length > 0 ? { droppedFollowUps } : {}),
+    ...(workerNotSignalled ? { workerSignalled: false } : {})
   };
   if (interrupt.backgroundStopped) {
     appendLogLine(job.logFile, "Stopped the background processes the job started.");
   }
+  if (workerNotSignalled) {
+    appendLogLine(job.logFile, "The job's worker runs in another process namespace and was not signalled.");
+  }
 
   outputCommandResult(
     payload,
-    renderCancelReport(nextJob, { backgroundStopped: Boolean(interrupt.backgroundStopped), droppedFollowUps }),
+    renderCancelReport(nextJob, {
+      backgroundStopped: Boolean(interrupt.backgroundStopped),
+      droppedFollowUps,
+      workerNotSignalled,
+      turnInterrupted: interrupt.interrupted
+    }),
     options.json
   );
 }
@@ -2233,7 +2312,7 @@ async function handleUndo(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
-    resolveUndoableJob(lookupCwd, reference, { env: process.env })
+    resolveUndoableJob(lookupCwd, reference, { env: process.env, dryRun: Boolean(options["dry-run"]) })
   );
   const storedJob = readStoredJob(workspaceRoot, job.id) ?? {};
   const undoFile = storedJob.result?.undoFile ?? null;
@@ -2427,12 +2506,61 @@ async function handleSteer(argv) {
   outputCommandResult(payload, renderSteerReport(job, message, { queued: queue, settings, goal }), options.json);
 }
 
+/**
+ * Prints the output of a plugin command that Claude Code moved to the background, or whose result
+ * it saved to a file, without the progress lines and the closing line; with --wait it first waits
+ * for the command to end. The path is taken as it is given: splitting it like a slash command's
+ * raw arguments would break one that has a space in it.
+ */
+async function handleCommandOutput(argv) {
+  const { options, positionals } = parseArgs(argv, COMMAND_OPTIONS["command-output"]);
+  if (positionals.length !== 1) {
+    throw new Error("Give the one file Claude Code named for the command's output: command-output [--wait] <file>.");
+  }
+  const [file] = positionals;
+  if (!fs.existsSync(file)) {
+    throw new Error(`There is no file "${file}". Give the path as Claude Code wrote it for the command's output.`);
+  }
+  if (options.wait) {
+    const timeoutMs = options["wait-ms"] == null ? defaultOutputWaitMs() : Number(options["wait-ms"]);
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new Error(`--wait-ms takes a number of milliseconds; got "${options["wait-ms"]}".`);
+    }
+    if (!(await waitForCommandExit(file, { timeoutMs }))) {
+      process.stdout.write(`${STILL_RUNNING_LINE}
+`);
+      return;
+    }
+  }
+  process.stdout.write(renderCommandOutput(fs.readFileSync(file, "utf8"), { background: Boolean(options.wait) }));
+}
+
+const ARGS_ON_STDIN = "--args-stdin";
+
+/**
+ * The arguments of a subcommand. A command file that takes free text hands over what the user
+ * typed on stdin, through a quoted heredoc (`steer --args-stdin <<'CODEX_ARGUMENTS'`): Claude Code
+ * puts the typed text into the command line as it is, so between double quotes a backtick, a quote
+ * or a `$` in it broke the command or changed the text. What comes on stdin is the one raw
+ * argument string, as a slash command passes it, without the line end the heredoc adds.
+ */
+function resolveSubcommandArgv(argv) {
+  if (argv.length !== 1 || argv[0] !== ARGS_ON_STDIN) {
+    return argv;
+  }
+  return [readStdinIfPiped().replace(/\r?\n$/, "")];
+}
+
 async function main() {
-  const [subcommand, ...argv] = process.argv.slice(2);
+  // Before anything reads them: the plugin's data folder, the session id and the transcript
+  // path do not reach every shell a command can run in.
+  adoptClaudeSession();
+  const [subcommand, ...given] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
     printUsage();
     return;
   }
+  const argv = resolveSubcommandArgv(given);
 
   switch (subcommand) {
     case "setup":
@@ -2479,6 +2607,9 @@ async function main() {
       break;
     case "clear":
       await handleClear(argv);
+      break;
+    case "command-output":
+      await handleCommandOutput(argv);
       break;
     default:
       throw new Error(`Unknown subcommand: ${subcommand}`);

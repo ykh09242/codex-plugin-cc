@@ -5,8 +5,6 @@ Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex
 This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
 they already have.
 
-<video src="./docs/plugin-demo.webm" controls muted playsinline autoplay></video>
-
 ## What You Get
 
 - `/codex:review` for a normal read-only Codex review
@@ -18,6 +16,8 @@ they already have.
 - **ChatGPT subscription (incl. Free) or OpenAI API key.**
   - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
 - **Node.js 18.18 or later**
+- **On Windows, [Git for Windows](https://git-scm.com/downloads/win)**
+  - Claude Code uses Git Bash for the Bash tool. The rescue subagent needs that tool, and `/codex:ask`, `/codex:steer`, `/codex:transfer`, `/codex:review` and `/codex:adversarial-review` pass arguments through a Bash heredoc. Without Bash, Claude Code stops `ask`, `steer` and `transfer` before they run. WSL needs nothing extra.
 
 ## Install
 
@@ -72,6 +72,20 @@ One simple first run is:
 /codex:result
 ```
 
+## Update
+
+Claude Code does not update a plugin from this marketplace by itself. To get a new release, run this in a shell:
+
+```bash
+claude plugin update codex@openai-codex
+```
+
+or open `/plugin` in a session, pick the plugin on the **Installed** tab and choose **Update now**. Then run `/reload-plugins`, or start a new session. To have Claude Code update the plugin in the background from then on, turn auto-update on for `openai-codex` on the **Marketplaces** tab of `/plugin`.
+
+If you added the marketplace from a folder on your machine (a checkout of this repository), Claude Code loads the plugin from that folder: pull the checkout and run `/reload-plugins`. `claude plugin update codex@openai-codex` then brings the version Claude Code shows in line with it.
+
+A shared Codex runtime that was already running keeps the scripts it started with. The next command that needs it replaces it with one that runs the new scripts once nothing else counts on it (see [Does the plugin use a separate Codex runtime?](#does-the-plugin-use-a-separate-codex-runtime)). A runtime that version 1.5.2 or earlier started cannot make way like that: it stays, with its old scripts, until a session that ends in its repository stops it, or the machine restarts. [CHANGELOG.md](plugins/codex/CHANGELOG.md) lists what each release changed.
+
 ## Usage
 
 ### `/codex:review`
@@ -87,7 +101,7 @@ Use it when you want:
 - a review of your branch compared to a base branch like `main`
 - a review of one existing commit, such as the last one you made
 
-Use `--base <ref>` for branch review and `--commit <ref>` to review the changes one commit introduced. `--model <model>` picks the reviewing model for this run, ahead of the `review_model` in your Codex config. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
+Use `--base <ref>` for branch review and `--commit <ref>` to review the changes one commit introduced. `--model <model>` picks the reviewing model for this run, ahead of the `review_model` in your Codex config. It also supports `--wait` and `--background`; a review that takes longer than Claude Code lets one command wait keeps running, and Claude shows it when it finishes. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
 
 Examples:
 
@@ -143,6 +157,10 @@ Use it when you want Codex to:
 
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
+>
+> In an interactive Claude Code session (terminal, desktop app, VS Code) the rescue subagent runs in the background whatever you pass: Claude says that Codex is working and shows the result when it arrives, so `--wait` does not hold the conversation there. `--wait` takes effect where Claude can wait for a subagent: `claude -p`, the Agent SDK, or a session started with `CLAUDE_CODE_FORK_SUBAGENT=0` or `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+>
+> In an unattended run (`claude -p`, the Agent SDK, CI, a cloud session) Claude Code v2.1.285 and later stops a command it has moved to the background 30 minutes after the move, or 10 minutes after it when `claude -p` got its prompt as text. Versions 2.1.285 to 2.1.287 did so in every session. A Codex task that needs longer ends there, and the rescue result says that Claude Code stopped it. For a longer task, set `BASH_DEFAULT_TIMEOUT_MS` to more than the task may take, in milliseconds: above `1800000` (`600000` in the text-prompt case) it replaces that limit, and above `7200000` it also raises Claude Code's two-hour ceiling. With `--background` under `claude -p` a second limit applies, because the rescue subagent then runs in the background: once Claude has given its last answer, Claude Code waits at most 10 minutes for work that is still running in the background, then stops it and drops its result. For a task that takes longer, also set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` to more than the task may take, or to `0` for no limit (Claude Code v2.1.182 or later). A rescue that Claude waits for, the default under `claude -p`, meets only the first limit.
 
 It supports `--background`, `--wait`, `--resume`, `--fresh`, `--fork`, `--sandbox`, `--network`, `--allow-git`, `--auto-review`, `--goal`, `--goal-budget`, `--speed`, `--plan`, `--keep-processes`, `--image`, `--permissions`, `--output-schema` and `--reasoning-summary`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
@@ -180,7 +198,8 @@ Ask Codex to redesign the database connection to be more resilient.
 - when Codex is retiring the model a run uses, or reports a deprecated or broken setting, the result ends with a `Codex warnings:` list.
 - the old `spark` shortcut is gone: `gpt-5.3-codex-spark` was retired, so `--model spark` now stops with a pointer to a current model instead of starting a run that would fail.
 - follow-up rescue requests can continue the latest Codex task in the repo
-- `--resume <job-id>` continues a particular rescue job instead of the latest one, and `--fork <job-id>` copies that job's thread; put the id right after the flag. It can be a job from another Claude Code session in this repository, a unique prefix of the id works, and `/codex:status` shows which job a run continues. A job that is still running cannot be resumed (steer it instead), but it can be forked. A mistyped id stops before the run starts, also in the background. A resume may ask for other permissions than the thread was started with, such as `--resume --write` after a read-only run: Codex keeps a thread it still has open on the permissions it has, so the plugin lets go of the thread and resumes it again, and when Codex still keeps the old permissions (another Codex client has the thread open), the run stops before its turn and says so, rather than work with other permissions than it reports; `--fork` continues in a copy that takes the new ones. Without `--model`, a resumed thread runs on the model it was left with, and `--effort` and `--speed` are checked against that model.
+- `--resume <job-id>` continues a particular rescue job and `--fork <job-id>` copies its thread. Put the id or a unique prefix immediately after the flag. You can select a job from another Claude Code session in the same repository. Use `/codex:status` to find the id. If any job is running on the thread, steer it or fork it. If another session still has commands running there with `--keep-processes`, use `--fork` or wait until they stop. Clearing a job's history leaves its session responsible for stopping its kept commands.
+- To change permissions, for example with `--resume <job-id> --write`, the plugin checks the effective profile and approval policy and tries to reopen the thread if needed. If it cannot verify the requested access, it stops before the next turn. Use `--fork` if another client is holding the thread open. Without `--model`, a resume keeps the thread's model. If the model catalog omits it, Codex checks the requested effort and speed.
 - `--fork` copies the latest rescue thread, with everything Codex has read and done there, into a new thread and runs your prompt in the copy, so you can try a different approach while the original thread stays as it was. It keeps the original run's model unless you pass `--model`. It also works while that job is still running: the copy gets the work so far, and the job keeps going. A later `--resume` continues the copy, the newest rescue thread.
 - rescue runs in Codex's `workspace-write` sandbox by default (`read-only` when you only ask for diagnosis). Pass `--sandbox <read-only|workspace-write|danger-full-access>` to choose it yourself. `workspace-write` keeps `.git` read-only and the network off. Instead of dropping every protection with `danger-full-access`, you can open just what the task needs:
   - `--network` turns the network on and keeps the rest of the sandbox, for a task that has to install packages or fetch something.
@@ -189,7 +208,7 @@ Ask Codex to redesign the database connection to be more resilient.
   - `danger-full-access` still lifts every restriction; it cannot be combined with these flags.
   - `--permissions <profile>` runs the task under a Codex permission profile instead of a sandbox mode: one of the built-ins (`:read-only`, `:workspace`, `:danger-full-access`, which can be named without the colon) or a `[permissions.<name>]` table of your Codex `config.toml`, which can say exactly which folders Codex may write and which hosts it may reach. The profile decides file and network access, so `--sandbox`, `--network` and `--allow-git` cannot be combined with it, and `--write` changes nothing. An unknown profile, or one your Codex requirements forbid, stops before the run starts with the list Codex offers, and `/codex:setup` lists them too. `/codex:status` shows `Permissions: <profile>` for the job, as Codex resolved the name. A profile of your own named like a built-in one without its colon (`read-only`) is your profile, not the built-in: its run records what it changed, like any run that may write. Codex wants `default_permissions` set in a config that defines its own profiles, and warns that the config is invalid otherwise.
 - when Codex asks for an approval or a form in the middle of a run (without `--auto-review`), the plugin declines it, the way you would by pressing "no", and Codex carries on.
-- when Codex asks you a question in the middle of a run (it does in plan mode), nobody can answer it then, so the plugin tells Codex to go with the option it recommends and say what it assumed. The result ends with a `Questions from Codex:` list of those questions and their options, and of any Codex ends its answer with; answer them with `/codex:rescue --resume <your answers>`.
+- when Codex asks you a question in the middle of a run (it does in plan mode), nobody can answer it then, so the plugin tells Codex to go with the option it recommends and say what it assumed. The result ends with a `Questions from Codex:` list of those questions and their options, and of any Codex ends its answer with; answer them with `/codex:rescue --resume <job-id> <your answers>`.
 - when Codex edits files, the result ends with a `Files changed by Codex:` list (`A` added, `M` modified, `D` deleted, `R` moved). In a Git repository a run that can write also lists the files its shell commands changed, and `/codex:result <job> --diff` shows the patch (see [`/codex:result`](#codexresult)). Outside a Git repository `--diff` shows Codex's own diff of the edits it made with its patch tool, without the ones its shell commands made.
 - `--speed fast` runs the task on the model's Fast tier (quicker, and it uses more of your Codex usage), and `--speed standard` on the regular one, which matters for models that run fast by default. `/codex:setup` lists the speeds each model offers, an unknown speed stops before the run starts, and status and results show the speed next to the model. It applies to this run only; with `--goal` it stays on the goal's thread so every turn Codex starts uses it.
 - `--image <file>` sends a screenshot, mockup or diagram (PNG, JPEG, GIF or WebP) to Codex with the prompt; repeat it for several images. Paths are relative to the current directory.
@@ -212,6 +231,7 @@ Examples:
 ```bash
 /codex:transfer
 /codex:transfer --source ~/.claude/projects/-Users-me-repo/<session-id>.jsonl
+/codex:transfer --source "C:/Users/Dev Name/.claude/projects/-work-repo/session.jsonl"
 ```
 
 The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.
@@ -221,7 +241,7 @@ The thread comes from the result of the import itself. Transferring a session Co
 ### `/codex:status`
 
 Shows running and recent Codex jobs for the current repository.
-Job records are kept per repository (per worktree). Below this repository's jobs, an `Also running:` table lists the jobs running in other repositories and the ones another Claude session started in this repository, and a line counts the other repositories' jobs. `--all-workspaces` lists the jobs of every repository the plugin has run in, including folders that no longer exist.
+Job records are kept per repository (per worktree), and they outlast the Claude Code session that started them: a session's end stops its running jobs and records them as cancelled, and a session you resume still has its jobs to show, undo and continue. `/codex:clear` removes them. Below this repository's jobs, an `Also running:` table lists the jobs running in other repositories and the ones another Claude session started in this repository, and a line counts the other repositories' jobs. `--all-workspaces` lists the jobs of every repository the plugin has run in, including folders that no longer exist.
 For a rescue job, status also shows how far Codex got through its plan: `plan 2/5` in the table, `Plan: 2 of 5 steps done, now: <step>` in the details, and the whole checklist when you ask for one job. Rescue runs turn on Codex's `update_plan` tool for this (Codex leaves it off by default); set `tools.update_plan.enabled = false` in your Codex config to keep it off.
 
 Examples:
@@ -229,8 +249,11 @@ Examples:
 ```bash
 /codex:status
 /codex:status task-abc123
+/codex:status task-abc123 --wait
 /codex:status --all-workspaces
 ```
+
+With a job ID, `--wait` waits for that job to finish before it reports. Left to itself, the wait ends inside the time Claude Code gives the command a slash command runs: after 100 seconds by default (the Bash tool's two minutes less a margin; it follows `BASH_DEFAULT_TIMEOUT_MS` if you set that, up to four minutes) it reports the job as still running, and you run it again to keep waiting. `--timeout-ms <ms>` sets the wait yourself. When that is longer than Claude Code lets the command run, Claude Code moves the command to the background, and Claude waits for it there and shows the status when it ends.
 
 Use it to:
 
@@ -240,6 +263,8 @@ Use it to:
 - see which model and reasoning effort a job ran with and how many tokens it used
 
 Each job lists `Model:` (the model Codex resolved for the run, including your `config.toml` default, or the model it switched to if Codex rerouted the run, plus the reasoning effort when you or your config set one) and, once it finishes, `Tokens:`. A resumed thread counts only the tokens of that run, not its earlier turns. For `/codex:review` the model is your `review_model` when you set one; Codex does not report the effort the built-in reviewer used, so none is shown.
+
+While a review or a task runs in the foreground, the plugin writes progress lines (`[codex] ...`) to stderr. In a terminal you get every one of them. Elsewhere they are read afterwards, all of them: Claude Code's Bash tool hands them to Claude together with the answer, and the lines about single commands and file changes of a long run could push the answer out of what Claude is shown. So without a terminal the plugin writes the steps of the run (thread, turn, plan, warnings, errors) and a line about what Codex is doing at most every 30 seconds. The job's log has every line either way, and `/codex:status` shows the latest ones. Set `CODEX_COMPANION_PROGRESS=all` to get every line on stderr everywhere.
 
 ### `/codex:result`
 
@@ -260,9 +285,13 @@ A job id works from any repository: when it is not in the current one, `/codex:r
 
 ### `/codex:undo`
 
-Puts back the files a finished rescue job changed, as they were before the job: it restores the files Codex edited or deleted and removes the ones it added (with the folders that leaves empty). It works for rescue runs that could write in a Git repository, where the plugin keeps the earlier version of each file that changed while the run was going. A file that changed again after the job, by you or a later job, is left as it is and listed, so undo never throws away later work; undo it by hand, using `/codex:result <job> --diff` to see what the job did. Running `/codex:undo` again picks up files you have since put back yourself. Files come back the way `git checkout` writes them, and ignored files, which the snapshots leave out, are not touched.
+For a finished rescue job that could write in a Git repository, undo restores earlier versions of edited or deleted files and removes new files. It compares the current files with the end of the job and skips later edits. For a move, undo checks that the original file has been restored before it removes the destination. You can retry after correcting a problem such as a missing backup.
 
-The plugin sees every file that changed while the job ran, and Codex says which ones it edited. Undo puts back the ones Codex reported editing. The others changed for another reason: a command Codex ran wrote them (a formatter, a code generator, an install), or you or Claude edited them in the same checkout while a background job was running. Undo lists those and leaves them as they are; `/codex:undo <job> --all` puts them back too.
+By default, undo only restores files Codex reported editing. `/codex:undo <job> --all` also considers other changes during the run, including those made by a formatter, a generator or another person. Preview them with `/codex:undo <job> --all --dry-run`.
+
+Where Codex supplied a patch, the plugin checks whether it accounts for the reported file's contents. If the patch is missing, undo warns that it can only use the reported paths. **Undo can then revert concurrent edits in the same file.** Check `/codex:result <job> --diff` before proceeding.
+
+Even with `--all`, undo skips files when patch verification fails, Git index flags may have hidden changes, or an apparent addition may have existed under an ignore rule. This last safeguard also applies to additions in older backups that did not record ignored paths.
 
 Undo also adds a note to the job's Codex thread that the changes were undone, without starting a turn, so a later `/codex:rescue --resume` does not build on edits that are gone. Without a job id it undoes this session's latest finished rescue job that has changes left to undo. `--dry-run` shows what it would put back and leave alone, and changes nothing.
 
@@ -279,12 +308,16 @@ Examples:
 
 Cancels an active background Codex job. It also stops the commands the job started in the background (a dev server, a watcher), which would otherwise keep running until the Claude Code session ends, and takes the messages still queued for the job with `/codex:steer --queue` off its thread, listing them: Codex keeps a stopped turn's queue, and would start those messages on its own the next time the thread is resumed.
 
+`/codex:cancel` acts on the job's own thread. What the subagents Codex started for the job left running on threads of their own is stopped by the job's worker, if it gets to them as it ends after the interrupt, and the cancel itself does not interrupt a subagent's turn that still runs. The shared runtime does that as the worker stops, where Codex had not reported the job's turn as ended by then. A session's end that leaves the shared runtime running for another session acts on the job's own thread too.
+
 Examples:
 
 ```bash
 /codex:cancel
 /codex:cancel task-abc123
 ```
+
+A run in the foreground stops with the command that runs it. When that command is stopped (you press Esc, or Claude Code ends it at a timeout or with the subagent or session that ran it), the shared Codex runtime sees that nobody follows the turn any more and stops it the way `/codex:cancel` does: it pauses a goal, takes the queued messages off the thread, interrupts the turn and stops the commands the turn left running in the background. Here the subagents Codex started for the turn go with it as well: a subagent's turn that still runs is interrupted, also when the run's own turn was already over and the run was waiting for that subagent, and the commands left running in the background on a subagent's thread are stopped when that subagent's turn or the run's own was stopped. `/codex:status` lists such a job as failed, because the command never recorded a result.
 
 ### `/codex:steer`
 
@@ -452,6 +485,16 @@ That means:
 - it uses the same Codex install you would use directly
 - it uses the same local authentication state
 - it uses the same repository checkout and machine-local environment
+
+Between commands the plugin keeps one Codex app server running per repository, which is what lets a run be followed, steered and stopped. That runtime keeps the plugin scripts it was started with. After the plugin is updated, the next command that needs the runtime replaces it with one that runs the new scripts, once nothing counts on the old one: no job is under way, no other command is connected, and no `--keep-processes` task has commands left running in it. Until then the old runtime goes on serving.
+
+### What happens to my Codex jobs when I close Claude Code?
+
+When a Claude Code session ends (you exit, run `/clear`, or switch to another session with `/resume`), the plugin stops the jobs that session still has running and records them as cancelled, stops the background commands its `--keep-processes` tasks left, and stops the shared Codex runtime unless another session in the repository still has a job or a kept command in it. The job records stay, so a session you resume still has its jobs to show, undo and continue.
+
+Claude Code gives a session's `SessionEnd` hooks 1.5 seconds in all, and the plugin's cleanup is sized to finish within that. If Codex jobs or processes are still there after you close Claude Code on a slow or busy machine, give the hooks more time by setting `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` (in milliseconds, for example `5000`) in the environment Claude Code starts in.
+
+That cleanup does not run when Claude Code is killed, and it looks only at the folder the session is in when it ends. For those cases the shared Codex runtime looks after itself: about once a minute it checks whether a Claude Code process that used it is still running. Once none is and nothing has been connected to it for a minute, it stops, with Codex and the commands Codex left running in it. A job that is still running goes on to its end first. The check goes by process id, so where the system has given the id of a Claude Code that is gone to another process by then, which Windows does readily, the runtime stays until that process has ended too. This needs Claude Code v2.1.214 or later, which tells the commands it runs its process id in `CLAUDE_PID`; a runtime started without it stays until a session ends in its repository, or the machine restarts.
 
 ### Will it use the same Codex config I already have?
 

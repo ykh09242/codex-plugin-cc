@@ -42,6 +42,14 @@ test("the pull request workflow builds on every platform it tests", () => {
   assert.doesNotMatch(buildStep, /if: runner\.os/);
 });
 
+test("the pull request workflow checks that every manifest names the same version", () => {
+  // Only the bump script's own tests ran it, on copies: a version edited by hand in one file,
+  // or one a merge brought in, reached a release unnoticed.
+  assert.match(read(".github/workflows/pull-request-ci.yml"), /^ {8}run: npm run check-version$/m);
+  assert.equal(JSON.parse(read("package.json")).scripts["check-version"], "node scripts/bump-version.mjs --check");
+  assert.equal(run("node", [path.join(ROOT, "scripts", "bump-version.mjs"), "--check"], { cwd: ROOT }).status, 0);
+});
+
 test("the repository fixes its line endings, whatever a clone's git settings are", () => {
   // Prompt files and the tests' patterns expect LF; `core.autocrlf` on Windows would give CRLF.
   assert.match(read(".gitattributes"), /^\* text=auto eol=lf$/m);

@@ -24,9 +24,11 @@
  *   pendingCollaborations: Set<string>,
  *   activeSubagentTurns: Set<string>,
  *   completionTimer: ReturnType<typeof setTimeout> | null,
+ *   unconfirmedLookups: number,
  *   readLatestTurn: (() => Promise<{ id: string, status: string, error?: unknown } | null>) | null,
  *   lastAgentMessage: string,
  *   lastAgentMessageId: string | null,
+ *   lastMessageIsPartial: boolean,
  *   partialAnswers: Array<{ id: string | null, text: string }>,
  *   earlierAnswer: string,
  *   reviewText: string,
@@ -38,13 +40,12 @@
  *   commandExecutions: ThreadItem[],
  *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
+ *   threadSettings: { model?: string | null, effort?: string | null, speed?: string | null },
  *   settingsChange: { model?: string, effort?: string, serviceTier?: string | null } | null,
  *   nextTurnSettings: { model?: string, effort?: string, serviceTier?: string | null } | null,
  *   hookRuns: Array<{ event: string, status: string, message: string | null, source: string | null }>,
  *   compactions: number,
  *   autoReviews: AutoReviewDecision[],
- *   guardianMessages: string[],
- *   guardianMessagesUsed: number,
  *   plan: Array<{ step: string, status: string }> | null,
  *   questions: Array<{ header: string | null, question: string, options: string[], assumed: boolean }>,
  *   proposedPlan: string | null,
@@ -68,6 +69,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { readJsonFile } from "./fs.mjs";
 import {
@@ -76,12 +78,16 @@ import {
   CodexAppServerClient,
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
+  RUN_SETTLED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION,
-  isBrokerBusyError
+  isBrokerBusyError,
+  requestWithin
 } from "./app-server.mjs";
 import { loadBrokerSession, startOwnedBroker } from "./broker-lifecycle.mjs";
 import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
+import { describePermissionMismatch } from "./resume-permissions.mjs";
+import { listRuntimeJobs, releaseKeptThread, resolveStateRoot, tryAcquireLock } from "./state.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -118,6 +124,7 @@ function buildResumeParams(threadId, cwd, options = {}) {
   return {
     threadId,
     cwd,
+    excludeTurns: true,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
     ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
@@ -392,6 +399,8 @@ function emitLogEvent(onProgress, options = {}) {
     message: options.message ?? "",
     phase: options.phase ?? null,
     stderrMessage: options.stderrMessage ?? null,
+    // The log gets the whole text; the line that announces it is one of many in a run.
+    detail: true,
     logTitle: options.logTitle ?? null,
     logBody: options.logBody ?? null
   });
@@ -420,6 +429,14 @@ function registerThread(state, threadId, options = {}) {
   if (label) {
     state.threadLabels.set(threadId, label);
   }
+}
+
+// A run can have hundreds of these, each with a line when it starts and one when it ends. Their
+// lines are marked as detail, which a progress reporter may thin out; the job log keeps them all.
+const DETAIL_ITEM_TYPES = new Set(["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch"]);
+
+function itemProgressFields(item) {
+  return DETAIL_ITEM_TYPES.has(item?.type) ? { detail: true } : {};
 }
 
 function describeStartedItem(state, item) {
@@ -514,10 +531,12 @@ function createTurnCaptureState(threadId, options = {}) {
     pendingCollaborations: new Set(),
     activeSubagentTurns: new Set(),
     completionTimer: null,
+    unconfirmedLookups: 0,
     // Asks Codex for the thread's latest turn; set by the capture that owns the client.
     readLatestTurn: null,
     lastAgentMessage: "",
     lastAgentMessageId: null,
+    lastMessageIsPartial: false,
     // The parts of the current turn's answer Codex sent ahead of its last message.
     partialAnswers: [],
     // The answer of the last earlier turn of this run that gave one.
@@ -531,14 +550,13 @@ function createTurnCaptureState(threadId, options = {}) {
     commandExecutions: [],
     tokenUsageByThread: new Map(),
     modelReroute: null,
+    threadSettings: options.threadSettings ?? {},
     settingsChange: null,
     // Settings changed for the turns Codex starts next, which the running turn does not use.
     nextTurnSettings: null,
     hookRuns: [],
     compactions: 0,
     autoReviews: [],
-    guardianMessages: [],
-    guardianMessagesUsed: 0,
     plan: null,
     questions: [],
     proposedPlan: null,
@@ -559,8 +577,8 @@ function createTurnCaptureState(threadId, options = {}) {
 
 /**
  * The current turn's answer: the parts Codex marked as answer text while it worked
- * (`partial_answer`), in order, then its last message. A last message that already contains a
- * part shows it once.
+ * (`partial_answer`), in order, then its last message. Deduplicate a repeated item or a whole
+ * paragraph in the final answer, never a substring of another result.
  */
 function composeTurnAnswer(state) {
   const last = state.lastAgentMessage ?? "";
@@ -568,10 +586,15 @@ function composeTurnAnswer(state) {
   if (parts.length === 0) {
     return last;
   }
-  if (parts.some((part) => part.id === state.lastAgentMessageId)) {
+  if (state.lastMessageIsPartial) {
     return parts.map((part) => part.text).join("\n\n");
   }
-  return [...parts.filter((part) => !last.includes(part.text.trim())).map((part) => part.text), last].filter((text) => text.trim()).join("\n\n");
+  const paragraphs = (text) => `\n\n${text.trim().replace(/\r\n/g, "\n")}\n\n`;
+  const final = paragraphs(last);
+  const earlier = parts.filter((part) =>
+    !(part.id && part.id === state.lastAgentMessageId) && !final.includes(paragraphs(part.text))
+  );
+  return [...earlier.map((part) => part.text), last].filter((text) => text.trim()).join("\n\n");
 }
 
 /**
@@ -586,17 +609,23 @@ function beginLaterTurn(state, turnId) {
   }
   state.lastAgentMessage = "";
   state.lastAgentMessageId = null;
+  state.lastMessageIsPartial = false;
   state.partialAnswers = [];
   state.proposedPlan = null;
   state.finalAnswerSeen = false;
+  state.unconfirmedLookups = 0;
   state.error = null;
   state.turnId = turnId ?? state.turnId;
-  if (state.nextTurnSettings) {
-    // Settings changed for the thread's next turns are this turn's.
-    const fields = describeChangedSettings(state.nextTurnSettings);
-    state.settingsChange = { ...state.settingsChange, ...state.nextTurnSettings };
+  if (state.nextTurnSettings || state.settingsChange || state.modelReroute) {
+    // A turn update can succeed even when the thread update fails. Only the latter persists.
+    const fields = state.nextTurnSettings ? describeChangedSettings(state.nextTurnSettings) : null;
+    state.threadSettings = { ...state.threadSettings, ...fields?.job };
+    state.settingsChange = null;
+    state.modelReroute = null;
     state.nextTurnSettings = null;
-    emitProgress(state.onProgress, `This turn runs with the settings changed earlier: ${fields.summary}.`, null, fields.job);
+    emitProgress(state.onProgress, fields
+      ? `This turn runs with the settings changed earlier: ${fields.summary}.`
+      : "This turn uses the thread's settings again.", null, { resetTurnSettings: true, ...state.threadSettings });
   }
 }
 
@@ -736,17 +765,12 @@ function describeAutoReviewAction(action) {
 function recordAutoReview(state, params) {
   const review = params?.review ?? {};
   const status = review.status ?? "unknown";
-  // A warning names no decision. One that arrived since the last decision can explain a request
-  // the reviewer turned down without a reason of its own; an approval has none to borrow, and a
-  // warning seen before an earlier decision belongs to that one.
-  const freshWarnings = state.guardianMessages.slice(state.guardianMessagesUsed);
-  state.guardianMessagesUsed = state.guardianMessages.length;
   const ownRationale = typeof review.rationale === "string" && review.rationale.trim() ? review.rationale : null;
   const decision = {
     status,
     riskLevel: review.riskLevel ?? null,
     action: describeAutoReviewAction(params?.action),
-    rationale: ownRationale ?? (status === "approved" ? null : freshWarnings.at(-1) ?? null)
+    rationale: ownRationale
   };
   state.autoReviews.push(decision);
   emitLogEvent(state.onProgress, {
@@ -830,10 +854,10 @@ function completeTurn(state, turn = null, options = {}) {
     if (!state.turnId) {
       state.turnId = turn.id;
     }
-  } else if (!state.finalTurn) {
-    state.finalTurn = {
-      id: state.turnId ?? "inferred-turn",
-      status: "completed"
+  } else {
+    // Keep the answer for the user, without telling the broker that this run ended normally.
+    state.error ??= {
+      message: `Could not confirm the outcome of turn ${state.turnId ?? "(unknown)"} on thread ${state.threadId}. Check its status before starting another run.`
     };
   }
 
@@ -848,6 +872,8 @@ function completeTurn(state, turn = null, options = {}) {
 // once its final answer has arrived and Codex confirms the turn is no longer running.
 const INFERRED_COMPLETION_DELAY_MS = 250;
 const INFERRED_COMPLETION_RECHECK_MAX_MS = 5000;
+const MAX_UNCONFIRMED_LOOKUPS = 3;
+const TERMINAL_TURN_STATUSES = new Set(["completed", "failed", "interrupted"]);
 
 function inferredCompletionBlocked(state) {
   if (state.goalMode || state.completed || state.finalTurn || !state.finalAnswerSeen) {
@@ -882,32 +908,43 @@ async function confirmInferredCompletion(state, lastDelayMs) {
   if (inferredCompletionBlocked(state)) {
     return;
   }
+  const turnId = state.turnId;
   let latest;
   try {
-    latest = state.readLatestTurn ? await state.readLatestTurn() : undefined;
+    latest = await state.readLatestTurn();
   } catch {
-    // A Codex that cannot say (an older one): as before, the final answer ends the turn.
-    latest = undefined;
+    // Leave the stream open for turn/completed and try the lookup again.
   }
   // The turn's end, a later message or a follow-up may have arrived while Codex answered.
-  if (inferredCompletionBlocked(state) || state.completionTimer) {
+  if (turnId !== state.turnId || inferredCompletionBlocked(state) || state.completionTimer) {
     return;
   }
-  const sameTurn = Boolean(latest) && (!state.turnId || latest.id === state.turnId);
-  if (sameTurn && latest.status === "inProgress") {
+  if (!turnId || latest?.id !== turnId || !TERMINAL_TURN_STATUSES.has(latest.status)) {
+    if (turnId && latest?.id === turnId && latest.status === "inProgress") {
+      state.unconfirmedLookups = 0;
+    } else if (++state.unconfirmedLookups >= MAX_UNCONFIRMED_LOOKUPS) {
+      completeTurn(state, null);
+      return;
+    }
     scheduleInferredCompletion(state, Math.min(INFERRED_COMPLETION_RECHECK_MAX_MS, Math.max(1000, lastDelayMs * 2)));
     return;
   }
-  if (sameTurn && latest.error && !state.error) {
+  if (latest.error && !state.error) {
     state.error = latest.error;
   }
-  completeTurn(state, sameTurn ? { id: latest.id, status: latest.status, error: latest.error ?? null } : null, { inferred: true });
+  completeTurn(state, { id: latest.id, status: latest.status, error: latest.error ?? null }, { inferred: true });
 }
 
 function belongsToTurn(state, message) {
   const messageThreadId = extractThreadId(message);
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
+  }
+  // Goal and follow-up runs take a new turn/started, but a delayed or repeated completion
+  // must never finish a different turn or the gap between turns.
+  if (messageThreadId === state.threadId && message.method === "turn/completed") {
+    return !state.awaitingFollowUp && (!state.goalMode || state.goalTurnActive)
+      && (!state.turnId || extractTurnId(message) === state.turnId);
   }
   // A goal run is every turn Codex starts on the thread until the goal stops; a run with a queued
   // follow-up also takes the turn Codex starts for it.
@@ -979,6 +1016,7 @@ function recordItem(state, item, lifecycle, threadId = null) {
       if (!threadId || threadId === state.threadId) {
         state.lastAgentMessage = item.text;
         state.lastAgentMessageId = item.id ?? null;
+        state.lastMessageIsPartial = lifecycle === "completed" && item.phase === "partial_answer";
         if (lifecycle === "completed" && item.phase === "partial_answer") {
           const part = state.partialAnswers.find((entry) => entry.id === (item.id ?? null) && entry.id !== null);
           if (part) {
@@ -1120,6 +1158,8 @@ function applyTurnNotification(state, message) {
         startGoalTurn(state, message.params.turn?.id ?? null);
       } else if (state.awaitingFollowUp && (message.params.threadId ?? null) === state.threadId) {
         startFollowUpTurn(state, message.params.turn?.id ?? null);
+      } else if (message.params.threadId === state.threadId) {
+        state.turnId ??= message.params.turn?.id ?? null;
       }
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.add(message.params.threadId);
@@ -1140,7 +1180,7 @@ function applyTurnNotification(state, message) {
       recordItem(state, message.params.item, "started", message.params.threadId ?? null);
       {
         const update = describeStartedItem(state, message.params.item);
-        emitProgress(state.onProgress, update?.message, update?.phase ?? null);
+        emitProgress(state.onProgress, update?.message, update?.phase ?? null, itemProgressFields(message.params.item));
       }
       break;
     case "item/completed":
@@ -1150,7 +1190,7 @@ function applyTurnNotification(state, message) {
       }
       {
         const update = describeCompletedItem(state, message.params.item);
-        emitProgress(state.onProgress, update?.message, update?.phase ?? null);
+        emitProgress(state.onProgress, update?.message, update?.phase ?? null, itemProgressFields(message.params.item));
       }
       break;
     case "thread/tokenUsage/updated":
@@ -1191,8 +1231,7 @@ function applyTurnNotification(state, message) {
       break;
     case "guardianWarning":
       if (message.params?.message) {
-        state.guardianMessages.push(message.params.message);
-        // Kept in the log as its own entry, whichever decision it turns out to explain.
+        // No review id connects this warning to a decision. It can arrive before or after one.
         emitLogEvent(state.onProgress, {
           message: `Auto-review warning: ${shorten(message.params.message, 96)}`,
           stderrMessage: null,
@@ -1282,10 +1321,7 @@ function applyTurnNotification(state, message) {
 
 async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
-  state.readLatestTurn = async () => {
-    const response = await client.request("thread/turns/list", { threadId: state.threadId, limit: 1, sortDirection: "desc" });
-    return response?.data?.[0] ?? null;
-  };
+  state.readLatestTurn = () => readLatestTurn(client, state.threadId);
   const previousHandler = client.notificationHandler;
   let startResponded = false;
   // The completion may fail before anything awaits it (the start request failing first).
@@ -1298,6 +1334,19 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     }
   });
 
+  // Codex says what a subagent is called only as it starts the subagent's thread, or renames
+  // it: those two are taken whichever thread they are about, and the rest only when it belongs
+  // to this run. What Codex says before the start request has settled goes the same way once
+  // it has. Gone through as the run's own alone, that lost the name of a subagent that was
+  // named by then, and the run told of that subagent by its thread id.
+  const takeNotification = (message) => {
+    if (message.method === "thread/started" || message.method === "thread/name/updated" || belongsToTurn(state, message)) {
+      applyTurnNotification(state, message);
+    } else if (previousHandler) {
+      previousHandler(message);
+    }
+  };
+
   client.setNotificationHandler((message) => {
     // A turn/start response may omit turn.id. Buffer only until the start
     // request settles, not until a turn ID happens to become available.
@@ -1305,37 +1354,18 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       state.bufferedNotifications.push(message);
       return;
     }
-
-    if (message.method === "thread/started" || message.method === "thread/name/updated") {
-      applyTurnNotification(state, message);
-      return;
-    }
-
-    if (!belongsToTurn(state, message)) {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-        return;
-    }
-
-    applyTurnNotification(state, message);
+    takeNotification(message);
   });
 
   try {
-    const response = await startRequest();
+    const response = await startRequest(state);
     options.onResponse?.(response, state);
     state.turnId = response.turn?.id ?? null;
     if (state.turnId) {
       state.threadTurnIds.set(state.threadId, state.turnId);
     }
     for (const message of state.bufferedNotifications) {
-      if (belongsToTurn(state, message)) {
-        applyTurnNotification(state, message);
-      } else {
-        if (previousHandler) {
-          previousHandler(message);
-        }
-      }
+      takeNotification(message);
     }
     state.bufferedNotifications.length = 0;
     startResponded = true;
@@ -1358,6 +1388,23 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 }
 
 /**
+ * Tells the runtime that the run on this connection came to its end (RUN_SETTLED_NOTIFICATION):
+ * the last thing such a run says, and never said by one that was stopped or that failed on its
+ * way. Only a run that started a turn has anything to say, and only a runtime of the plugin's
+ * is told: Codex itself does not know the notification.
+ */
+function leaveInGoodOrder(client, result) {
+  if (client.transport !== "broker" || !client.turnAccepted || result?.turn === null) {
+    return;
+  }
+  try {
+    client.notify(RUN_SETTLED_NOTIFICATION, {});
+  } catch {
+    // The runtime is gone: nobody is left to tell.
+  }
+}
+
+/**
  * Runs `fn` with a client of the repository's shared runtime, or of a Codex of its own when the
  * shared one cannot be reached or is taken by another client's turn. `fn` runs again from its
  * start in that case, so it only happens before Codex has accepted a turn from it: after that the
@@ -1371,13 +1418,14 @@ async function withAppServer(cwd, fn, options = {}) {
   try {
     client = await CodexAppServerClient.connect(cwd);
     const result = await fn(client);
+    leaveInGoodOrder(client, result);
     await client.close();
     return result;
   } catch (error) {
-    const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
+    const brokerRequested = client?.transport === "broker" || error?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
     busy = client?.transport === "broker" && isBrokerBusyError(error);
     const shouldRetryDirect =
-      !client?.turnAccepted &&
+      !client?.turnAccepted && !error?.turnAccepted &&
       (busy || (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED" || error?.code === "ETIMEDOUT")));
 
     if (client) {
@@ -1397,7 +1445,9 @@ async function withAppServer(cwd, fn, options = {}) {
       ownedClient = await CodexAppServerClient.connect(cwd, { brokerEndpoint: owned.endpoint }).catch(() => null);
       if (ownedClient) {
         ownedClient.ownedRuntime = true;
-        return await fn(ownedClient);
+        const result = await fn(ownedClient);
+        leaveInGoodOrder(ownedClient, result);
+        return result;
       }
     } finally {
       await ownedClient?.close().catch(() => {});
@@ -1459,11 +1509,27 @@ function findEarlierImport(sourcePath) {
     return null;
   }
   const ledger = readJsonFile(ledgerPath);
-  const canonicalSource = fs.realpathSync(sourcePath);
+  // The native call expands Windows 8.3 names the same way as the importer's canonical path.
+  const canonicalSource = fs.realpathSync.native(sourcePath);
   const wanted = comparableSourcePath(canonicalSource);
-  const records = (Array.isArray(ledger?.records) ? ledger.records : []).filter(
-    (record) => typeof record?.imported_thread_id === "string" && comparableSourcePath(record?.source_path) === wanted
-  );
+  const records = (Array.isArray(ledger?.records) ? ledger.records : []).filter((record) => {
+    if (typeof record?.imported_thread_id !== "string" || typeof record.source_path !== "string") {
+      return false;
+    }
+    const recorded = comparableSourcePath(record.source_path);
+    if (recorded === wanted) {
+      return true;
+    }
+    // Older records can use a short path or another name for the same parent directory.
+    if (path.basename(recorded) !== path.basename(wanted)) {
+      return false;
+    }
+    try {
+      return comparableSourcePath(fs.realpathSync.native(record.source_path)) === wanted;
+    } catch {
+      return false;
+    }
+  });
   if (records.length === 0) {
     return null;
   }
@@ -1605,8 +1671,7 @@ async function resumeThread(client, threadId, cwd, options = {}) {
 async function forkThread(client, threadId, cwd, options = {}) {
   const response = await client.request("thread/fork", {
     ...buildResumeParams(threadId, cwd, options),
-    ephemeral: false,
-    excludeTurns: true
+    ephemeral: false
   });
   if (options.threadName) {
     try {
@@ -1816,7 +1881,8 @@ export function checkModelRequest(catalog, { model = null, effort = null, fallba
       );
     }
   }
-  const target = findCatalogModel(catalog, model || fallbackModel) ?? (model ? null : catalog.models.find((entry) => entry.isDefault) ?? null);
+  const requested = model || fallbackModel;
+  const target = requested ? findCatalogModel(catalog, requested) : catalog.models.find((entry) => entry.isDefault) ?? null;
   if (effort && target && target.efforts.length > 0 && !target.efforts.includes(effort)) {
     throw new Error(
       `${target.model} does not take the "${effort}" reasoning effort. It takes: ${target.efforts.join(", ")}.`
@@ -2074,11 +2140,17 @@ async function listAllPages(client, method, params, request = (name, body) => cl
   let cursor = null;
   for (let page = 0; page < 10; page += 1) {
     const response = await request(method, { ...params, ...(cursor ? { cursor } : {}) });
-    items.push(...(response?.data ?? []));
+    if (!Array.isArray(response?.data)) {
+      throw new Error(`Codex returned an invalid list for ${method}.`);
+    }
+    items.push(...response.data);
     cursor = response?.nextCursor ?? null;
     if (!cursor) {
       break;
     }
+  }
+  if (cursor) {
+    throw Object.assign(new Error(`Codex returned an incomplete list for ${method} after 10 pages.`), { code: "INCOMPLETE_LIST" });
   }
   return items;
 }
@@ -2152,18 +2224,22 @@ async function readMcpServersFromClient(client, cwd) {
   try {
     const servers = await Promise.race([listAllPages(client, "mcpServerStatus/list", { detail: "toolsAndAuthOnly" }), timeout]);
     const disabled = new Set();
-    const projectOnly = [];
+    const projectServers = new Map();
     try {
       const configResponse = await client.request("config/read", { includeLayers: false, cwd });
       const listed = new Set(servers.map((server) => server.name));
-      for (const [name, entry] of Object.entries(configResponse?.config?.mcp_servers ?? {})) {
+      const entries = Object.entries(configResponse?.config?.mcp_servers ?? {});
+      // The threadless status list describes the user configuration. A project may reuse a
+      // server name for a different command, credentials or enabled flag.
+      const userConfig = entries.some(([name]) => listed.has(name))
+        ? await client.request("config/read", { includeLayers: false }).catch(() => null)
+        : null;
+      for (const [name, entry] of entries) {
         if (entry && entry.enabled === false) {
           disabled.add(name);
         }
-        // Without a thread Codex answers from the user's own config, so a server that only the
-        // folder's `.codex/config.toml` adds is missing from its list although runs here get it.
-        if (!listed.has(name)) {
-          projectOnly.push(describeProjectMcpServer(name, entry));
+        if (!listed.has(name) || !isDeepStrictEqual(entry, userConfig?.config?.mcp_servers?.[name])) {
+          projectServers.set(name, describeProjectMcpServer(name, entry));
         }
       }
     } catch {
@@ -2171,7 +2247,10 @@ async function readMcpServersFromClient(client, cwd) {
     }
     return {
       available: true,
-      servers: [...servers.map((server) => describeMcpServer(server, disabled)), ...projectOnly].sort((a, b) => a.name.localeCompare(b.name))
+      servers: [
+        ...servers.filter((server) => !projectServers.has(server.name)).map((server) => describeMcpServer(server, disabled)),
+        ...projectServers.values()
+      ].sort((a, b) => a.name.localeCompare(b.name))
     };
   } catch (error) {
     return { available: false, detail: readableCodexErrorMessage(error), servers: [] };
@@ -2502,10 +2581,17 @@ function hasJobRuntime(cwd, endpoint) {
   return Boolean(endpoint || process.env[BROKER_ENDPOINT_ENV] || loadBrokerSession(cwd)?.endpoint);
 }
 
+async function readLatestTurn(client, threadId) {
+  const response = await requestWithin(client, "thread/turns/list", { threadId, limit: 1, sortDirection: "desc" }, 5000);
+  if (!Array.isArray(response?.data)) {
+    throw new Error(`Codex did not return a turn list for thread ${threadId}.`);
+  }
+  return response.data[0] ?? null;
+}
+
 async function readRunningTurnId(client, threadId) {
   try {
-    const response = await client.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
-    const turn = response?.data?.[0] ?? null;
+    const turn = await readLatestTurn(client, threadId);
     return turn?.id && turn.status === "inProgress" ? turn.id : null;
   } catch {
     return null;
@@ -2532,28 +2618,74 @@ async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKE
   }
 }
 
-/**
- * Takes every message still queued on a thread off its queue and returns their texts. A queued
- * message belongs to the job that was running when it was queued: Codex keeps the queue when a
- * turn is interrupted, and starts what is left as turns of its own the next time the thread is
- * resumed, where no job follows them. Best effort; it never throws.
- */
-async function dropQueuedFollowUps(client, threadId, retry = undefined) {
+// The same thread can be reached by an older job id, another workspace or a dedicated runtime.
+// Hold the run lock across the whole run. The separate queue lock is short-lived so the running
+// job can still be steered. Never hold the workspace state lock while awaiting a Codex request.
+function claimThreadLock(threadId, scope) {
+  const dir = path.join(resolveStateRoot(), "thread-locks");
+  fs.mkdirSync(dir, { recursive: true });
+  const key = crypto.createHash("sha256").update(threadId).digest("hex");
+  const release = tryAcquireLock(path.join(dir, `${key}.${scope}.lock`));
+  if (!release) {
+    throw new Error(scope === "run"
+      ? `Another job is already using thread ${threadId}. Wait for it to finish or use --fork.`
+      : `Another command is changing the queue on thread ${threadId}. Check the queue and try again.`);
+  }
+  return release;
+}
+
+// Cancellation and session teardown make a best effort. Before resuming, an unchecked queue
+// could launch an unrelated turn, so require an idle thread and verify every removal.
+async function dropQueuedFollowUps(client, threadId, { beforeResume = false, timeoutMs = BROKER_BUSY_RETRY_MS } = {}) {
   if (!threadId) {
     return [];
   }
   const dropped = [];
+  let releaseQueue;
   try {
+    // A resume already holds this lock until Codex has loaded the thread.
+    if (!beforeResume) {
+      releaseQueue = claimThreadLock(threadId, "queue");
+    }
     // The job's own worker can hold the shared runtime for a moment as its turn ends.
-    const whenFree = (method, params) => requestWhenBrokerFree(client, method, params, retry);
-    for (const submission of await listAllPages(client, "thread/queue/list", { threadId }, whenFree)) {
-      const response = await whenFree("thread/queue/delete", { threadId, queuedSubmissionId: submission.id });
-      if (response?.deleted) {
-        dropped.push(queuedSubmissionText(submission));
+    const whenFree = (method, params) => requestWhenBrokerFree(client, method, params, { timeoutMs });
+    const list = () => listAllPages(client, "thread/queue/list", { threadId }, whenFree);
+    const queued = await list();
+    if (beforeResume && queued.length) {
+      const latest = await readLatestTurn(client, threadId);
+      if (latest && !TERMINAL_TURN_STATUSES.has(latest.status)) {
+        throw new Error("the previous turn may still be running");
       }
     }
-  } catch {
-    // An older Codex without queues, or a runtime that is gone: nothing is queued there.
+    const failures = [];
+    for (const submission of queued) {
+      try {
+        const response = await whenFree("thread/queue/delete", { threadId, queuedSubmissionId: submission.id });
+        if (response?.deleted) {
+          dropped.push(queuedSubmissionText(submission));
+        } else {
+          failures.push(`${submission.id} was not removed`);
+        }
+      } catch (error) {
+        failures.push(`${submission.id}: ${readableCodexErrorMessage(error)}`);
+      }
+    }
+    if (beforeResume && queued.length) {
+      const remaining = await list();
+      if (remaining.length) {
+        failures.push(`still queued: ${remaining.map((item) => item.id).join(", ")}`);
+      }
+      if (failures.length) {
+        throw new Error(failures.join(". "));
+      }
+    }
+  } catch (error) {
+    if (beforeResume) {
+      const removed = dropped.length ? ` Removed ${describeDroppedFollowUps(dropped)}.` : "";
+      throw new Error(`Cannot resume thread ${threadId}. Could not clear its queue: ${readableCodexErrorMessage(error)}.${removed}`, { cause: error });
+    }
+  } finally {
+    releaseQueue?.();
   }
   return dropped;
 }
@@ -2690,7 +2822,9 @@ export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint 
   }
 
   let client = null;
+  let release;
   try {
+    release = claimThreadLock(threadId, "queue");
     client = await connectToJobRuntime(cwd, endpoint);
     const response = await client.request("thread/queue/add", {
       threadId,
@@ -2708,6 +2842,7 @@ export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint 
     }
     return { sent: false, detail: readableCodexErrorMessage(error) };
   } finally {
+    release?.();
     await client?.close().catch(() => {});
   }
 }
@@ -2742,7 +2877,11 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
   }
 
   let client = null;
+  let release;
   try {
+    if (drop !== null || edit !== null || sendNow !== null) {
+      release = claimThreadLock(threadId, "queue");
+    }
     client = await connectToJobRuntime(cwd, endpoint);
     const inputs = new Map();
     const list = async () =>
@@ -2851,6 +2990,7 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
     }
     return { ok: false, detail: readableCodexErrorMessage(error) };
   } finally {
+    release?.();
     await client?.close().catch(() => {});
   }
 }
@@ -3298,7 +3438,10 @@ async function listBackgroundTerminals(client, threadIds, retry = undefined) {
     let cursor = null;
     for (let page = 0; page < 5; page += 1) {
       const response = await requestWhenBrokerFree(client, "thread/backgroundTerminals/list", { threadId, ...(cursor ? { cursor } : {}) }, retry);
-      const entries = (response?.data ?? []).map(describeBackgroundTerminal);
+      if (!Array.isArray(response?.data)) {
+        throw new Error(`Codex did not return the list of background commands for thread ${threadId}.`);
+      }
+      const entries = response.data.map(describeBackgroundTerminal);
       if (entries.length > 0) {
         found.push({ threadId, entries });
       }
@@ -3359,7 +3502,11 @@ async function resolvePermissionProfile(client, cwd, requested) {
   let profiles;
   try {
     profiles = await listPermissionProfiles(client, cwd);
-  } catch {
+  } catch (error) {
+    // A later page may contain a user profile with the name of a built-in alias.
+    if (error?.code === "INCOMPLETE_LIST") {
+      throw error;
+    }
     return name;
   }
   const match = profiles.find((profile) => profile.id === name) ?? profiles.find((profile) => profile.id === `:${name}`);
@@ -3373,37 +3520,6 @@ async function resolvePermissionProfile(client, cwd, requested) {
   return match.id;
 }
 
-const SANDBOX_MODE_TYPES = { "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" };
-const BUILTIN_PROFILE_SANDBOX_TYPES = { ":read-only": "readOnly", ":workspace": "workspaceWrite", ":danger-full-access": "dangerFullAccess" };
-
-/**
- * How the permissions a thread response reports differ from the ones the request asked for:
- * `{ access, approval }`, each a description or null. Codex does not always say (an older one
- * reports no profile, and a profile of the user's own has no sandbox type to compare): what it
- * does not say counts as matching.
- */
-function describePermissionMismatch(response, { sandbox = null, permissions = null, approvalPolicy = "never" } = {}) {
-  const actualType = typeof response?.sandbox?.type === "string" ? response.sandbox.type : null;
-  const actualProfile = typeof response?.activePermissionProfile?.id === "string" ? response.activePermissionProfile.id : null;
-  const actual = actualProfile ? `the ${actualProfile} permission profile` : `a ${actualType} sandbox`;
-  let access = null;
-  if (permissions) {
-    const expectedType = BUILTIN_PROFILE_SANDBOX_TYPES[permissions] ?? null;
-    if (actualProfile ? actualProfile !== permissions : Boolean(expectedType && actualType && actualType !== expectedType)) {
-      access = `${actual} instead of the ${permissions} profile`;
-    }
-  } else {
-    const mode = sandbox ?? "read-only";
-    const expectedType = SANDBOX_MODE_TYPES[mode] ?? null;
-    if (expectedType && actualType && actualType !== expectedType) {
-      access = `${actual} instead of the ${mode} sandbox`;
-    }
-  }
-  const actualPolicy = typeof response?.approvalPolicy === "string" ? response.approvalPolicy : null;
-  const approval = actualPolicy && actualPolicy !== approvalPolicy ? `the ${actualPolicy} approval policy instead of ${approvalPolicy}` : null;
-  return { access, approval };
-}
-
 /**
  * Resumes a thread and makes sure it runs with the permissions the run asked for. Codex applies a
  * resume's sandbox, profile and approval policy only to a thread it loads anew: one it still has
@@ -3413,19 +3529,14 @@ function describePermissionMismatch(response, { sandbox = null, permissions = nu
  * thread open, or a turn is running on it), the run stops before it starts a turn, rather than
  * working with other permissions than it reports.
  */
-async function resumeThreadWithPermissions(client, threadId, cwd, resumeOptions, warn) {
-  const requested = {
-    sandbox: resumeOptions.sandbox ?? null,
-    permissions: resumeOptions.permissions ?? null,
-    approvalPolicy: resumeOptions.approvalPolicy ?? "never"
-  };
+async function resumeThreadWithPermissions(client, threadId, cwd, resumeOptions) {
   let response = await resumeThread(client, threadId, cwd, resumeOptions);
-  let mismatch = describePermissionMismatch(response, requested);
+  let mismatch = describePermissionMismatch(response, resumeOptions);
   if (!mismatch.access && !mismatch.approval) {
     return response;
   }
   // Letting go of a thread whose turn is running would cut that turn off from whoever follows it.
-  const turnRunning = Boolean(await readRunningTurnId(client, threadId));
+  const turnRunning = (await readLatestTurn(client, threadId))?.status === "inProgress";
   if (!turnRunning) {
     const released = await client.request("thread/unsubscribe", { threadId }).then(
       () => true,
@@ -3433,19 +3544,17 @@ async function resumeThreadWithPermissions(client, threadId, cwd, resumeOptions,
     );
     if (released) {
       response = await resumeThread(client, threadId, cwd, resumeOptions);
-      mismatch = describePermissionMismatch(response, requested);
+      mismatch = describePermissionMismatch(response, resumeOptions);
     }
   }
-  if (mismatch.access) {
+  const reason = [mismatch.access, mismatch.approval].filter(Boolean).join(" and ");
+  if (reason) {
     const why = turnRunning
       ? "a turn is still running on the thread, and Codex changes a thread's permissions only once it is idle. Nothing was started. Wait for that turn or cancel it"
       : "the thread is still open with the permissions it was started with, most likely because another Codex client has it open. Nothing was started. Close that client";
     throw new Error(
-      `Codex kept thread ${threadId} on ${mismatch.access}: ${why}, or continue in a copy that takes the new permissions with --fork.`
+      `Codex kept thread ${threadId} on ${reason}: ${why}, or continue in a copy that takes the new permissions with --fork.`
     );
-  }
-  if (mismatch.approval) {
-    warn(`Codex kept thread ${threadId} on ${mismatch.approval}; the thread is still open elsewhere with the settings it was started with.`);
   }
   return response;
 }
@@ -3461,6 +3570,39 @@ export function checkGoalObjective(objective) {
       `A goal's objective can be at most 4,000 characters, and this one has ${length.toLocaleString("en-US")}. Shorten it, or put the details in a file the objective names.`
     );
   }
+}
+
+// A successful interrupt request acknowledges the request only. A goal can also be rejected
+// after its first turn has already ended. Never interrupt another turn found by a later lookup.
+async function stopRejectedGoalTurn(client, state, started, jobId) {
+  const threadId = state.threadId;
+  const observedTurn = (method, id = null) => state.bufferedNotifications.find((event) =>
+    event.method === method && event.params?.threadId === threadId && (!id || event.params.turn?.id === id)
+  )?.params.turn;
+  const turnId = started?.id ?? observedTurn("turn/started")?.id;
+  const target = `${jobId ? `Job ${jobId}, ` : ""}thread ${threadId}, turn ${turnId ?? "(unknown)"}`;
+  if (!turnId) {
+    return `${target}. Could not identify the turn to interrupt. Check the thread before retrying.`;
+  }
+  const ended = observedTurn("turn/completed", turnId) ?? started;
+  if (TERMINAL_TURN_STATUSES.has(ended?.status)) {
+    return `${target} already ended (${ended.status}). Check its result before retrying.`;
+  }
+  let interrupt = "Interrupt requested.";
+  try {
+    await requestWithin(client, "turn/interrupt", { threadId, turnId }, 5000);
+  } catch (error) {
+    interrupt = `Interrupt request failed (${readableCodexErrorMessage(error)}).`;
+  }
+  const latest = observedTurn("turn/completed", turnId) ?? await readLatestTurn(client, threadId).catch(() => null);
+  if (latest?.id === turnId && latest.status === "interrupted") {
+    return `${target} was stopped. Run the task without --goal, or fix what the message names.`;
+  }
+  if (latest?.id === turnId && TERMINAL_TURN_STATUSES.has(latest.status)) {
+    return `${target} ended (${latest.status}). Check its result before retrying.`;
+  }
+  const status = latest?.id === turnId && latest.status === "inProgress" ? "still running" : "status unknown";
+  return `${target} (${status}). ${interrupt} Could not confirm that the turn stopped. Check the thread before retrying.`;
 }
 
 /**
@@ -3493,7 +3635,8 @@ export async function runAppServerTurn(cwd, options = {}) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
   }
 
-  return withAppServer(cwd, async (client) => {
+  let releaseRun = options.resumeThreadId ? claimThreadLock(options.resumeThreadId, "run") : null;
+  const run = async (client) => {
     if (client.ownedRuntime) {
       // Recorded with the job, so /codex:ask, /codex:steer and /codex:cancel reach its turn here.
       emitProgress(options.onProgress, "The shared Codex runtime is busy with another job; this one runs in a runtime of its own.", null, {
@@ -3541,29 +3684,52 @@ export async function runAppServerTurn(cwd, options = {}) {
         threadName: options.threadName ?? null
       });
     } else if (options.resumeThreadId) {
+      // Codex can only stop all commands on a thread together. Check the owner while holding
+      // the run lock, before resuming, clearing queued input or inheriting those commands.
+      const heldElsewhere = new Set();
+      for (const job of listRuntimeJobs(cwd)) {
+        if ((job.sessionId ?? null) === (options.sessionId ?? null)) {
+          continue;
+        }
+        for (const held of job.keptProcessThreads ?? []) {
+          if (job.threadId === options.resumeThreadId || held === options.resumeThreadId) {
+            heldElsewhere.add(held);
+          }
+        }
+      }
+      if (heldElsewhere.size) {
+        const kept = client.transport === "broker" && !client.ownedRuntime
+          ? await listBackgroundTerminals(client, heldElsewhere).catch(() => null)
+          : null;
+        if (!kept || kept.length > 0) {
+          const reason = kept ? "has running commands" : "may still have running commands";
+          throw new Error(`Another session ${reason} on this thread. Use --fork to work in a copy, or resume after those commands stop.`);
+        }
+        for (const id of heldElsewhere) {
+          releaseKeptThread(cwd, id);
+        }
+      }
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
       // Codex starts what is queued on a thread as it loads the thread: turns this run did not
       // ask for, running alongside the one it is about to start.
-      const leftover = await dropQueuedFollowUps(client, options.resumeThreadId);
-      if (leftover.length > 0) {
-        warn(
-          `Removed ${describeDroppedFollowUps(leftover)} that an earlier job left on this thread: Codex would have started ${leftover.length === 1 ? "it" : "them"} on its own as the thread was resumed. Send ${leftover.length === 1 ? "it" : "them"} again if still wanted.`
-        );
-      }
-      threadResponse = await resumeThreadWithPermissions(
-        client,
-        options.resumeThreadId,
-        cwd,
-        {
+      const releaseQueue = claimThreadLock(options.resumeThreadId, "queue");
+      try {
+        const leftover = await dropQueuedFollowUps(client, options.resumeThreadId, { beforeResume: true });
+        if (leftover.length > 0) {
+          warn(
+            `Removed ${describeDroppedFollowUps(leftover)} that an earlier job left on this thread: Codex would have started ${leftover.length === 1 ? "it" : "them"} on its own as the thread was resumed. Send ${leftover.length === 1 ? "it" : "them"} again if still wanted.`
+          );
+        }
+        threadResponse = await resumeThreadWithPermissions(client, options.resumeThreadId, cwd, {
           model: options.model,
           sandbox: options.sandbox,
           permissions,
           ...approvalOptions,
-          config,
-          ephemeral: false
-        },
-        warn
-      );
+          config
+        });
+      } finally {
+        releaseQueue();
+      }
     } else {
       emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
       threadResponse = await startThread(client, cwd, {
@@ -3577,6 +3743,14 @@ export async function runAppServerTurn(cwd, options = {}) {
       });
     }
     const threadId = threadResponse.thread.id;
+    if (options.resumeThreadId && threadId !== options.resumeThreadId) {
+      throw new Error(`Codex resumed thread ${threadId} instead of ${options.resumeThreadId}. Nothing was started.`);
+    }
+    if (!options.resumeThreadId) {
+      // A busy broker can force a second attempt with a newly created thread.
+      releaseRun?.();
+      releaseRun = claimThreadLock(threadId, "run");
+    }
     if (checkAfterThread) {
       modelCheck = checkModelRequestInCatalog(catalog, { ...modelRequest, fallbackModel: threadResponse.model || null });
       for (const warning of modelCheck.warnings) {
@@ -3617,7 +3791,7 @@ export async function runAppServerTurn(cwd, options = {}) {
     const turnState = await captureTurn(
       client,
       threadId,
-      async () => {
+      async (state) => {
         // The first turn carries the run's overrides (model, effort, sandbox), which later turns
         // keep. A goal set while that turn runs takes it over, and Codex keeps starting turns
         // until it marks the goal complete or blocked, or the token budget runs out.
@@ -3647,12 +3821,9 @@ export async function runAppServerTurn(cwd, options = {}) {
           } catch (error) {
             // The turn has started without its goal: left alone it would run as a plain task
             // nobody follows, since this run ends here.
-            const startedTurnId = response.turn?.id ?? (await readRunningTurnId(client, threadId));
-            if (startedTurnId) {
-              await client.request("turn/interrupt", { threadId, turnId: startedTurnId }).catch(() => {});
-            }
+            const outcome = await stopRejectedGoalTurn(client, state, response.turn, options.jobId);
             throw new Error(
-              `Codex did not accept the goal (${readableCodexErrorMessage(error)}), so the turn started for it was stopped. Run the task without --goal, or fix what the message names.`,
+              `Codex did not accept the goal (${readableCodexErrorMessage(error)}). ${outcome}`,
               { cause: error }
             );
           }
@@ -3669,6 +3840,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       {
         onProgress: options.onProgress,
         goalMode: Boolean(goal),
+        threadSettings: { model, effort, speed },
         // The first turn can end before Codex's notice that the goal is active is read (a short
         // turn, or a goal Codex took a moment to accept): what happened meanwhile is read only
         // after this, so that turn's end is seen as the goal's first turn, not as the run's end.
@@ -3691,13 +3863,13 @@ export async function runAppServerTurn(cwd, options = {}) {
     }
     // A message still queued when the run ends (its turn was interrupted, or Codex never started
     // it) would start as a turn of its own the next time the thread is resumed.
-    const droppedFollowUps = await dropQueuedFollowUps(client, threadId, { timeoutMs: 1000 });
+    const droppedFollowUps = turnState.finalTurn ? await dropQueuedFollowUps(client, threadId, { timeoutMs: 1000 }) : [];
     if (droppedFollowUps.length > 0) {
       emitProgress(options.onProgress, `Removed ${describeDroppedFollowUps(droppedFollowUps)} that Codex had not started when the run ended.`);
     }
-    const settled = await settleBackgroundTerminals(client, [...turnState.threadIds], {
-      keep: Boolean(options.keepProcesses)
-    });
+    const settled = turnState.finalTurn
+      ? await settleBackgroundTerminals(client, [...turnState.threadIds], { keep: Boolean(options.keepProcesses) })
+      : null;
     const backgroundProcesses = settled ? { stopped: settled.stopped, running: settled.running } : null;
     if (backgroundProcesses?.stopped.length) {
       emitProgress(
@@ -3711,7 +3883,10 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadId,
       turnId: turnState.turnId,
       // Settings changed by /codex:steer while the job ran are the ones it ends with.
-      ...applySettingsChange({ model: turnState.modelReroute?.toModel ?? model, effort, speed }, turnState.settingsChange),
+      ...applySettingsChange({
+        ...turnState.threadSettings,
+        model: turnState.modelReroute?.toModel ?? turnState.threadSettings.model
+      }, turnState.settingsChange),
       tokenUsage: summarizeTokenUsage(turnState),
       // The settings /codex:steer left for the thread's next turns, when this run's last turn kept its own.
       nextTurnSettings: turnState.nextTurnSettings ? describeChangedSettings(turnState.nextTurnSettings).job : null,
@@ -3744,7 +3919,12 @@ export async function runAppServerTurn(cwd, options = {}) {
       turnDiff: joinTurnDiffs(turnState.turnDiffs),
       commandExecutions: turnState.commandExecutions
     };
-  }, { ownRuntimeWhenBusy: true });
+  };
+  try {
+    return await withAppServer(cwd, run, { ownRuntimeWhenBusy: true });
+  } finally {
+    releaseRun?.();
+  }
 }
 
 /**
@@ -3767,7 +3947,29 @@ export async function deleteCodexThreads(cwd, threadIds) {
 }
 
 async function requestForEachThread(cwd, threadIds, method) {
-  const unique = [...new Set((threadIds ?? []).filter(Boolean))];
+  // A resume can start after clear chose its candidates. Use the same lock until the
+  // archive/delete RPC is finished, including a retry on a separate app server.
+  const claims = new Map();
+  const conflicts = [];
+  try {
+    for (const threadId of new Set((threadIds ?? []).filter(Boolean))) {
+      try {
+        claims.set(threadId, claimThreadLock(threadId, "run"));
+      } catch (error) {
+        conflicts.push({ threadId, detail: readableCodexErrorMessage(error) });
+      }
+    }
+    const outcome = await requestForClaimedThreads(cwd, [...claims.keys()], method);
+    outcome.failed.push(...conflicts);
+    return outcome;
+  } finally {
+    for (const release of claims.values()) {
+      release();
+    }
+  }
+}
+
+async function requestForClaimedThreads(cwd, unique, method) {
   const outcome = { done: [], failed: [] };
   if (unique.length === 0) {
     return outcome;
@@ -3856,7 +4058,7 @@ export async function findLatestTaskThread(cwd) {
         return null;
       }
     }
-    return null;
+    throw new Error(`The Codex task thread search is incomplete after ${TASK_THREAD_SEARCH_MAX_PAGES} pages. Select a saved job with --resume <job-id> or --fork <job-id>.`);
   });
 }
 

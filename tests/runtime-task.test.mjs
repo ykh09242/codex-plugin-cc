@@ -178,7 +178,7 @@ test("task records the model, effort and tokens of the run and shows them in sta
 test("a running task shows its model in status before it finishes", async () => {
   const repo = initTaskRepo();
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "interruptible-slow-task");
+  installFakeCodex(binDir, "interruptible-long-task");
   const env = buildEnv(binDir);
 
   const launched = run("node", [SCRIPT, "task", "--background", "--json", "--model", "gpt-6-luna", "--effort", "low", "slow work"], {
@@ -273,4 +273,37 @@ test("setup lists each usage limit by name and survives a Codex without the limi
   installFakeCodex(loggedOutBin, "logged-out");
   const loggedOut = JSON.parse(run("node", [SCRIPT, "setup", "--json"], { cwd: ROOT, env: buildEnv(loggedOutBin) }).stdout);
   assert.equal(loggedOut.rateLimits, null);
+});
+
+test("a foreground run's progress lines about single items thin out where no terminal shows them", () => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "with-file-changes");
+  const env = buildEnv(binDir);
+  delete env.CODEX_COMPANION_PROGRESS;
+  const progressLines = (stderr) => stderr.split(/\r?\n/).filter((line) => line.startsWith("[codex] "));
+
+  // Claude Code's Bash tool hands these lines to Claude with the answer. The steps of the run are
+  // all there; of the lines about single items (three file changes and Codex's message here), the
+  // first one.
+  const result = run("node", [SCRIPT, "task", "--write", "fix the id access"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(progressLines(result.stderr), [
+    "[codex] Starting Codex task thread.",
+    "[codex] Thread ready (thr_1).",
+    "[codex] Turn started (turn_1).",
+    "[codex] File changes completed.",
+    "[codex] Turn completed."
+  ]);
+
+  // The job's log keeps every one, which is where /codex:status reads its preview from.
+  const job = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout).latestFinished;
+  const log = fs.readFileSync(job.logFile, "utf8");
+  assert.equal(log.match(/File changes (completed|failed)\./g).length, 3);
+  assert.match(log, /Assistant message captured: Handled the requested task\./);
+
+  const all = run("node", [SCRIPT, "task", "--write", "fix it again"], { cwd: repo, env: { ...env, CODEX_COMPANION_PROGRESS: "all" } });
+  assert.equal(all.status, 0, all.stderr);
+  assert.equal(progressLines(all.stderr).filter((line) => /File changes (completed|failed)\./.test(line)).length, 3);
+  assert.ok(progressLines(all.stderr).some((line) => line.startsWith("[codex] Assistant message captured: ")));
 });

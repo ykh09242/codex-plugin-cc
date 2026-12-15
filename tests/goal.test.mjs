@@ -68,10 +68,12 @@ test("a goal that stops short says why and how to continue", () => {
   const result = run("node", [SCRIPT, "task", "--goal", "ship the parser fix"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^Out of budget\.\n/);
-  assert.match(
-    result.stdout,
-    /\nGoal: the goal stopped at its token budget after 2 turns \(2k tokens\)\.\nContinue it with \/codex:rescue --resume --goal <what is left>\.\n/
-  );
+  assert.match(result.stdout, /\nGoal: the goal stopped at its token budget after 2 turns \(2k tokens\)\.\n/);
+  const { job } = JSON.parse(run("node", [SCRIPT, "result", "--json"], { cwd: repo, env }).stdout);
+  const hint = `Continue it with /codex:rescue --resume ${job.id} --goal <what is left>.`;
+  assert.ok(result.stdout.includes(hint), result.stdout);
+  const saved = run("node", [SCRIPT, "result", job.id], { cwd: repo, env });
+  assert.ok(saved.stdout.includes(hint), saved.stdout);
 });
 
 test("cancel pauses a background goal so Codex stops starting turns", async () => {
@@ -154,10 +156,28 @@ test("a goal Codex refuses after the turn started stops that turn", () => {
   assert.notEqual(result.status, 0);
   assert.match(
     result.stderr,
-    /Codex did not accept the goal \(goals are disabled by your Codex requirements\), so the turn started for it was stopped\. Run the task without --goal, or fix what the message names\./
+    /Codex did not accept the goal \(goals are disabled by your Codex requirements\)\..*thread thr_1, turn turn_1 was stopped\. Run the task without --goal, or fix what the message names\./
   );
   const state = readFakeState();
   assert.deepEqual(state.interrupts, [{ threadId: state.lastTurnStart.threadId, turnId: state.lastTurnStart.turnId }]);
   // The turn did not go on as a plain task nobody follows.
   assert.equal(state.goalTurns, undefined);
 });
+
+for (const [lookup, status] of [["", "still running"], ["other", "status unknown"]]) {
+  test(`a rejected goal and interrupt report the unconfirmed turn (${status})`, () => {
+    const { repo, env, readFakeState } = setUp("goal-slow");
+    const result = run("node", [SCRIPT, "task", "--goal", "ship it"], {
+      cwd: repo,
+      env: { ...env, FAKE_CODEX_GOAL_SET_FAILS: "1", FAKE_CODEX_INTERRUPT_FAILS: "1", FAKE_CODEX_TURN_LOOKUP: lookup }
+    });
+    assert.notEqual(result.status, 0);
+    const { threadId, turnId } = readFakeState().lastTurnStart;
+    const { latestFinished } = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env }).stdout);
+    assert.ok(result.stderr.includes(latestFinished.id), result.stderr);
+    assert.ok(result.stderr.includes(`thread ${threadId}, turn ${turnId} (${status})`), result.stderr);
+    assert.match(result.stderr, /interrupt refused/);
+    assert.match(result.stderr, /could not confirm/i);
+    assert.doesNotMatch(result.stderr, /was stopped|Run the task without --goal/);
+  });
+}

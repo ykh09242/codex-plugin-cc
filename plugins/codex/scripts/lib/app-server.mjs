@@ -139,6 +139,23 @@ export const SETTINGS_CHANGED_NOTIFICATION = "codexCompanion/settingsChanged";
  */
 export const RUNTIME_STOPPED_NOTIFICATION = "codexCompanion/runtimeStopped";
 
+/**
+ * A client tells the shared runtime which Claude Code process its command runs for: Claude Code
+ * names itself to every command and hook it runs in CLAUDE_PID. The runtime stops by itself once
+ * none of the processes it has worked for is left, which is what a session's end would have done
+ * had its hook run there.
+ */
+export const CLAUDE_PROCESS_NOTIFICATION = "codexCompanion/claudeProcess";
+
+/**
+ * A client tells the runtime, as the last thing before it leaves, that its run is over: it has
+ * taken the turn it started as ended and has dealt with what the turn left. Codex does not always
+ * report a turn's end, so the runtime can still have the run's stream then, and could not tell
+ * such a client from one that was stopped while it waited for a subagent. A client that was
+ * stopped never says it, and a runtime that does not know the notification passes over it.
+ */
+export const RUN_SETTLED_NOTIFICATION = "codexCompanion/runSettled";
+
 // Codex's own guidance for request_user_input puts the recommended option first; this answer lets
 // it go on with that choice and keep it visible, instead of leaving the question blank.
 export const UNANSWERED_QUESTION_REPLY =
@@ -188,6 +205,52 @@ export function explainStaleRuntimeError(text) {
     return text;
   }
   return `${text}. The shared Codex runtime of this Claude Code session was started by an older version of the plugin; start a new Claude Code session to use this option.`;
+}
+
+/**
+ * Sends a request and waits for its answer no longer than `timeoutMs`. The request has gone out
+ * either way, and Codex acts on it: only the waiting ends, the way a refusal ends it, so that a
+ * caller with more steps to take is not held by an answer that never comes. An answer that
+ * comes later goes to `onLate`, for a caller that still has something to do with it, and is
+ * dropped otherwise; a refusal that comes later is dropped. The timer does not keep the process
+ * running.
+ *
+ * @param {{ request: (method: string, params: object) => Promise<any> }} client
+ * @param {string} method
+ * @param {object} params
+ * @param {number} timeoutMs
+ * @param {((answer: any) => void) | null} [onLate]
+ * @returns {Promise<any>}
+ */
+export function requestWithin(client, method, params, timeoutMs, onLate = null) {
+  return new Promise((resolve, reject) => {
+    let waiting = true;
+    const timer = setTimeout(() => {
+      waiting = false;
+      reject(new Error(`Codex did not answer ${method} within ${timeoutMs} ms.`));
+    }, timeoutMs);
+    timer.unref?.();
+    // The request can also throw before it is sent, as one on a closed connection does.
+    Promise.resolve()
+      .then(() => client.request(method, params))
+      .then(
+        (answer) => {
+          clearTimeout(timer);
+          if (waiting) {
+            resolve(answer);
+          } else {
+            onLate?.(answer);
+          }
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        }
+      )
+      // Nothing waits for what a caller does with a late answer, so nothing is there to take
+      // what it throws.
+      .catch(() => {});
+  });
 }
 
 function buildJsonRpcError(code, message, data) {
@@ -550,7 +613,6 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         const error = Object.assign(new Error("Timed out connecting to the Codex app-server broker."), {
           code: "ETIMEDOUT"
         });
-        this.socket?.destroy();
         reject(error);
       }, timeoutMs);
     });
@@ -582,10 +644,20 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     handshake.catch(() => {});
     try {
       await Promise.race([handshake, deadline]);
+    } catch (error) {
+      // connect() has no client to return yet. Carry the connection and acceptance state
+      // back to the caller even when it found the broker through the repository record.
+      this.socket?.destroy();
+      this.handleExit(error);
+      throw Object.assign(error, { transport: this.transport, turnAccepted: this.turnAccepted });
     } finally {
       clearTimeout(timer);
     }
     this.notify("initialized", {});
+    const claudePid = Number((this.options.env ?? process.env).CLAUDE_PID);
+    if (Number.isInteger(claudePid) && claudePid > 0) {
+      this.notify(CLAUDE_PROCESS_NOTIFICATION, { pid: claudePid });
+    }
   }
 
   async close() {
@@ -614,6 +686,8 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
+    // Whether the endpoint is the one the repository's record named, or one started just now.
+    let lookedUp = false;
     if (!options.disableBroker) {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
       if (!brokerEndpoint && options.reuseExistingBroker) {
@@ -622,12 +696,27 @@ export class CodexAppServerClient {
       if (!brokerEndpoint && !options.reuseExistingBroker) {
         const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
         brokerEndpoint = brokerSession?.endpoint ?? null;
+        lookedUp = Boolean(brokerEndpoint);
       }
     }
-    const client = brokerEndpoint
-      ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
-      : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
-    return client;
+    const open = (endpoint) =>
+      endpoint ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint: endpoint }) : new SpawnedCodexAppServerClient(cwd, options);
+    const client = open(brokerEndpoint);
+    try {
+      await client.initialize();
+      return client;
+    } catch (error) {
+      // The repository's runtime can stop between the look at its record and the handshake: its
+      // session ended, or it stopped with the last Claude Code process it worked for. Nothing has
+      // been asked of Codex yet, so look once more, which starts a runtime where none answers. A
+      // runtime that took the connection and then said nothing is not asked a second time.
+      if (!lookedUp || error?.code === "ETIMEDOUT") {
+        throw error;
+      }
+      await client.close().catch(() => {});
+    }
+    const again = open((await ensureBrokerSession(cwd, { env: options.env }))?.endpoint ?? null);
+    await again.initialize();
+    return again;
   }
 }

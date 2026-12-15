@@ -8,7 +8,8 @@ user-invocable: false
 
 When the helper returns Codex output:
 - Preserve the helper's verdict, summary, findings, and next steps structure.
-- For review output, present findings first and keep them ordered by severity.
+- Where a command says to return the helper's output verbatim (`/codex:review`, `/codex:adversarial-review`, `/codex:rescue`), do that: nothing here is a reason to reorder, shorten or reword it.
+- For review output, keep the order the helper printed. Its review report already puts the findings first, most severe first.
 - Use the file paths and line numbers exactly as the helper reports them.
 - Preserve evidence boundaries. If Codex marked something as an inference, uncertainty, or follow-up question, keep that distinction.
 - Preserve output sections when the prompt asked for them, such as observed facts, inferences, open questions, touched files, or next steps.

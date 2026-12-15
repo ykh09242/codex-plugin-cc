@@ -8,7 +8,10 @@
 //   in one place.
 // - Drops the environment a Claude Code session exports to its shell. The plugin's SessionStart
 //   hook puts CLAUDE_PLUGIN_DATA and the companion session variables there, so a test run from
-//   inside Claude Code used to write its jobs into the user's real plugin state.
+//   inside Claude Code used to write its jobs into the user's real plugin state. CLAUDE_PID goes
+//   with them: Claude Code names itself there to the commands it runs, and a runtime a test
+//   starts would otherwise count that process as one it works for. Keep even a CLI discovered on
+//   PATH away from the caller's configuration and stored login.
 // - On exit, stops the app-server brokers the tests started and deletes the folder. Only brokers:
 //   see broker-cleanup.mjs for why a recorded process id alone is never signalled.
 import fs from "node:fs";
@@ -19,9 +22,12 @@ import process from "node:process";
 import { stopBrokers } from "./broker-cleanup.mjs";
 
 const LEAKED_SESSION_ENV = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
   "CLAUDE_PLUGIN_DATA",
   "CLAUDE_ENV_FILE",
   "CLAUDE_PROJECT_DIR",
+  "CLAUDE_PID",
   "CODEX_COMPANION_SESSION_ID",
   "CODEX_COMPANION_TRANSCRIPT_PATH",
   "CODEX_COMPANION_APP_SERVER_ENDPOINT",
@@ -52,6 +58,8 @@ if (!globalThis.__codexPluginTestRoot) {
     delete process.env[name];
   }
   process.env.TMPDIR = root;
+  process.env.CODEX_HOME = path.join(root, ".codex");
+  fs.mkdirSync(process.env.CODEX_HOME);
   process.env.TMP = root;
   process.env.TEMP = root;
   process.on("exit", () => cleanUp(root));

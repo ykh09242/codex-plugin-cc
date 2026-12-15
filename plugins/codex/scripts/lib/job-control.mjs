@@ -2,20 +2,18 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { isProcessAlive } from "./process.mjs";
+import { isJobWorkerAlive, isWorkerInAnotherNamespace } from "./process.mjs";
 import {
   getConfig,
   listJobs,
   listWorkspaceStates,
   pinWorkspaceStateDir,
-  readJobFile,
   removeWorkspaceState,
-  resolveJobFile,
   resolveStateDir,
   updateState,
   writeJobFile
 } from "./state.mjs";
-import { appendLogLine, nowIso, SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { appendLogLine, nowIso, pickFinishedJobFields, readStoredJobOrNull as readStoredJob, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { pendingUndoFiles, readUndoManifest } from "./undo.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -36,14 +34,7 @@ export function isStopGateJob(job) {
   return job?.stopGate === true || job?.title === "Codex Stop Gate Review";
 }
 
-function readJobFileOrNull(workspaceRoot, jobId) {
-  try {
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    return fs.existsSync(jobFile) ? readJobFile(jobFile) : null;
-  } catch {
-    return null;
-  }
-}
+export { readStoredJob };
 
 function describeLostJob(job) {
   return `The Codex job process (pid ${job.pid}) exited before the job recorded a result, for example after a timeout, a crash, or a restart.`;
@@ -53,36 +44,42 @@ function describeLostJob(job) {
  * Marks queued or running jobs whose process is gone as failed, so a worker that crashed or a
  * foreground run that Claude's Bash timeout killed does not stay "running" forever and block
  * --resume. When the job file already holds a final status (the process died between writing
- * the job file and the index), that status is kept instead.
+ * the job file and the index, or the index could not be written), that status is kept instead,
+ * with what else the run's own last write to the index would have carried and the job file has:
+ * the turn it ended on, what it ran with, and the threads on which it left commands running
+ * (not the run's one-line summary, which only that write has). A dry run computes the same
+ * status without saving changes, pruning the history or appending to a log.
  */
 export function reconcileStaleJobs(workspaceRoot, options = {}) {
-  const isAlive = options.isAlive ?? isProcessAlive;
   const jobs = listJobs(workspaceRoot);
+  // A job whose worker is gone is lost, whatever process has its number now (see isJobWorkerAlive).
+  // A job with this process's own number is the one this process runs, but only within its
+  // process namespace: the same number recorded in another one is some other process's.
+  const isElsewhere = options.isElsewhere ?? isWorkerInAnotherNamespace;
   const lost = jobs.filter(
-    (job) => isActiveStatus(job.status) && Number.isInteger(job.pid) && job.pid > 0 && job.pid !== process.pid && !isAlive(job.pid)
+    (job) =>
+      isActiveStatus(job.status) &&
+      Number.isInteger(job.pid) &&
+      job.pid > 0 &&
+      (job.pid !== process.pid || isElsewhere(job.worker)) &&
+      !isJobWorkerAlive(job, options)
   );
   if (lost.length === 0) {
     return jobs;
   }
 
   const lostPids = new Map(lost.map((job) => [job.id, job.pid]));
-  const updates = new Map();
-  updateState(workspaceRoot, (state) => {
+  const lostLogs = [];
+  const reconcile = (state) => {
     const timestamp = nowIso();
     for (const job of state.jobs) {
       // Re-check under the lock: the job may have finished since the unlocked read.
       if (!lostPids.has(job.id) || !isActiveStatus(job.status) || job.pid !== lostPids.get(job.id)) {
         continue;
       }
-      const stored = readJobFileOrNull(workspaceRoot, job.id);
+      const stored = readStoredJob(workspaceRoot, job.id);
       const patch = TERMINAL_STATUSES.has(stored?.status)
-        ? {
-            status: stored.status,
-            phase: stored.phase ?? (stored.status === "completed" ? "done" : stored.status),
-            pid: null,
-            completedAt: stored.completedAt ?? timestamp,
-            ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {})
-          }
+        ? pickFinishedJobFields(stored, timestamp)
         : {
             status: "failed",
             phase: "failed",
@@ -91,20 +88,23 @@ export function reconcileStaleJobs(workspaceRoot, options = {}) {
             errorMessage: describeLostJob(job)
           };
       Object.assign(job, patch, { updatedAt: timestamp });
-      updates.set(job.id, { job, patch, stored });
+      if (!options.dryRun && !TERMINAL_STATUSES.has(stored?.status)) {
+        if (stored) {
+          writeJobFile(workspaceRoot, job.id, { ...stored, ...patch });
+        }
+        lostLogs.push({ logFile: job.logFile, message: patch.errorMessage });
+      }
     }
-  });
-
-  for (const { job, patch, stored } of updates.values()) {
-    if (stored && !TERMINAL_STATUSES.has(stored.status)) {
-      writeJobFile(workspaceRoot, job.id, { ...stored, ...patch });
-    }
-    if (patch.status === "failed" && !TERMINAL_STATUSES.has(stored?.status)) {
-      appendLogLine(job.logFile, patch.errorMessage);
-    }
+  };
+  if (options.dryRun) {
+    reconcile({ jobs });
+    return jobs;
   }
-
-  return listJobs(workspaceRoot);
+  const updated = updateState(workspaceRoot, reconcile);
+  for (const { logFile, message } of lostLogs) {
+    appendLogLine(logFile, message);
+  }
+  return updated.jobs;
 }
 
 export function sortJobsNewestFirst(jobs) {
@@ -309,14 +309,6 @@ export function enrichJob(job, options = {}) {
   };
 }
 
-export function readStoredJob(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
-  }
-  return readJobFile(jobFile);
-}
-
 function matchJobReference(jobs, reference, predicate = () => true) {
   const filtered = jobs.filter(predicate);
   if (!reference) {
@@ -472,8 +464,12 @@ export function resolveTaskSourceJob(cwd, reference, { action, excludeJobId = nu
   if (!job.threadId) {
     throw new Error(`Job ${job.id} has no Codex thread to ${action === "fork" ? "copy" : "continue"}.`);
   }
-  if (action === "resume" && isActiveStatus(job.status)) {
-    throw new Error(`Job ${job.id} is still ${job.status}. Steer it with /codex:steer, or wait for it to finish before you resume it.`);
+  if (action === "resume") {
+    // The same thread may have been resumed by another session since this job finished.
+    const owner = allJobs.find((entry) => isActiveStatus(entry.status) && (entry.threadId ?? entry.resumedFrom?.threadId) === job.threadId);
+    if (owner) {
+      throw new Error(`Job ${owner.id} is still ${owner.status}. Steer it with /codex:steer, or wait for it to finish before you resume it.`);
+    }
   }
   return job;
 }
@@ -511,7 +507,7 @@ export function resolveAskableJob(cwd, reference, options = {}) {
  */
 export function resolveUndoableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
+  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot, { dryRun: options.dryRun }));
   const jobs = allJobs.filter((job) => job.jobClass === "task");
   let job;
   if (reference) {
@@ -664,26 +660,31 @@ export function findJobWorkspace(cwd, reference) {
  * whose folder no longer exists loses its whole state directory once no job is left in it.
  * `holdBack` names finished jobs to leave for now (their Codex thread could not be cleaned up, and
  * the job is what a retry finds it by); `dryRun` changes nothing and reports what would happen.
+ * Pass its result as `plan` after remote cleanup to keep the original selection, even when
+ * another job finished, the named prefix became ambiguous or a job's thread changed.
  * Returns `{ workspaceRoot, removed, kept, heldBack, remaining, stateRemoved }`.
  */
 export function clearFinishedJobs(workspaceRoot, options = {}) {
-  const jobs = reconcileStaleJobs(workspaceRoot);
+  const jobs = reconcileStaleJobs(workspaceRoot, { dryRun: options.dryRun });
   const holdBack = options.holdBack ?? new Set();
-  const selected = options.jobId ? [matchJobReference(jobs, options.jobId)] : jobs;
-  const finished = selected.filter((job) => !isActiveStatus(job.status));
-  const removable = new Set(finished.filter((job) => !holdBack.has(job.id)).map((job) => job.id));
-  const heldBack = finished.filter((job) => holdBack.has(job.id));
-  const kept = selected.filter((job) => isActiveStatus(job.status));
+  const selected = options.plan
+    ? [...options.plan.removed, ...options.plan.kept]
+    : options.jobId ? [matchJobReference(jobs, options.jobId)] : jobs;
+  const planned = new Map(selected.filter((job) => !isActiveStatus(job.status)).map((job) => [job.id, job.threadId ?? null]));
+  const plannedJob = (job) => !isActiveStatus(job.status) && planned.get(job.id) === (job.threadId ?? null);
+  const removable = (job) => plannedJob(job) && !holdBack.has(job.id);
+  const heldBack = jobs.filter((job) => plannedJob(job) && holdBack.has(job.id));
+  const selectedIds = new Set(selected.map((job) => job.id));
+  const kept = jobs.filter((job) => selectedIds.has(job.id) && isActiveStatus(job.status));
   const removed = [];
   let remaining = [];
   if (options.dryRun) {
-    removed.push(...jobs.filter((job) => removable.has(job.id)));
-    remaining = jobs.filter((job) => !removable.has(job.id));
-  } else if (removable.size > 0) {
+    removed.push(...jobs.filter(removable));
+    remaining = jobs.filter((job) => !removable(job));
+  } else if (jobs.some(removable)) {
     updateState(workspaceRoot, (state) => {
-      removed.push(...state.jobs.filter((job) => removable.has(job.id) && !isActiveStatus(job.status)));
-      const removedIds = new Set(removed.map((job) => job.id));
-      state.jobs = state.jobs.filter((job) => !removedIds.has(job.id));
+      removed.push(...state.jobs.filter(removable));
+      state.jobs = state.jobs.filter((job) => !removable(job));
       remaining = state.jobs;
     });
   } else {
@@ -692,8 +693,7 @@ export function clearFinishedJobs(workspaceRoot, options = {}) {
 
   let stateRemoved = false;
   if (!options.dryRun && options.removeStateWhenEmpty && remaining.length === 0) {
-    removeWorkspaceState(workspaceRoot);
-    stateRemoved = true;
+    stateRemoved = removeWorkspaceState(workspaceRoot);
   }
 
   return { workspaceRoot, removed, kept, heldBack, remaining, stateRemoved };

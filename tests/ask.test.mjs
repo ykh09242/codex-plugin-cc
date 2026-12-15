@@ -129,6 +129,40 @@ test("ask about an earlier job names that job as the one to continue", () => {
   assert.ok(asked.stdout.includes(`continue it with /codex:rescue --resume ${first}.\n`), asked.stdout);
 });
 
+test("ask takes what the user typed on stdin and keeps its backticks, dollar signs and quotes", () => {
+  const { repo, env, readFakeState } = setUp();
+  assert.equal(run("node", [SCRIPT, "task", "fix the parser"], { cwd: repo, env }).status, 0);
+  const first = latestJobId(repo, env);
+  assert.equal(run("node", [SCRIPT, "task", "--fresh", "fix the lexer"], { cwd: repo, env }).status, 0);
+
+  // The command file hands over the raw arguments through a quoted heredoc, which adds a line
+  // end. Put between double quotes in a shell line, this text did not run at all.
+  const typed = `${first} --json why \`parseArgs\`? it's $HOME, $(whoami) and "two words" \\d+`;
+  const asked = run("node", [SCRIPT, "ask", "--args-stdin"], { cwd: repo, env, input: `${typed}\n` });
+  assert.equal(asked.status, 0, asked.stderr);
+  const answer = JSON.parse(asked.stdout);
+  assert.equal(answer.jobId, first);
+  assert.equal(answer.question, "why `parseArgs`? it's $HOME, $(whoami) and two words \\d+");
+  assert.equal(readFakeState().samples.at(-1).prompt, answer.question);
+
+  const quoted = run("node", [SCRIPT, "ask", "--args-stdin"], {
+    cwd: repo,
+    env,
+    input: String.raw`${first} --json "explain \"foo\"  in C:\Space Name with \d+"`
+  });
+  assert.equal(quoted.status, 0, quoted.stderr);
+  const question = String.raw`explain "foo"  in C:\Space Name with \d+`;
+  assert.equal(JSON.parse(quoted.stdout).question, question);
+  assert.equal(readFakeState().samples.at(-1).prompt, question);
+
+  // A Windows line end is dropped like any other, and no text is still no question.
+  const windows = run("node", [SCRIPT, "ask", "--args-stdin"], { cwd: repo, env, input: `${first} --json and now?\r\n` });
+  assert.equal(JSON.parse(windows.stdout).question, "and now?");
+  const empty = run("node", [SCRIPT, "ask", "--args-stdin"], { cwd: repo, env, input: "\n" });
+  assert.notEqual(empty.status, 0);
+  assert.match(empty.stderr, /Say what to ask Codex: \/codex:ask \[job-id\] <question>\./);
+});
+
 test("ask needs a question and a rescue job", () => {
   const { repo, env } = setUp();
   const noJob = run("node", [SCRIPT, "ask", "anything?"], { cwd: repo, env });

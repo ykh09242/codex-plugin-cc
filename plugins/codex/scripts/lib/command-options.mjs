@@ -108,6 +108,15 @@ export const COMMAND_OPTIONS = {
     booleanOptions: ["json", "all-workspaces", "archive-threads", "delete-threads"],
     strict: true,
     maxPositionals: 1
+  },
+  // For the plugin's own command files and subagent: the output of a command that Claude Code moved
+  // to the background or saved to a file. --wait-ms is for tests.
+  "command-output": {
+    usage: null,
+    valueOptions: ["wait-ms"],
+    booleanOptions: ["wait"],
+    strict: true,
+    maxPositionals: 1
   }
 };
 

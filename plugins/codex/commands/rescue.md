@@ -6,7 +6,7 @@ allowed-tools: Bash(node:*), AskUserQuestion, Agent
 
 Invoke the `codex:codex-rescue` subagent via the `Agent` tool (`subagent_type: "codex:codex-rescue"`), forwarding the raw user request as the prompt.
 `codex:codex-rescue` is a subagent, not a skill — do not call `Skill(codex:codex-rescue)` (no such skill) or `Skill(codex:rescue)` (that re-enters this command and hangs the session). The command runs inline so the `Agent` tool stays in scope; forked general-purpose subagents do not expose it.
-The final user-visible response must be Codex's output verbatim.
+The final user-visible response must be Codex's output verbatim. Where the subagent runs in the background, that is your response to its report, and the turn that starts it ends with one line saying that Codex is working.
 
 Raw user request:
 $ARGUMENTS
@@ -16,6 +16,10 @@ Execution mode:
 - If the request includes `--background`, run the `codex:codex-rescue` subagent in the background.
 - If the request includes `--wait`, run the `codex:codex-rescue` subagent in the foreground.
 - If neither flag is present, default to foreground.
+- Foreground and background are yours to choose only where the `Agent` tool has a `run_in_background` parameter: pass `false` for the foreground and `true` for the background there. Where it has none, Claude Code decides, and an interactive session (terminal, desktop app, VS Code) normally runs the subagent in the background, also with `--wait`.
+- If the `Agent` call returns the subagent's report, that report is the result.
+- If it returns saying that the subagent was launched or is running in the background, there is no result yet. Tell the user in one line that Codex is working and that the result will follow, and end your turn: do not guess the result, do not wait or check with commands of your own, and do not start the subagent again. When its report arrives, show that verbatim as the result, by the operating rules below.
+- A report that only says Codex is still running, or that there is no result yet, is not the result either: pass it on in one line and wait for the next report.
 - `--background` and `--wait` are execution flags for Claude Code. Do not forward them to `task`, and do not treat them as part of the natural-language task text.
 - `--model` and `--effort` are runtime-selection flags. Preserve them for the forwarded `task` call, but do not treat them as part of the natural-language task text.
 - `--sandbox` is a runtime-selection flag too. Preserve it for the forwarded `task` call. Never add `--sandbox danger-full-access` unless the user asked for it.

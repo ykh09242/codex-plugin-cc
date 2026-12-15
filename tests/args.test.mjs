@@ -28,6 +28,16 @@ test("backslashes only escape quotes, spaces, and backslashes", () => {
   assert.deepEqual(splitRawArgumentString("two\\ words"), ["two words"]);
 });
 
+test("quoted regions honor escaped delimiters and preserve ordinary path and regex backslashes", () => {
+  assert.deepEqual(splitRawArgumentString(String.raw`task-1 "explain \"foo\""`), ["task-1", 'explain "foo"']);
+  assert.deepEqual(splitRawArgumentString(String.raw`'it\'s  here' "unclosed\" quote`), ["it's  here", '"unclosed"', "quote"]);
+  assert.deepEqual(splitRawArgumentString(String.raw`--source="\\server\Share Name\session.jsonl" "\d+  \w+"`), [
+    String.raw`--source=\\server\Share Name\session.jsonl`,
+    String.raw`\d+  \w+`
+  ]);
+  assert.deepEqual(splitRawArgumentString(String.raw`"C:\Space Name\\" next`), ["C:\\Space Name\\", "next"]);
+});
+
 test("whitespace is collapsed and empty input gives no tokens", () => {
   assert.deepEqual(splitRawArgumentString("  spaced   out  "), ["spaced", "out"]);
   assert.deepEqual(splitRawArgumentString(""), []);

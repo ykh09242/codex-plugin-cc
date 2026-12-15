@@ -51,8 +51,10 @@ test("rescue results list Codex's questions and how to answer them", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(
     result.stdout,
-    /Planned the cache on Redis\.\n\nQuestions from Codex:\n- Database: Which database should the cache use\?\n  Options: Redis \(Recommended\); SQLite\n- Should cached entries expire after an hour\?\n  Options: Yes; No\nNobody could answer during the run, so Codex was told to go with the option it recommends and say what it assumed\.\nAnswer them with \/codex:rescue --resume <your answers>\./
+    /Planned the cache on Redis\.\n\nQuestions from Codex:\n- Database: Which database should the cache use\?\n  Options: Redis \(Recommended\); SQLite\n- Should cached entries expire after an hour\?\n  Options: Yes; No\nNobody could answer during the run, so Codex was told to go with the option it recommends and say what it assumed\./
   );
+  const { job } = JSON.parse(run("node", [SCRIPT, "result", "--json"], { cwd: repo, env }).stdout);
+  assert.ok(result.stdout.includes(`/codex:rescue --resume ${job.id} <your answers>.`));
   assert.deepEqual(readFakeState().serverRequestResponses, [
     { result: { answers: { db_choice: { answers: [UNANSWERED_QUESTION_REPLY] } } }, error: null }
   ]);
@@ -74,12 +76,13 @@ test("a background rescue job keeps Codex's questions for status --json and resu
   ]);
   const rendered = run("node", [SCRIPT, "result", jobId], { cwd: repo, env });
   assert.match(rendered.stdout, /Questions from Codex:\n- Database: Which database should the cache use\?/);
+  assert.ok(rendered.stdout.includes(`/codex:rescue --resume ${jobId} <your answers>.`));
 });
 
 test("renderCodexQuestions leaves out the assumption note when Codex only ended with questions", () => {
   assert.equal(renderCodexQuestions([]), "");
   assert.equal(
     renderCodexQuestions([{ header: null, question: "Ship it?", options: [], assumed: false }]),
-    "\nQuestions from Codex:\n- Ship it?\nAnswer them with /codex:rescue --resume <your answers>.\n"
+    "\nQuestions from Codex:\n- Ship it?\nAnswer them with /codex:rescue --resume <job-id> <your answers>.\n"
   );
 });

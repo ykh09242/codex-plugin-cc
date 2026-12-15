@@ -391,6 +391,36 @@ test("review accepts the quoted raw argument style for built-in base-branch revi
   assert.match(result.stdout, /No material issues found/);
 });
 
+test("a review of a clean branch compares with the remote's default branch where the clone has no local one", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "app.js"), "export const value = 1;\n");
+  run("git", ["add", "app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  // As after `git clone -b feature <url>`: origin/HEAD names main, and no local branch does.
+  run("git", ["update-ref", "refs/remotes/origin/main", "main"], { cwd: repo });
+  run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd: repo });
+  run("git", ["checkout", "-b", "feature"], { cwd: repo });
+  run("git", ["branch", "-D", "main"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "app.js"), "export const value = 2;\n");
+  run("git", ["add", "app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "change"], { cwd: repo });
+  const env = buildEnv(binDir);
+
+  // The review handed Codex `main`, which is no revision in this clone, and the adversarial
+  // review failed on it itself: "Not a valid object name main".
+  const review = run("node", [SCRIPT, "review"], { cwd: repo, env });
+  assert.equal(review.status, 0, review.stderr);
+  assert.match(review.stdout, /Reviewed changes against refs\/remotes\/origin\/main/);
+
+  const adversarial = run("node", [SCRIPT, "adversarial-review", "--scope", "branch"], { cwd: repo, env });
+  assert.equal(adversarial.status, 0, adversarial.stderr);
+  assert.match(adversarial.stdout, /against origin\/main/);
+  assert.doesNotMatch(`${review.stderr}${adversarial.stderr}`, /Not a valid object name/);
+});
+
 test("adversarial review renders structured findings over app-server turn/start", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

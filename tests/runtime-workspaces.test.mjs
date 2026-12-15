@@ -38,7 +38,7 @@ test("status --all-workspaces lists jobs from every repository, including delete
 
 test("result, status and cancel accept a job id recorded in another repository", async () => {
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "interruptible-slow-task");
+  installFakeCodex(binDir, "interruptible-long-task");
   const env = isolatedEnv(binDir);
   const repoA = initTaskRepo();
   const repoB = initTaskRepo();
@@ -71,7 +71,7 @@ test("result, status and cancel accept a job id recorded in another repository",
 
 test("clear removes finished jobs, keeps running ones and archives their task threads", async () => {
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "interruptible-slow-task");
+  installFakeCodex(binDir, "interruptible-long-task");
   const env = isolatedEnv(binDir);
   const repo = initTaskRepo();
 
