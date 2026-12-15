@@ -265,7 +265,12 @@ function sandboxPolicyFor(mode) {
 const BUILTIN_PROFILE_SANDBOX = { ":read-only": "read-only", ":workspace": "workspace-write", ":danger-full-access": "danger-full-access" };
 
 function requestedSettings(params) {
-  return { sandbox: params.sandbox ?? null, permissions: params.permissions ?? null, approvalPolicy: params.approvalPolicy ?? "never" };
+  return {
+    sandbox: params.sandbox ?? null,
+    permissions: params.permissions ?? null,
+    approvalPolicy: params.approvalPolicy ?? "never",
+    approvalsReviewer: params.approvalsReviewer ?? "user"
+  };
 }
 
 // The fields a thread response carries for the permissions the thread runs with.
@@ -273,6 +278,7 @@ function settingsFields(settings) {
   const mode = settings.permissions ? BUILTIN_PROFILE_SANDBOX[settings.permissions] || "workspace-write" : settings.sandbox;
   return {
     approvalPolicy: settings.approvalPolicy,
+    approvalsReviewer: process.env.FAKE_CODEX_RESUME_REVIEWER ?? settings.approvalsReviewer ?? "user",
     sandbox: sandboxPolicyFor(mode),
     activePermissionProfile: settings.permissions ? { id: settings.permissions, extends: null } : null
   };

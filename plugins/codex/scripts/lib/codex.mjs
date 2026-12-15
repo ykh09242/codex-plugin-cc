@@ -86,6 +86,7 @@ import {
 import { loadBrokerSession, startOwnedBroker } from "./broker-lifecycle.mjs";
 import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
+import { describePermissionMismatch } from "./resume-permissions.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -3461,37 +3462,6 @@ async function resolvePermissionProfile(client, cwd, requested) {
   return match.id;
 }
 
-const SANDBOX_MODE_TYPES = { "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" };
-const BUILTIN_PROFILE_SANDBOX_TYPES = { ":read-only": "readOnly", ":workspace": "workspaceWrite", ":danger-full-access": "dangerFullAccess" };
-
-/**
- * How the permissions a thread response reports differ from the ones the request asked for:
- * `{ access, approval }`, each a description or null. Codex does not always say (an older one
- * reports no profile, and a profile of the user's own has no sandbox type to compare): what it
- * does not say counts as matching.
- */
-function describePermissionMismatch(response, { sandbox = null, permissions = null, approvalPolicy = "never" } = {}) {
-  const actualType = typeof response?.sandbox?.type === "string" ? response.sandbox.type : null;
-  const actualProfile = typeof response?.activePermissionProfile?.id === "string" ? response.activePermissionProfile.id : null;
-  const actual = actualProfile ? `the ${actualProfile} permission profile` : `a ${actualType} sandbox`;
-  let access = null;
-  if (permissions) {
-    const expectedType = BUILTIN_PROFILE_SANDBOX_TYPES[permissions] ?? null;
-    if (actualProfile ? actualProfile !== permissions : Boolean(expectedType && actualType && actualType !== expectedType)) {
-      access = `${actual} instead of the ${permissions} profile`;
-    }
-  } else {
-    const mode = sandbox ?? "read-only";
-    const expectedType = SANDBOX_MODE_TYPES[mode] ?? null;
-    if (expectedType && actualType && actualType !== expectedType) {
-      access = `${actual} instead of the ${mode} sandbox`;
-    }
-  }
-  const actualPolicy = typeof response?.approvalPolicy === "string" ? response.approvalPolicy : null;
-  const approval = actualPolicy && actualPolicy !== approvalPolicy ? `the ${actualPolicy} approval policy instead of ${approvalPolicy}` : null;
-  return { access, approval };
-}
-
 /**
  * Resumes a thread and makes sure it runs with the permissions the run asked for. Codex applies a
  * resume's sandbox, profile and approval policy only to a thread it loads anew: one it still has
@@ -3501,19 +3471,14 @@ function describePermissionMismatch(response, { sandbox = null, permissions = nu
  * thread open, or a turn is running on it), the run stops before it starts a turn, rather than
  * working with other permissions than it reports.
  */
-async function resumeThreadWithPermissions(client, threadId, cwd, resumeOptions, warn) {
-  const requested = {
-    sandbox: resumeOptions.sandbox ?? null,
-    permissions: resumeOptions.permissions ?? null,
-    approvalPolicy: resumeOptions.approvalPolicy ?? "never"
-  };
+async function resumeThreadWithPermissions(client, threadId, cwd, resumeOptions) {
   let response = await resumeThread(client, threadId, cwd, resumeOptions);
-  let mismatch = describePermissionMismatch(response, requested);
+  let mismatch = describePermissionMismatch(response, resumeOptions);
   if (!mismatch.access && !mismatch.approval) {
     return response;
   }
   // Letting go of a thread whose turn is running would cut that turn off from whoever follows it.
-  const turnRunning = Boolean(await readRunningTurnId(client, threadId));
+  const turnRunning = (await readLatestTurn(client, threadId))?.status === "inProgress";
   if (!turnRunning) {
     const released = await client.request("thread/unsubscribe", { threadId }).then(
       () => true,
@@ -3521,19 +3486,17 @@ async function resumeThreadWithPermissions(client, threadId, cwd, resumeOptions,
     );
     if (released) {
       response = await resumeThread(client, threadId, cwd, resumeOptions);
-      mismatch = describePermissionMismatch(response, requested);
+      mismatch = describePermissionMismatch(response, resumeOptions);
     }
   }
-  if (mismatch.access) {
+  const reason = [mismatch.access, mismatch.approval].filter(Boolean).join(" and ");
+  if (reason) {
     const why = turnRunning
       ? "a turn is still running on the thread, and Codex changes a thread's permissions only once it is idle. Nothing was started. Wait for that turn or cancel it"
       : "the thread is still open with the permissions it was started with, most likely because another Codex client has it open. Nothing was started. Close that client";
     throw new Error(
-      `Codex kept thread ${threadId} on ${mismatch.access}: ${why}, or continue in a copy that takes the new permissions with --fork.`
+      `Codex kept thread ${threadId} on ${reason}: ${why}, or continue in a copy that takes the new permissions with --fork.`
     );
-  }
-  if (mismatch.approval) {
-    warn(`Codex kept thread ${threadId} on ${mismatch.approval}; the thread is still open elsewhere with the settings it was started with.`);
   }
   return response;
 }
