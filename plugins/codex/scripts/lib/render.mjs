@@ -708,6 +708,9 @@ export function renderFileChanges(fileChanges, options = {}) {
   }
   if (options.undoFile && options.jobId) {
     lines.push(`Undo: /codex:undo ${options.jobId}`);
+    if (options.undoUnverified) {
+      lines.push(`Undo uses file paths where no Codex patch is available. It can also revert edits made to those files by others during the run. Preview with /codex:undo ${options.jobId} --dry-run.`);
+    }
     const unreported = options.undoUnreported ?? [];
     if (unreported.length > 0) {
       lines.push(
@@ -743,7 +746,7 @@ export function formatGoalLine(goal) {
 }
 
 /** The "Goal:" footer of a goal run: how it ended, after how many turns, and what it spent. */
-export function renderGoalOutcome(goal, goalTurns) {
+export function renderGoalOutcome(goal, goalTurns, jobId = "<job-id>") {
   if (!goal || typeof goal !== "object") {
     return "";
   }
@@ -751,7 +754,7 @@ export function renderGoalOutcome(goal, goalTurns) {
   const turns = Number.isFinite(goalTurns) && goalTurns > 0 ? ` after ${goalTurns} turn${goalTurns === 1 ? "" : "s"}` : "";
   const lines = ["", `Goal: ${outcome}${turns} (${formatGoalTokens(goal)}).`];
   if (goal.status !== "complete") {
-    lines.push("Continue it with /codex:rescue --resume --goal <what is left>.");
+    lines.push(`Continue it with /codex:rescue --resume ${jobId} --goal <what is left>.`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -760,7 +763,7 @@ export function renderGoalOutcome(goal, goalTurns) {
  * The "Questions from Codex" footer: what Codex asked during the run or ended its answer with, and
  * how to answer. Questions it asked mid-run were answered with "take the option you recommend".
  */
-export function renderCodexQuestions(questions) {
+export function renderCodexQuestions(questions, jobId = "<job-id>") {
   if (!Array.isArray(questions) || questions.length === 0) {
     return "";
   }
@@ -774,7 +777,7 @@ export function renderCodexQuestions(questions) {
   if (questions.some((entry) => entry?.assumed)) {
     lines.push("Nobody could answer during the run, so Codex was told to go with the option it recommends and say what it assumed.");
   }
-  lines.push("Answer them with /codex:rescue --resume <your answers>.");
+  lines.push(`Answer them with /codex:rescue --resume ${jobId} <your answers>.`);
   return `${lines.join("\n")}\n`;
 }
 
@@ -914,8 +917,8 @@ export function renderStructuredOutputError(error) {
   return error ? `\nCodex's answer is not the JSON that --output-schema asked for (${error}).\n` : "";
 }
 
-export function renderPlanNextStep(hasPlan) {
-  return hasPlan ? "\nTo carry out this plan: /codex:rescue --resume --write <go ahead, or what to change>.\n" : "";
+export function renderPlanNextStep(hasPlan, jobId = "<job-id>") {
+  return hasPlan ? `\nTo carry out this plan: /codex:rescue --resume ${jobId} --write <go ahead, or what to change>.\n` : "";
 }
 
 /**
@@ -931,15 +934,34 @@ function renderRequestedReasoning(mode, reasoningSummary) {
   return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }
 
+function renderTaskFooter(result, jobId) {
+  const fileChangeOptions = {
+    diffFile: result?.diffFile,
+    undoFile: result?.undoFile,
+    undoUnreported: result?.undoUnreported,
+    undoUnverified: result?.undoUnverified,
+    jobId
+  };
+  return [
+    renderRequestedReasoning(result?.reasoningSummaryMode, result?.reasoningSummary),
+    renderStructuredOutputError(result?.structuredOutputError),
+    renderPlanNextStep(Boolean(result?.proposedPlan), jobId),
+    renderCodexQuestions(result?.questions, jobId),
+    renderGoalOutcome(result?.goal, result?.goalTurns, jobId),
+    renderFileChanges(result?.fileChanges, fileChangeOptions),
+    renderBackgroundProcesses(result?.backgroundProcesses),
+    renderDroppedFollowUps(result?.droppedFollowUps),
+    renderNextTurnSettings(result?.nextTurnSettings),
+    renderHookRuns(result?.hookRuns),
+    renderAutoReviews(result?.autoReviews),
+    renderCompactions(result?.compactions),
+    renderCodexWarnings(result?.warnings)
+  ].join("");
+}
+
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
-  const fileChangeOptions = {
-    diffFile: parsedResult?.diffFile ?? null,
-    undoFile: parsedResult?.undoFile ?? null,
-    undoUnreported: parsedResult?.undoUnreported ?? [],
-    jobId: meta?.jobId ?? null
-  };
-  const footer = `${renderRequestedReasoning(parsedResult?.reasoningSummaryMode, parsedResult?.reasoningSummary)}${renderStructuredOutputError(parsedResult?.structuredOutputError)}${renderPlanNextStep(Boolean(parsedResult?.proposedPlan))}${renderCodexQuestions(parsedResult?.questions)}${renderGoalOutcome(parsedResult?.goal, parsedResult?.goalTurns)}${renderFileChanges(parsedResult?.fileChanges, fileChangeOptions)}${renderBackgroundProcesses(parsedResult?.backgroundProcesses)}${renderDroppedFollowUps(parsedResult?.droppedFollowUps)}${renderNextTurnSettings(parsedResult?.nextTurnSettings)}${renderHookRuns(parsedResult?.hookRuns)}${renderAutoReviews(parsedResult?.autoReviews)}${renderCompactions(parsedResult?.compactions)}${renderCodexWarnings(parsedResult?.warnings)}`;
+  const footer = renderTaskFooter(parsedResult, meta?.jobId ?? undefined);
   const failed = Boolean(parsedResult?.failed);
   const failure = String(parsedResult?.failureMessage ?? "").trim();
   if (rawOutput) {
@@ -1097,8 +1119,20 @@ export function renderStoredJobResult(job, storedJob) {
         ? partialOutputLead(storedJob?.errorMessage ?? job.errorMessage ?? (status === "cancelled" ? "Cancelled." : ""))
         : "";
     return withTrailer(
-      `${unfinished}${withNewline(rawOutput)}${renderRequestedReasoning(storedJob?.result?.reasoningSummaryMode, storedJob?.result?.reasoningSummary)}${renderStructuredOutputError(storedJob?.result?.structuredOutputError)}${renderPlanNextStep(Boolean(storedJob?.result?.proposedPlan))}${renderCodexQuestions(storedJob?.result?.questions)}${renderGoalOutcome(storedJob?.result?.goal, storedJob?.result?.goalTurns)}${renderFileChanges(storedJob?.result?.fileChanges, { diffFile: storedJob?.result?.diffFile ?? null, undoFile: storedJob?.result?.undoFile ?? null, undoUnreported: storedJob?.result?.undoUnreported ?? [], jobId: job.id })}${renderBackgroundProcesses(storedJob?.result?.backgroundProcesses)}${renderDroppedFollowUps(storedJob?.result?.droppedFollowUps)}${renderNextTurnSettings(storedJob?.result?.nextTurnSettings)}${renderHookRuns(storedJob?.result?.hookRuns)}${renderAutoReviews(storedJob?.result?.autoReviews)}${renderCompactions(storedJob?.result?.compactions)}${renderCodexWarnings(storedJob?.result?.warnings)}`
+      `${unfinished}${withNewline(rawOutput)}${renderTaskFooter(storedJob?.result, job.id)}`
     );
+  }
+
+  // A saved rescue result can have a goal or questions even when the last turn gave no answer.
+  // Rebuild its output so older records also get continuation commands that name the job.
+  const result = storedJob?.result;
+  if (typeof result?.rawOutput === "string" && (result.proposedPlan || result.questions?.length || result.goal)) {
+    const status = storedJob.status ?? job.status;
+    return withTrailer(renderTaskResult({
+      ...result,
+      failed: status === "cancelled" || status === "failed",
+      failureMessage: storedJob.errorMessage ?? job.errorMessage ?? (status === "cancelled" ? "Cancelled." : "")
+    }, { jobId: job.id }));
   }
 
   if (storedJob?.rendered) {

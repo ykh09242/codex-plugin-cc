@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderCancelReport, renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
+import { renderCancelReport, renderReviewResult, renderStoredJobResult, renderTaskResult, renderUndoReport } from "../plugins/codex/scripts/lib/render.mjs";
 
 test("renderReviewResult degrades gracefully when JSON is missing required review fields", () => {
   const output = renderReviewResult(
@@ -93,6 +93,50 @@ test("a job without a stored result is shown with the log that has what its run 
     renderStoredJobResult({ ...job, status: "failed", errorMessage: "Codex failed." }, { id: "task-1", status: "failed", rendered: "Codex failed.\n" }),
     /Final output/
   );
+});
+
+test("an old rescue result with no last answer still targets its own job when continued", () => {
+  const output = renderStoredJobResult({ id: "task-a", status: "completed" }, {
+    rendered: "Continue it with /codex:rescue --resume --goal <what is left>.\n",
+    result: {
+      rawOutput: "",
+      earlierOutput: "Earlier progress.",
+      questions: [{ question: "Which backend?" }],
+      goal: { status: "budgetLimited", tokensUsed: 1000 },
+      goalTurns: 2
+    }
+  });
+  assert.match(output, /An earlier turn of this run had answered:\n\nEarlier progress\./);
+  assert.match(output, /\/codex:rescue --resume task-a <your answers>/);
+  assert.match(output, /\/codex:rescue --resume task-a --goal <what is left>/);
+  assert.doesNotMatch(output, /--resume --goal/);
+});
+
+test("task results and undo previews warn when the patch cannot verify attribution", () => {
+  const job = { id: "task-a", status: "completed" };
+  const result = {
+    rawOutput: "Changed a file.",
+    fileChanges: [{ path: "shared.txt", change: "modified" }],
+    diffFile: "diff.patch",
+    undoFile: "undo.json",
+    undoUnverified: true
+  };
+  for (const output of [renderTaskResult(result, { jobId: job.id }), renderStoredJobResult(job, { result })]) {
+    assert.match(output, /no Codex patch is available/);
+    assert.match(output, /edits made to those files by others during the run/);
+    assert.match(output, /\/codex:result task-a --diff/);
+    assert.match(output, /\/codex:undo task-a --dry-run/);
+  }
+  assert.doesNotMatch(renderTaskResult({ ...result, undoUnverified: false }, { jobId: job.id }), /no Codex patch/);
+
+  const report = { dryRun: true, unchanged: [], changedSince: [], notRestorable: [] };
+  const verified = { path: "verified.txt", reported: true, patchVerified: true };
+  const unreported = { path: "unreported.txt", reported: false };
+  const restore = [verified, { path: "shared.txt", reported: true }, unreported];
+  const preview = renderUndoReport(job, { ...report, restore });
+  assert.match(preview, /no Codex patch is available:\n {2}shared\.txt\nUndo also reverts any edits made to those same files by others during the run/);
+  assert.match(preview, /\/codex:result task-a --diff and \/codex:undo task-a --dry-run/);
+  assert.doesNotMatch(renderUndoReport(job, { ...report, restore: [verified, unreported] }), /no Codex patch/);
 });
 
 test("a cancel says when it could not signal the job's worker", () => {

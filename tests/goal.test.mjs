@@ -68,10 +68,12 @@ test("a goal that stops short says why and how to continue", () => {
   const result = run("node", [SCRIPT, "task", "--goal", "ship the parser fix"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^Out of budget\.\n/);
-  assert.match(
-    result.stdout,
-    /\nGoal: the goal stopped at its token budget after 2 turns \(2k tokens\)\.\nContinue it with \/codex:rescue --resume --goal <what is left>\.\n/
-  );
+  assert.match(result.stdout, /\nGoal: the goal stopped at its token budget after 2 turns \(2k tokens\)\.\n/);
+  const { job } = JSON.parse(run("node", [SCRIPT, "result", "--json"], { cwd: repo, env }).stdout);
+  const hint = `Continue it with /codex:rescue --resume ${job.id} --goal <what is left>.`;
+  assert.ok(result.stdout.includes(hint), result.stdout);
+  const saved = run("node", [SCRIPT, "result", job.id], { cwd: repo, env });
+  assert.ok(saved.stdout.includes(hint), saved.stdout);
 });
 
 test("cancel pauses a background goal so Codex stops starting turns", async () => {
