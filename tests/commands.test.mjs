@@ -63,7 +63,7 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /\(Recommended\)/);
   assert.match(source, /does not support staged-only review, unstaged-only review, or extra focus text/i);
   assert.match(source, /argument-hint:.*--commit <ref>/);
-  assert.match(source, /git show --shortstat --format= <ref>/);
+  assert.match(source, /git show --diff-merges=first-parent --shortstat --format= <ref> --/);
   assert.match(source, /does not take `--effort`, and it rejects unknown options/i);
 });
 
@@ -506,8 +506,8 @@ test("the review commands pre-approve the git commands of their size estimate in
       "Bash(git status --short --untracked-files=all)",
       "Bash(git diff --shortstat)",
       "Bash(git diff --shortstat --cached)",
-      "Bash(git symbolic-ref --short refs/remotes/origin/HEAD)",
-      "Bash(git branch --list main master trunk)"
+      "Bash(git symbolic-ref refs/remotes/origin/HEAD)",
+      "Bash(git show-ref main master trunk)"
     ]);
     for (const rule of git) {
       // A review changes nothing: a push, a reset or a commit asks first, like anywhere else. So
@@ -530,31 +530,14 @@ test("the review commands say which ref the estimate of a branch review compares
       source,
       /use `git diff --shortstat <ref>\.\.\.HEAD`, or `git diff --shortstat <default>\.\.\.HEAD` where no `--base` names a ref\./
     );
-    assert.match(source, /`git symbolic-ref --short refs\/remotes\/origin\/HEAD` prints it as `origin\/<name>`, and `<default>` is that `<name>`\./);
-    // What the companion does too (detectDefaultBranch): a clone made with `git clone -b <other>`
-    // has the remote's default branch and no local one, and the bare name is no revision there.
-    assert.match(
-      source,
-      /A clone can lack a local branch `<name>`: `git diff --shortstat <name>\.\.\.HEAD` then fails with `ambiguous argument`, and `<default>` is `origin\/<name>`, which the review compares with as well\./
-    );
-    // An origin/HEAD that outlived the branch it names, pruned on the remote: the companion goes
-    // on to the usual names then, and the text had no next step once both comparisons failed.
-    assert.match(
-      source,
-      /which the review compares with as well\. Where `git diff --shortstat origin\/<name>\.\.\.HEAD` fails the same way, `origin\/HEAD` names a branch that is gone: go on as where `git symbolic-ref` fails\. Where `git symbolic-ref` fails,/
-    );
-    // Without origin/HEAD, and then without any of the usual names: the estimate ends there,
-    // with a recommendation, and no other git command is tried.
-    assert.match(
-      source,
-      /Where `git symbolic-ref` fails, `<default>` is the first of `main`, `master` and `trunk` that `git branch --list main master trunk` lists\. Where it lists none of them either, the size is unclear: recommend background and look no further\./
-    );
-    // The companion looks on the remote for each name before the next (detectDefaultBranch), and
-    // the estimate's one command lists local branches only: the text says where the two differ.
-    assert.match(
-      source,
-      /The review itself looks for each of those names on the remote as well before it goes on to the next: it can find a default branch where none is listed here, or compare with the `origin\/<name>` of an earlier name than the branch listed\. The estimate only decides what to recommend\./
-    );
+    assert.ok(source.includes("`git show --diff-merges=first-parent --shortstat --format= <ref> --`"));
+    assert.ok(source.includes("`git symbolic-ref refs/remotes/origin/HEAD`"));
+    const local = source.indexOf("`git diff --shortstat refs/heads/<name>...HEAD --`");
+    const remote = source.indexOf("`git diff --shortstat refs/remotes/origin/<name>...HEAD --`");
+    const fallback = source.indexOf("`git show-ref main master trunk`");
+    assert.ok(local >= 0 && remote > local && fallback > remote);
+    assert.ok(source.includes("check for an exact `refs/heads/<name>` then `refs/remotes/origin/<name>`"));
+    assert.match(source, /Ignore tags\. If none match, recommend background and look no further\./);
     assert.match(source, /A clean working tree alone never means that there is nothing to review\./);
   }
 });

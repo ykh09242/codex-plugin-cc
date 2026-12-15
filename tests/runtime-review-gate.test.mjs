@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
 import { SCRIPT, STOP_HOOK, SESSION_HOOK, initCommittedRepo, runStopHook, countGateTurns, repoWithTwoCommits } from "./runtime-helpers.mjs";
 
 test("stop hook reviews with the configured model and effort through a prompt file", () => {
@@ -98,6 +100,84 @@ test("stop hook skips the Codex review when nothing changed since its last revie
   const committed = runStopHook(repo, binDir, {});
   assert.equal(JSON.parse(committed.stdout).decision, "block");
   assert.equal(countGateTurns(binDir), turnsAfterFirst + 2);
+});
+
+test("stop hook announces each already-running job of the session once", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const state = resolveStateDir(repo);
+  fs.mkdirSync(state, { recursive: true });
+  const logFile = path.join(state, "active.log");
+  fs.writeFileSync(logFile, "running\n");
+  const jobs = ["older", "newer", "other"].map((id, index) => ({
+    id, jobClass: "task", status: "running", sessionId: id === "other" ? "elsewhere" : "sess-gate",
+    logFile, createdAt: new Date(1000 * index).toISOString(), updatedAt: new Date(1000 * index).toISOString()
+  }));
+  fs.writeFileSync(path.join(state, "state.json"), JSON.stringify({ version: 1, config: { stopReviewGate: false }, jobs }));
+  const stop = () => {
+    const result = runStopHook(repo, binDir, {});
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  assert.match(JSON.parse(stop()).systemMessage, /cancel newer/);
+  assert.match(JSON.parse(stop()).systemMessage, /cancel older/);
+  assert.equal(stop(), "");
+});
+
+test("stop hook reviews another edit inside an already dirty gitlink", () => {
+  const repo = initCommittedRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const nested = path.join(repo, "lib");
+  fs.mkdirSync(nested);
+  initGitRepo(nested);
+  const file = path.join(nested, "file.txt");
+  fs.writeFileSync(file, "initial\n");
+  for (const cwd of [nested, repo]) {
+    assert.equal(run("git", ["add", "."], { cwd }).status, 0);
+    assert.equal(run("git", ["commit", "-m", "track"], { cwd }).status, 0);
+  }
+  assert.match(run("git", ["ls-files", "--stage", "lib"], { cwd: repo }).stdout, /^160000 /);
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(setup.status, 0, setup.stderr);
+  fs.writeFileSync(file, "edit\n");
+  assert.equal(JSON.parse(runStopHook(repo, binDir, {}).stdout).decision, "block");
+  const before = countGateTurns(binDir);
+  fs.writeFileSync(file, "a longer edit\n");
+  const second = runStopHook(repo, binDir, { stop_hook_active: true });
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(countGateTurns(binDir), before + 1);
+});
+
+test("both review modes compare against the default branch even with a same-name tag", () => {
+  const repo = repoWithTwoCommits();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const git = (...args) => {
+    const result = run("git", args, { cwd: repo });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const base = git("rev-parse", "HEAD");
+  git("checkout", "-b", "topic");
+  git("tag", "main", "HEAD~1");
+  fs.writeFileSync(path.join(repo, "topic.txt"), "topic\n");
+  git("add", "topic.txt");
+  git("commit", "-m", "topic");
+  const state = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  const native = run("node", [SCRIPT, "review"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(native.status, 0, native.stderr);
+  const branch = state().lastReviewStart.target.branch;
+  assert.equal(branch, "refs/heads/main");
+  assert.equal(git("merge-base", "HEAD", branch), base);
+  const adversarial = run("node", [SCRIPT, "adversarial-review", "--scope", "branch"], { cwd: repo, env: buildEnv(binDir) });
+  assert.equal(adversarial.status, 0, adversarial.stderr);
+  assert.match(state().lastTurnStart.prompt, /topic\.txt/);
+  assert.doesNotMatch(state().lastTurnStart.prompt, /src\/app\.js/);
+  const context = collectReviewContext(repo, resolveReviewTarget(repo, { scope: "branch" }));
+  assert.equal(context.comparison.mergeBase, base);
+  assert.deepEqual(context.changedFiles, ["topic.txt"]);
 });
 
 test("stop hook stops blocking after the configured number of blocks in a row", () => {

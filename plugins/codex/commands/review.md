@@ -2,7 +2,7 @@
 description: Run a Codex code review against local git state
 argument-hint: '[--wait|--background] [--base <ref> | --commit <ref>] [--scope auto|working-tree|branch] [--model <model>]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git status --short --untracked-files=all), Bash(git diff --shortstat), Bash(git diff --shortstat --cached), Bash(git symbolic-ref --short refs/remotes/origin/HEAD), Bash(git branch --list main master trunk), AskUserQuestion
+allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git status --short --untracked-files=all), Bash(git diff --shortstat), Bash(git diff --shortstat --cached), Bash(git symbolic-ref refs/remotes/origin/HEAD), Bash(git show-ref main master trunk), AskUserQuestion
 ---
 
 Run a Codex review through the shared built-in reviewer.
@@ -19,11 +19,13 @@ Execution mode rules:
 - If the raw arguments include `--wait`, do not ask. Run the review in the foreground.
 - If the raw arguments include `--background`, do not ask. Run the review in a Claude background task.
 - Otherwise, estimate the review size before asking:
-  - With `--commit <ref>` the review covers that one commit: use `git show --shortstat --format= <ref>`.
+  - With `--commit <ref>` estimate the changes against the first parent, including for merges. Use `git show --diff-merges=first-parent --shortstat --format= <ref> --`.
   - With `--base <ref>` or `--scope branch` it covers the branch, against that ref or against the repository's default branch: use `git diff --shortstat <ref>...HEAD`, or `git diff --shortstat <default>...HEAD` where no `--base` names a ref.
   - Otherwise start with `git status --short --untracked-files=all`. If it lists anything, or with `--scope working-tree`, the review covers the working tree: also inspect both `git diff --shortstat --cached` and `git diff --shortstat`, and treat untracked files or directories as reviewable work even when `git diff --shortstat` is empty.
   - If it lists nothing and the arguments have no `--scope working-tree`, the review covers the branch against the repository's default branch instead: estimate that with `git diff --shortstat <default>...HEAD`. A clean working tree alone never means that there is nothing to review.
-  - The default branch is the one `origin/HEAD` names: `git symbolic-ref --short refs/remotes/origin/HEAD` prints it as `origin/<name>`, and `<default>` is that `<name>`. A clone can lack a local branch `<name>`: `git diff --shortstat <name>...HEAD` then fails with `ambiguous argument`, and `<default>` is `origin/<name>`, which the review compares with as well. Where `git diff --shortstat origin/<name>...HEAD` fails the same way, `origin/HEAD` names a branch that is gone: go on as where `git symbolic-ref` fails. Where `git symbolic-ref` fails, `<default>` is the first of `main`, `master` and `trunk` that `git branch --list main master trunk` lists. Where it lists none of them either, the size is unclear: recommend background and look no further. The review itself looks for each of those names on the remote as well before it goes on to the next: it can find a default branch where none is listed here, or compare with the `origin/<name>` of an earlier name than the branch listed. The estimate only decides what to recommend.
+  - To find `<default>`, run `git symbolic-ref refs/remotes/origin/HEAD`. For a result of `refs/remotes/origin/<name>`, try `git diff --shortstat refs/heads/<name>...HEAD --` first. If the local branch is missing, try `git diff --shortstat refs/remotes/origin/<name>...HEAD --`. Keep full refs so a tag with the same name cannot change the estimate.
+  - If `origin/HEAD` is missing or neither branch exists, use `git show-ref main master trunk`. For each of `main`, `master` and `trunk` in order, check for an exact `refs/heads/<name>` then `refs/remotes/origin/<name>` and use the first match as `<default>`. Ignore tags. If none match, recommend background and look no further.
+  - Treat ref names as literal single arguments. If a ref looks like an option or cannot be quoted safely, skip the estimate and recommend background.
   - Run the git commands of this estimate the way they are written here, and no other git command: they only read, and a review changes nothing in the repository.
   - Only conclude there is nothing to review when the scope the review covers is actually empty.
   - Recommend waiting only when the review is clearly tiny, roughly 1-2 files total and no sign of a broader directory-sized change.

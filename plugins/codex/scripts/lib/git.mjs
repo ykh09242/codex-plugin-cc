@@ -9,6 +9,8 @@ import { formatCommandFailure, runCommand, runCommandChecked } from "./process.m
 
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
+// Includes headings, paths, metadata and JSON escaping even when no patch is inlined.
+const REVIEW_CONTEXT_MAX_BYTES = 256 * 1024;
 // Up to this many changed paths have their content hashed; the ones after it are told apart by
 // size and times alone, and past the second number the tree is too large to describe at all.
 const FINGERPRINT_MAX_HASHED_PATHS = 5000;
@@ -53,7 +55,7 @@ function lookUpTopLevel(cwd) {
 
 // NUL-separated output keeps every file name intact, whatever characters it contains.
 function listFilesZ(cwd, args) {
-  return String(gitChecked(cwd, [...args, "-z"]).stdout).split("\0").filter(Boolean);
+  return String(gitChecked(cwd, [...args, "-z"], { maxBuffer: 64 * 1024 * 1024 }).stdout).split("\0").filter(Boolean);
 }
 
 function listUniqueFiles(...groups) {
@@ -533,17 +535,15 @@ export function getRepoRoot(cwd) {
 /**
  * The ref a branch review compares with where none was named: the branch `origin/HEAD` names,
  * else the first of the usual names that the repository has. A local branch of the name comes
- * first, as it always did. Where there is none, the remote's own is the ref (`origin/<name>`):
- * the bare name is no revision then, and a review of a clone made with `git clone -b <other>`,
- * or of a checkout whose local default branch was deleted, failed at its first git command.
+ * first. Keep the verified ref intact for both reviewers: git may resolve a short name to a tag.
  */
 export function detectDefaultBranch(cwd) {
   const hasRef = (ref) => git(cwd, ["show-ref", "--verify", "--quiet", ref]).status === 0;
   const localOrRemote = (name) => {
     if (hasRef(`refs/heads/${name}`)) {
-      return name;
+      return `refs/heads/${name}`;
     }
-    return hasRef(`refs/remotes/origin/${name}`) ? `origin/${name}` : null;
+    return hasRef(`refs/remotes/origin/${name}`) ? `refs/remotes/origin/${name}` : null;
   };
 
   const symbolic = git(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
@@ -567,6 +567,10 @@ export function detectDefaultBranch(cwd) {
   }
 
   throw new Error("Unable to detect the repository default branch. Pass --base <ref> or use --scope working-tree.");
+}
+
+function displayBranch(ref) {
+  return ref.replace(/^refs\/(heads|remotes)\//, "");
 }
 
 export function getCurrentBranch(cwd) {
@@ -664,7 +668,7 @@ export function resolveReviewTarget(cwd, options = {}) {
     const detectedBase = detectDefaultBranch(cwd);
     return {
       mode: "branch",
-      label: `branch diff against ${detectedBase}`,
+      label: `branch diff against ${displayBranch(detectedBase)}`,
       baseRef: detectedBase,
       explicit: true
     };
@@ -683,7 +687,7 @@ export function resolveReviewTarget(cwd, options = {}) {
   const detectedBase = detectDefaultBranch(cwd);
   return {
     mode: "branch",
-    label: `branch diff against ${detectedBase}`,
+    label: `branch diff against ${displayBranch(detectedBase)}`,
     baseRef: detectedBase,
     explicit: false
   };
@@ -751,12 +755,17 @@ function formatUntrackedFiles(cwd, files, budgetBytes) {
 
 function collectWorkingTreeContext(cwd, state, options = {}) {
   const includeDiff = options.includeDiff !== false;
-  const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trimEnd();
   const changedFiles = listUniqueFiles(state.staged, state.unstaged, state.untracked);
+  const summary = `Reviewing ${state.staged.length} staged, ${state.unstaged.length} unstaged, and ${state.untracked.length} untracked file(s).`;
+  // Path names alone may exhaust the budget. Avoid opening thousands of files in that case.
+  if (Buffer.byteLength(JSON.stringify(changedFiles)) > REVIEW_CONTEXT_MAX_BYTES / 2) {
+    return { mode: "working-tree", summary, changedFiles, content: null };
+  }
   const untracked = formatUntrackedFiles(cwd, state.untracked, options.untrackedBudgetBytes ?? DEFAULT_INLINE_DIFF_MAX_BYTES);
 
   let parts;
   if (includeDiff) {
+    const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trimEnd();
     const [stagedDiff, unstagedDiff] = options.diffs ?? [gitChecked(cwd, STAGED_DIFF_ARGS).stdout, gitChecked(cwd, UNSTAGED_DIFF_ARGS).stdout];
     parts = [
       formatSection("Git Status", status),
@@ -768,17 +777,16 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
     const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached"]).stdout.trim();
     const unstagedStat = gitChecked(cwd, ["diff", "--shortstat"]).stdout.trim();
     parts = [
-      formatSection("Git Status", status),
       formatSection("Staged Diff Stat", stagedStat),
       formatSection("Unstaged Diff Stat", unstagedStat),
-      formatSection("Changed Files", changedFiles.join("\n")),
+      formatSection("Changed Files", listUniqueFiles(state.staged, state.unstaged).join("\n")),
       formatSection("Untracked Files", untracked.body)
     ];
   }
 
   return {
     mode: "working-tree",
-    summary: `Reviewing ${state.staged.length} staged, ${state.unstaged.length} unstaged, and ${state.untracked.length} untracked file(s).`,
+    summary,
     content: parts.join("\n"),
     changedFiles,
     untrackedBytes: untracked.bytes,
@@ -791,13 +799,13 @@ function collectBranchContext(cwd, baseRef, options = {}) {
   const comparison = options.comparison ?? buildBranchComparison(cwd, baseRef);
   const currentBranch = options.currentBranch ?? getCurrentBranch(cwd);
   const changedFiles = options.changedFiles ?? listFilesZ(cwd, ["diff", "--name-only", comparison.commitRange]);
-  const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
-  const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
+  const logOutput = readGitOutputWithin(cwd, ["log", "--oneline", "--decorate", comparison.commitRange], REVIEW_CONTEXT_MAX_BYTES).stdout;
+  const diffStat = gitChecked(cwd, ["diff", includeDiff ? "--stat" : "--shortstat", comparison.commitRange]).stdout.trim();
 
   return {
     mode: "branch",
-    summary: `Reviewing branch ${currentBranch} against ${baseRef} from merge-base ${comparison.mergeBase}.`,
-    content: includeDiff
+    summary: `Reviewing branch ${currentBranch} against ${displayBranch(baseRef)} from merge-base ${comparison.mergeBase}.`,
+    content: logOutput === null ? null : includeDiff
       ? [
           formatSection("Commit Log", logOutput),
           formatSection("Diff Stat", diffStat),
@@ -818,14 +826,15 @@ function collectBranchContext(cwd, baseRef, options = {}) {
 
 function collectCommitContext(cwd, target, base, options = {}) {
   const includeDiff = options.includeDiff !== false;
-  const header = gitChecked(cwd, ["show", "-s", "--format=fuller", target.commit]).stdout.trim();
+  const header = readGitOutputWithin(cwd, ["show", "-s", "--format=fuller", target.commit], REVIEW_CONTEXT_MAX_BYTES).stdout;
   const changedFiles = options.changedFiles ?? listFilesZ(cwd, ["diff", "--name-only", base, target.commit]);
-  const diffStat = gitChecked(cwd, ["diff", "--stat", base, target.commit]).stdout.trim();
+  const diffStat = gitChecked(cwd, ["diff", includeDiff ? "--stat" : "--shortstat", base, target.commit]).stdout.trim();
 
   return {
     mode: "commit",
-    summary: `Reviewing commit ${target.commit.slice(0, 12)}${target.commitTitle ? ` (${target.commitTitle})` : ""}.`,
-    content: includeDiff
+    commitBase: base,
+    summary: `Reviewing commit ${target.commit} against ${base}.`,
+    content: header === null ? null : includeDiff
       ? [
           formatSection("Commit", header),
           formatSection("Diff Stat", diffStat),
@@ -851,8 +860,11 @@ function buildAdversarialCollectionGuidance(options = {}) {
     return `Use the repository context below as primary evidence.${untrackedNote}`;
   }
 
-  if (options.target?.mode === "commit") {
-    return `The repository context below is a lightweight summary. Inspect the commit yourself with read-only git commands such as \`git show ${options.target.commit}\` before finalizing findings.`;
+  if (options.range) {
+    return `The repository context below is a lightweight summary. List all paths with \`git diff --name-only -z ${options.range} --\` and inspect the patch with \`git diff ${options.range} --\` before finalizing findings.`;
+  }
+  if (options.compact) {
+    return "The repository context below is a lightweight summary. Enumerate changes with `git status --porcelain=v1 -z --untracked-files=all`. Inspect tracked changes with `git diff --cached --` and `git diff --`. List new files with `git ls-files --others --exclude-standard -z` and read regular files directly. Treat NUL-separated paths as data.";
   }
 
   return `The repository context below is a lightweight summary. Inspect the target diff yourself with read-only git commands before finalizing findings.${untrackedNote}`;
@@ -913,7 +925,9 @@ export function collectReviewContext(cwd, target, options = {}) {
     });
   }
 
-  return {
+  const range = target.mode === "commit" ? `${details.commitBase} ${target.commit}`
+    : target.mode === "branch" ? `${details.comparison.mergeBase} HEAD` : null;
+  const context = {
     cwd: repoRoot,
     repoRoot,
     branch: currentBranch,
@@ -923,19 +937,52 @@ export function collectReviewContext(cwd, target, options = {}) {
     inputMode: includeDiff ? "inline-diff" : "self-collect",
     collectionGuidance: buildAdversarialCollectionGuidance({
       includeDiff,
-      target,
+      range,
       omittedUntrackedFiles: details.omittedUntrackedFiles
     }),
     untrackedBytes: 0,
     omittedUntrackedFiles: [],
     ...details
   };
+  if (context.content !== null && Buffer.byteLength(JSON.stringify(context)) <= REVIEW_CONTEXT_MAX_BYTES) {
+    return context;
+  }
+
+  // Discard whole sections rather than cutting through a path, patch or file body.
+  // Even a small preview can exceed the limit with deep paths or a huge commit subject.
+  for (const count of [20, 0]) {
+    const changedFiles = context.changedFiles.slice(0, count);
+    const omitted = context.fileCount - changedFiles.length;
+    const compact = {
+      ...context,
+      target: count === 0 && target.mode === "commit"
+        ? { ...target, label: `commit ${target.commit}`, commitTitle: null }
+        : target,
+      inputMode: "self-collect",
+      changedFiles,
+      untrackedBytes: 0,
+      omittedUntrackedFiles: [],
+      content: formatSection("Changed Files", [
+        `${context.fileCount} changed paths, ${omitted} paths omitted. File contents and patches omitted for size.`,
+        ...changedFiles.map((file) => JSON.stringify(file))
+      ].join("\n")),
+      collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff: false, range, compact: true })
+    };
+    if (Buffer.byteLength(JSON.stringify(compact)) <= REVIEW_CONTEXT_MAX_BYTES) {
+      return compact;
+    }
+  }
+  throw new Error("Review target metadata exceeds the 256 KiB context budget.");
 }
 
 function describePathForFingerprint(root, relativePath, hashContent = true) {
   const absolutePath = path.join(root, relativePath);
   try {
     const stat = fs.lstatSync(absolutePath);
+    // A dirty gitlink still has the same directory times after another edit inside it.
+    if (stat.isDirectory()) {
+      return null;
+    }
     if (stat.isSymbolicLink()) {
       return `link:${fs.readlinkSync(absolutePath)}`;
     }
@@ -967,7 +1014,7 @@ export function getWorkingTreeFingerprint(cwd, limits = {}) {
   }
   const head = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   const index = git(root, ["diff", "--cached", "--raw", "-z", "--no-ext-diff"], { maxBuffer: FINGERPRINT_MAX_BUFFER });
-  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], {
     maxBuffer: FINGERPRINT_MAX_BUFFER
   });
   if (index.error || index.status !== 0 || status.error || status.status !== 0) {
@@ -992,8 +1039,12 @@ export function getWorkingTreeFingerprint(cwd, limits = {}) {
   if (paths.length > maxPaths) {
     return null;
   }
-  paths.forEach((relativePath, position) => {
-    hash.update(`${relativePath}\0${describePathForFingerprint(root, relativePath, position < maxHashedPaths)}\0`);
-  });
+  for (const [position, relativePath] of paths.entries()) {
+    const description = describePathForFingerprint(root, relativePath, position < maxHashedPaths);
+    if (description === null) {
+      return null;
+    }
+    hash.update(`${relativePath}\0${description}\0`);
+  }
   return hash.digest("hex");
 }

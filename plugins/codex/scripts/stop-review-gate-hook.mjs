@@ -19,9 +19,6 @@ const STOP_REVIEW_TIMEOUT_MS = 14 * 60 * 1000;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(SCRIPT_DIR, "..");
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
-// A running task is pointed out once per job in a session, not at every stop of a long run; this
-// many of the session's jobs are remembered.
-const MAX_NOTED_RUNNING_JOBS = 20;
 
 function readHookInput() {
   const raw = readStdinSync().trim();
@@ -192,17 +189,20 @@ function main() {
   const sessionKey = input.session_id || process.env[SESSION_ID_ENV] || "default";
 
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(reconcileStaleJobs(workspaceRoot), input));
-  const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
+  const active = jobs.filter((job) => job.status === "queued" || job.status === "running");
+  // Keep the IDs of active jobs only. A newer job must not hide an older one at every stop.
+  const gateSession = active.length || config.stopReviewGate ? getStopGateSession(workspaceRoot, sessionKey) : {};
+  const notedJobs = new Set(Array.isArray(gateSession.notedRunningJobs) ? gateSession.notedRunningJobs : []);
+  const unseen = active.find((job) => !notedJobs.has(job.id));
+  const runningJob = unseen ?? active[0];
   const runningTaskNote = runningJob
     ? `Codex task ${runningJob.id} is still running. Check /codex:status and use /codex:cancel ${runningJob.id} if you want to stop it before ending the session.`
     : null;
 
-  // Most stops have neither a running task nor the gate, and then there is no record to read.
-  const gateSession = runningJob || config.stopReviewGate ? getStopGateSession(workspaceRoot, sessionKey) : {};
-  const notedJobs = Array.isArray(gateSession.notedRunningJobs) ? gateSession.notedRunningJobs : [];
-  const unseenTaskNote = runningJob && !notedJobs.includes(runningJob.id) ? runningTaskNote : null;
-  // Saved by every path below that shows the note.
-  const noted = unseenTaskNote ? { notedRunningJobs: [...notedJobs, runningJob.id].slice(-MAX_NOTED_RUNNING_JOBS) } : {};
+  const unseenTaskNote = unseen ? runningTaskNote : null;
+  const noted = unseen
+    ? { notedRunningJobs: active.map((job) => job.id).filter((id) => id === unseen.id || notedJobs.has(id)) }
+    : {};
 
   if (!config.stopReviewGate) {
     if (unseenTaskNote) {

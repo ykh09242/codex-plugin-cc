@@ -62,15 +62,15 @@ test("default branch names with special characters are passed to git literally",
   const context = collectReviewContext(cwd, target);
 
   assert.equal(target.mode, "branch");
-  assert.equal(target.baseRef, branchName);
+  assert.equal(target.baseRef, `refs/heads/${branchName}`);
   assert.match(context.content, /Branch Diff/);
   assert.equal(fs.existsSync(helperOutputPath), false);
 
   // The same name where only the remote has the branch (see the next test): it reaches git as
-  // `origin/<name>`, still as one argument that no shell reads.
+  // `refs/remotes/origin/<name>`, still as one argument that no shell reads.
   run("git", ["branch", "-D", branchName], { cwd, shell: false });
   const remoteOnly = resolveReviewTarget(cwd, {});
-  assert.equal(remoteOnly.baseRef, `origin/${branchName}`);
+  assert.equal(remoteOnly.baseRef, `refs/remotes/origin/${branchName}`);
   assert.deepEqual(collectReviewContext(cwd, remoteOnly).changedFiles, ["app.js"]);
   assert.equal(fs.existsSync(helperOutputPath), false);
 });
@@ -95,9 +95,9 @@ test("a default branch that only the remote has is compared with as origin/<name
   // The bare name is no revision here: the review failed with "Not a valid object name main".
   const target = resolveReviewTarget(cwd, {});
   assert.equal(target.mode, "branch");
-  assert.equal(target.baseRef, "origin/main");
+  assert.equal(target.baseRef, "refs/remotes/origin/main");
   assert.equal(target.label, "branch diff against origin/main");
-  assert.equal(resolveReviewTarget(cwd, { scope: "branch" }).baseRef, "origin/main");
+  assert.equal(resolveReviewTarget(cwd, { scope: "branch" }).baseRef, "refs/remotes/origin/main");
   const context = collectReviewContext(cwd, target);
   assert.match(context.summary, /^Reviewing branch feature\/test against origin\/main from merge-base [0-9a-f]+\.$/);
   assert.deepEqual(context.changedFiles, ["app.js"]);
@@ -105,7 +105,7 @@ test("a default branch that only the remote has is compared with as origin/<name
 
   // A local branch of the name is what the review compares with, as it always was.
   run("git", ["branch", "--no-track", "main", "refs/remotes/origin/main"], { cwd });
-  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "main");
+  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "refs/heads/main");
 
   // origin/HEAD can name a branch that is gone, pruned on the remote: the usual names are tried.
   run("git", ["branch", "-D", "main"], { cwd });
@@ -113,9 +113,9 @@ test("a default branch that only the remote has is compared with as origin/<name
   assert.equal(run("git", ["symbolic-ref", "refs/remotes/origin/HEAD"], { cwd }).stdout.trim(), "refs/remotes/origin/main");
   assert.throws(() => resolveReviewTarget(cwd, {}), /Unable to detect the repository default branch\. Pass --base <ref> or use --scope working-tree\./);
   run("git", ["update-ref", "refs/remotes/origin/master", "feature/test~1"], { cwd });
-  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "origin/master");
+  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "refs/remotes/origin/master");
   run("git", ["branch", "--no-track", "master", "feature/test~1"], { cwd });
-  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "master");
+  assert.equal(resolveReviewTarget(cwd, {}).baseRef, "refs/heads/master");
 });
 
 test("a default branch with a slash in its name that only the remote has keeps its whole name", () => {
@@ -133,7 +133,7 @@ test("a default branch with a slash in its name that only the remote has keeps i
   run("git", ["commit", "-m", "change"], { cwd });
 
   const target = resolveReviewTarget(cwd, {});
-  assert.equal(target.baseRef, "origin/release/v1");
+  assert.equal(target.baseRef, "refs/remotes/origin/release/v1");
   assert.equal(target.label, "branch diff against origin/release/v1");
   assert.deepEqual(collectReviewContext(cwd, target).changedFiles, ["app.js"]);
 });
@@ -417,6 +417,86 @@ test("collectReviewContext keeps new files within the input budget and names the
     context.collectionGuidance,
     /88 new \(untracked\) file\(s\) are listed under "Untracked Files" without their content because of their size, and no git diff shows a new file: read each of them directly/
   );
+});
+
+test("serialized summaries stay bounded and expose a lossless way to recover omitted paths", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const git = (...args) => {
+    const result = run("git", args, { cwd });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  git("commit", "--allow-empty", "-m", "init");
+  git("checkout", "-b", "topic");
+  const files = Array.from({ length: 1100 }, (_, i) => `${String(i).padStart(4, "0")} ${"경로".repeat(28)}.txt`);
+  for (const name of files) {
+    fs.writeFileSync(path.join(cwd, name), "");
+  }
+  const check = (target, command) => {
+    const context = collectReviewContext(cwd, target);
+    assert.equal(context.inputMode, "self-collect");
+    assert.equal(context.fileCount, files.length);
+    const bytes = Buffer.byteLength(JSON.stringify(context));
+    assert.ok(bytes <= 256 * 1024, `context is ${bytes} bytes`);
+    assert.ok(context.changedFiles.length < files.length);
+    assert.ok(context.content.includes(`${files.length - context.changedFiles.length} paths omitted`));
+    assert.ok(context.collectionGuidance.includes(`git ${command.join(" ")}`));
+    assert.deepEqual(git(...command).split("\0").filter(Boolean), files);
+  };
+  check(resolveReviewTarget(cwd), ["ls-files", "--others", "--exclude-standard", "-z"]);
+  git("add", ".");
+  git("commit", "-q", "-m", "many paths");
+  const base = git("rev-parse", "HEAD^1").trim();
+  check(resolveReviewTarget(cwd), ["diff", "--name-only", "-z", base, "HEAD", "--"]);
+  const commit = resolveReviewTarget(cwd, { commit: "HEAD" });
+  check(commit, ["diff", "--name-only", "-z", base, commit.commit, "--"]);
+});
+
+test("an oversized commit title cannot overflow the compact self-collection fallback", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "first.txt"), "first\n");
+  run("git", ["add", "."], { cwd });
+  const commit = run("git", ["commit", "-F", "-"], { cwd, input: "제목".repeat(50000) });
+  assert.equal(commit.status, 0, commit.stderr);
+  const target = resolveReviewTarget(cwd, { commit: "HEAD" });
+  const context = collectReviewContext(cwd, target);
+  assert.equal(context.inputMode, "self-collect");
+  assert.ok(Buffer.byteLength(JSON.stringify(context)) <= 256 * 1024);
+  assert.equal(context.target.commit, target.commit);
+  assert.equal(context.target.commitTitle, null);
+  assert.ok(context.collectionGuidance.includes(`git diff ${context.commitBase} ${target.commit} --`));
+});
+
+test("merge commit estimates and self-collection match the first-parent diff", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const git = (...args) => {
+    const result = run("git", args, { cwd });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("commit", "--allow-empty", "-m", "init");
+  git("checkout", "-b", "topic");
+  const files = ["a", "b", "c"];
+  for (const name of files) {
+    fs.writeFileSync(path.join(cwd, name), "new\n");
+  }
+  git("add", ".");
+  git("commit", "-m", "three files");
+  git("checkout", "main");
+  git("merge", "--no-ff", "topic", "-m", "merge");
+  const target = resolveReviewTarget(cwd, { commit: "HEAD" });
+  const context = collectReviewContext(cwd, target);
+  const base = git("rev-parse", "HEAD^1");
+  assert.equal(context.inputMode, "self-collect");
+  assert.deepEqual(context.changedFiles, files);
+  assert.equal(context.summary, `Reviewing commit ${target.commit} against ${base}.`);
+  assert.ok(context.collectionGuidance.includes(`git diff ${base} ${target.commit} --`));
+  assert.equal(git("diff", "--name-only", base, target.commit, "--"), files.join("\n"));
+  assert.equal(git("show", "--diff-merges=first-parent", "--shortstat", "--format=", "HEAD", "--"),
+    git("diff", "--shortstat", base, target.commit, "--"));
 });
 
 test("collectReviewContext gives a new file only what the inlined diff left of the budget", () => {

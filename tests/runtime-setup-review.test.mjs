@@ -413,7 +413,7 @@ test("a review of a clean branch compares with the remote's default branch where
   // review failed on it itself: "Not a valid object name main".
   const review = run("node", [SCRIPT, "review"], { cwd: repo, env });
   assert.equal(review.status, 0, review.stderr);
-  assert.match(review.stdout, /Reviewed changes against origin\/main/);
+  assert.match(review.stdout, /Reviewed changes against refs\/remotes\/origin\/main/);
 
   const adversarial = run("node", [SCRIPT, "adversarial-review", "--scope", "branch"], { cwd: repo, env });
   assert.equal(adversarial.status, 0, adversarial.stderr);
