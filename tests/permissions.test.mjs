@@ -39,6 +39,14 @@ test("a built-in profile can be named without its colon", () => {
   assert.equal(readFakeState().lastThreadStart.permissions, ":workspace");
 });
 
+test("a partial profile list cannot authorize a built-in alias with a later namesake", () => {
+  const { repo, env, readFakeState } = setUp("long-permission-list");
+  const result = run("node", [SCRIPT, "task", "--permissions", "workspace", "fix it"], { cwd: repo, env });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /incomplete list for permissionProfile\/list/);
+  assert.equal(readFakeState().lastThreadStart, undefined);
+});
+
 test("--permissions applies when resuming a thread", () => {
   const { repo, env, readFakeState } = setUp();
   assert.equal(run("node", [SCRIPT, "task", "look around"], { cwd: repo, env }).status, 0);

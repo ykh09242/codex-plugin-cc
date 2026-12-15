@@ -81,6 +81,21 @@ test("setup shows features and MCP servers as the folder's own Codex config sets
   assert.doesNotMatch(text, /none configured/);
 });
 
+test("a folder override cannot inherit the global MCP server's tools or disabled state", () => {
+  const folder = { mcp_servers: { docs: { command: "other-docs" }, off: { command: "docs-mcp", enabled: true } } };
+  const { setup } = setUp("mcp-servers", { FAKE_CODEX_FOLDER_CONFIG: JSON.stringify(folder) });
+  const result = setup(["--json"]);
+  assert.equal(result.status, 0, result.stderr);
+  const servers = JSON.parse(result.stdout).mcpServers.servers;
+  for (const name of ["docs", "off"]) {
+    assert.deepEqual(servers.filter((server) => server.name === name), [
+      { name, plugin: null, tools: 0, state: "project", error: null }
+    ]);
+  }
+  assert.equal(servers.find((server) => server.name === "figma").tools, 1);
+  assert.equal(servers.find((server) => server.name === "broken").state, "failed");
+});
+
 test("setup lets the folder's config turn on what the user's config turns off", () => {
   // The user's config: goals off, step_model_switching on. The folder's says the opposite.
   const folderConfig = { features: { goals: true, step_model_switching: false, hooks: false } };
@@ -188,12 +203,34 @@ test("a model beyond the pages the plugin reads of Codex's list is left to Codex
   assert.equal(readFakeState().lastThreadStart.model, "gpt-rare");
 });
 
+test("setup distinguishes a pinned model outside the pages it read from an unavailable model", () => {
+  const { setup } = setUp("retiring-config-model", { FAKE_CODEX_MODEL_PAGES: "25" });
+  const result = setup(["--json"]);
+  assert.equal(result.status, 0, result.stderr);
+  const warnings = JSON.parse(result.stdout).modelWarnings;
+  assert.match(warnings.find((line) => line.includes("gpt-9-imaginary")), /incomplete/);
+  assert.ok(warnings.some((line) => /retiring gpt-5\.6-sol/.test(line)));
+});
+
+test("an unfinished search does not say there is no previous task", () => {
+  const { repo, binDir, env, readFakeState } = setUp("review-ok", { FAKE_CODEX_THREAD_PAGES: "1" });
+  const threads = Array.from({ length: 501 }, (_, index) => ({
+    id: `thr_${index}`, cwd: repo, updatedAt: 1000 - index,
+    name: index === 500 ? "Codex Companion Task: older" : "Notes on the Codex Companion Task list"
+  }));
+  fs.writeFileSync(path.join(binDir, "fake-codex-state.json"), JSON.stringify({ threads, appServerStarts: 0 }));
+  const result = run("node", [SCRIPT, "task", "--resume-last", "--json", "go on"], { cwd: repo, env });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /search.*incomplete/i);
+  assert.doesNotMatch(result.stderr, /No previous Codex/);
+  assert.equal(readFakeState().lastThreadResume, undefined);
+});
+
 test("--resume finds the plugin's thread on a later page of Codex's list", () => {
   const { repo, binDir, env, readFakeState } = setUp("review-ok", { FAKE_CODEX_THREAD_PAGES: "1" });
   // No job of the plugin's is recorded, so the thread is looked up in Codex by its title. Codex's
-  // search finds the words anywhere in a title: 25 newer threads mention them without being the
-  // plugin's, and fill the first page.
-  const others = Array.from({ length: 25 }, (_, index) => ({
+  // search finds the words anywhere in a title. The matching thread is the last one on page 25.
+  const others = Array.from({ length: 499 }, (_, index) => ({
     id: `thr_other_${index}`,
     cwd: repo,
     name: `Notes on the Codex Companion Task list ${index}`,

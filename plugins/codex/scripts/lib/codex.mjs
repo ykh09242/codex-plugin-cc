@@ -68,6 +68,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { readJsonFile } from "./fs.mjs";
 import {
@@ -1857,7 +1858,8 @@ export function checkModelRequest(catalog, { model = null, effort = null, fallba
       );
     }
   }
-  const target = findCatalogModel(catalog, model || fallbackModel) ?? (model ? null : catalog.models.find((entry) => entry.isDefault) ?? null);
+  const requested = model || fallbackModel;
+  const target = requested ? findCatalogModel(catalog, requested) : catalog.models.find((entry) => entry.isDefault) ?? null;
   if (effort && target && target.efforts.length > 0 && !target.efforts.includes(effort)) {
     throw new Error(
       `${target.model} does not take the "${effort}" reasoning effort. It takes: ${target.efforts.join(", ")}.`
@@ -2115,11 +2117,17 @@ async function listAllPages(client, method, params, request = (name, body) => cl
   let cursor = null;
   for (let page = 0; page < 10; page += 1) {
     const response = await request(method, { ...params, ...(cursor ? { cursor } : {}) });
-    items.push(...(response?.data ?? []));
+    if (!Array.isArray(response?.data)) {
+      throw new Error(`Codex returned an invalid list for ${method}.`);
+    }
+    items.push(...response.data);
     cursor = response?.nextCursor ?? null;
     if (!cursor) {
       break;
     }
+  }
+  if (cursor) {
+    throw Object.assign(new Error(`Codex returned an incomplete list for ${method} after 10 pages.`), { code: "INCOMPLETE_LIST" });
   }
   return items;
 }
@@ -2193,18 +2201,22 @@ async function readMcpServersFromClient(client, cwd) {
   try {
     const servers = await Promise.race([listAllPages(client, "mcpServerStatus/list", { detail: "toolsAndAuthOnly" }), timeout]);
     const disabled = new Set();
-    const projectOnly = [];
+    const projectServers = new Map();
     try {
       const configResponse = await client.request("config/read", { includeLayers: false, cwd });
       const listed = new Set(servers.map((server) => server.name));
-      for (const [name, entry] of Object.entries(configResponse?.config?.mcp_servers ?? {})) {
+      const entries = Object.entries(configResponse?.config?.mcp_servers ?? {});
+      // The threadless status list describes the user configuration. A project may reuse a
+      // server name for a different command, credentials or enabled flag.
+      const userConfig = entries.some(([name]) => listed.has(name))
+        ? await client.request("config/read", { includeLayers: false }).catch(() => null)
+        : null;
+      for (const [name, entry] of entries) {
         if (entry && entry.enabled === false) {
           disabled.add(name);
         }
-        // Without a thread Codex answers from the user's own config, so a server that only the
-        // folder's `.codex/config.toml` adds is missing from its list although runs here get it.
-        if (!listed.has(name)) {
-          projectOnly.push(describeProjectMcpServer(name, entry));
+        if (!listed.has(name) || !isDeepStrictEqual(entry, userConfig?.config?.mcp_servers?.[name])) {
+          projectServers.set(name, describeProjectMcpServer(name, entry));
         }
       }
     } catch {
@@ -2212,7 +2224,10 @@ async function readMcpServersFromClient(client, cwd) {
     }
     return {
       available: true,
-      servers: [...servers.map((server) => describeMcpServer(server, disabled)), ...projectOnly].sort((a, b) => a.name.localeCompare(b.name))
+      servers: [
+        ...servers.filter((server) => !projectServers.has(server.name)).map((server) => describeMcpServer(server, disabled)),
+        ...projectServers.values()
+      ].sort((a, b) => a.name.localeCompare(b.name))
     };
   } catch (error) {
     return { available: false, detail: readableCodexErrorMessage(error), servers: [] };
@@ -3400,7 +3415,11 @@ async function resolvePermissionProfile(client, cwd, requested) {
   let profiles;
   try {
     profiles = await listPermissionProfiles(client, cwd);
-  } catch {
+  } catch (error) {
+    // A later page may contain a user profile with the name of a built-in alias.
+    if (error?.code === "INCOMPLETE_LIST") {
+      throw error;
+    }
     return name;
   }
   const match = profiles.find((profile) => profile.id === name) ?? profiles.find((profile) => profile.id === `:${name}`);
@@ -3897,7 +3916,7 @@ export async function findLatestTaskThread(cwd) {
         return null;
       }
     }
-    return null;
+    throw new Error(`The Codex task thread search is incomplete after ${TASK_THREAD_SEARCH_MAX_PAGES} pages. Select a saved job with --resume <job-id> or --fork <job-id>.`);
   });
 }
 

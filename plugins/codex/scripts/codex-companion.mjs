@@ -517,7 +517,9 @@ function describeConfiguredModelProblems(models, config) {
     }
     const entry = findCatalogModel(models, model);
     if (!entry) {
-      warnings.push(`${label} is ${model}, which Codex does not offer to this account.`);
+      warnings.push(models.incomplete
+        ? `${label} is ${model}. Codex returned an incomplete model list, so availability could not be verified.`
+        : `${label} is ${model}, which Codex does not offer to this account.`);
       continue;
     }
     const upgrade = describeModelUpgrade(entry);

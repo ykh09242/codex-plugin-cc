@@ -1203,6 +1203,12 @@ rl.on("line", (line) => {
           send({ id: message.id, error: { code: -32601, message: "Unsupported method: permissionProfile/list" } });
           break;
         }
+        if (BEHAVIOR === "long-permission-list") {
+          const page = Number(message.params.cursor || 1);
+          const data = page === 1 ? PERMISSION_PROFILES : page === 11 ? [{ id: "workspace", allowed: false }] : [];
+          send({ id: message.id, result: { data, nextCursor: page < 11 ? String(page + 1) : null } });
+          break;
+        }
         // A profile of the user's own may carry a built-in one's name without its ":" prefix.
         const ownReadOnly = process.env.FAKE_CODEX_USER_READ_ONLY_PROFILE
           ? [{ id: "read-only", description: "Reads everywhere, writes under docs", allowed: true }]

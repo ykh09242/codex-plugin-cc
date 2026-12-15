@@ -57,6 +57,14 @@ test("checkModelRequest checks names and efforts against the catalog", () => {
   });
 });
 
+test("a saved model missing from a partial catalog does not inherit the listed default's limits", () => {
+  const catalog = { ...CATALOG, incomplete: true };
+  const result = checkModelRequest(catalog, { fallbackModel: "gpt-rare", effort: "high", speed: "fast" });
+  assert.equal(result.target, null);
+  assert.deepEqual(result.serviceTier, { id: "priority", label: "fast" });
+  assert.throws(() => checkModelRequest(catalog, { effort: "high" }), /gpt-6.2-sol does not take/);
+});
+
 test("task stops before starting a thread when Codex does not offer the model", () => {
   const { repo, env, readFakeState } = setUp();
   const result = run("node", [SCRIPT, "task", "--model", "gpt-6-lunar", "fix the bug"], { cwd: repo, env });
