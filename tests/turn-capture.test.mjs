@@ -277,7 +277,25 @@ test("a later turn's answer does not carry an earlier turn's parts, and a final 
   assert.doesNotMatch(result.stdout, /first turn/i);
 });
 
-test("an auto-review approval does not take the reason of an earlier denial", () => {
+test("an answer keeps distinct partial results even when their text occurs in the final paragraph", () => {
+  const repeated = {
+    method: "item/completed",
+    params: { threadId: "$thread", turnId: "$turn", item: { type: "agentMessage", id: "p1", phase: "partial_answer", text: "FAILED" } }
+  };
+  const { repo, env } = setUp([
+    { started: true },
+    { notify: repeated },
+    { notify: repeated },
+    { message: "Another failure.", phase: "partial_answer" },
+    { message: "0 FAILED checks on module Y." },
+    { end: "completed" }
+  ]);
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "FAILED\n\nAnother failure.\n\n0 FAILED checks on module Y.\n");
+});
+
+test("an auto-review warning without a review id is logged separately from every decision", () => {
   const review = (id, status, riskLevel, rationale, command) => ({
     method: "item/autoApprovalReview/completed",
     params: {
@@ -301,6 +319,7 @@ test("an auto-review approval does not take the reason of an earlier denial", ()
     // Codex can also send a denial's warning after the decision it belongs to.
     { notify: review("rev_c", "denied", "high", "Pushes to a remote nobody named.", "git push mirror") },
     { notify: warning("Automatic approval review denied (risk: high): Pushes to a remote nobody named.") },
+    { notify: review("rev_e", "denied", "medium", null, "other command") },
     { notify: review("rev_d", "approved", "low", "", "npm run lint") },
     { message: "Done." },
     { end: "completed" }
@@ -313,10 +332,11 @@ test("an auto-review approval does not take the reason of an earlier denial", ()
       status: "denied",
       riskLevel: "high",
       action: "rm -rf ../other",
-      rationale: "Automatic approval review denied (risk: high): Deletes files outside the workspace."
+      rationale: null
     },
     { status: "approved", riskLevel: "low", action: "npm test", rationale: null },
     { status: "denied", riskLevel: "high", action: "git push mirror", rationale: "Pushes to a remote nobody named." },
+    { status: "denied", riskLevel: "medium", action: "other command", rationale: null },
     { status: "approved", riskLevel: "low", action: "npm run lint", rationale: null }
   ]);
 
@@ -325,4 +345,5 @@ test("an auto-review approval does not take the reason of an earlier denial", ()
   const log = fs.readFileSync(job.logFile, "utf8");
   assert.match(log, /Auto-review warning\n[^\n]*Deletes files outside the workspace\./);
   assert.match(log, /Auto-review warning\n[^\n]*Pushes to a remote nobody named\./);
+  assert.equal((log.match(/Auto-review warning\n/g) ?? []).length, 2);
 });

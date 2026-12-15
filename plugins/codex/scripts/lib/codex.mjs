@@ -28,6 +28,7 @@
  *   readLatestTurn: (() => Promise<{ id: string, status: string, error?: unknown } | null>) | null,
  *   lastAgentMessage: string,
  *   lastAgentMessageId: string | null,
+ *   lastMessageIsPartial: boolean,
  *   partialAnswers: Array<{ id: string | null, text: string }>,
  *   earlierAnswer: string,
  *   reviewText: string,
@@ -39,13 +40,12 @@
  *   commandExecutions: ThreadItem[],
  *   tokenUsageByThread: Map<string, { baseline: Record<string, number>, total: Record<string, number> }>,
  *   modelReroute: { fromModel: string | null, toModel: string | null, reason: string | null } | null,
+ *   threadSettings: { model?: string | null, effort?: string | null, speed?: string | null },
  *   settingsChange: { model?: string, effort?: string, serviceTier?: string | null } | null,
  *   nextTurnSettings: { model?: string, effort?: string, serviceTier?: string | null } | null,
  *   hookRuns: Array<{ event: string, status: string, message: string | null, source: string | null }>,
  *   compactions: number,
  *   autoReviews: AutoReviewDecision[],
- *   guardianMessages: string[],
- *   guardianMessagesUsed: number,
  *   plan: Array<{ step: string, status: string }> | null,
  *   questions: Array<{ header: string | null, question: string, options: string[], assumed: boolean }>,
  *   proposedPlan: string | null,
@@ -533,6 +533,7 @@ function createTurnCaptureState(threadId, options = {}) {
     readLatestTurn: null,
     lastAgentMessage: "",
     lastAgentMessageId: null,
+    lastMessageIsPartial: false,
     // The parts of the current turn's answer Codex sent ahead of its last message.
     partialAnswers: [],
     // The answer of the last earlier turn of this run that gave one.
@@ -546,14 +547,13 @@ function createTurnCaptureState(threadId, options = {}) {
     commandExecutions: [],
     tokenUsageByThread: new Map(),
     modelReroute: null,
+    threadSettings: options.threadSettings ?? {},
     settingsChange: null,
     // Settings changed for the turns Codex starts next, which the running turn does not use.
     nextTurnSettings: null,
     hookRuns: [],
     compactions: 0,
     autoReviews: [],
-    guardianMessages: [],
-    guardianMessagesUsed: 0,
     plan: null,
     questions: [],
     proposedPlan: null,
@@ -574,8 +574,8 @@ function createTurnCaptureState(threadId, options = {}) {
 
 /**
  * The current turn's answer: the parts Codex marked as answer text while it worked
- * (`partial_answer`), in order, then its last message. A last message that already contains a
- * part shows it once.
+ * (`partial_answer`), in order, then its last message. Deduplicate a repeated item or a whole
+ * paragraph in the final answer, never a substring of another result.
  */
 function composeTurnAnswer(state) {
   const last = state.lastAgentMessage ?? "";
@@ -583,10 +583,15 @@ function composeTurnAnswer(state) {
   if (parts.length === 0) {
     return last;
   }
-  if (parts.some((part) => part.id === state.lastAgentMessageId)) {
+  if (state.lastMessageIsPartial) {
     return parts.map((part) => part.text).join("\n\n");
   }
-  return [...parts.filter((part) => !last.includes(part.text.trim())).map((part) => part.text), last].filter((text) => text.trim()).join("\n\n");
+  const paragraphs = (text) => `\n\n${text.trim().replace(/\r\n/g, "\n")}\n\n`;
+  const final = paragraphs(last);
+  const earlier = parts.filter((part) =>
+    !(part.id && part.id === state.lastAgentMessageId) && !final.includes(paragraphs(part.text))
+  );
+  return [...earlier.map((part) => part.text), last].filter((text) => text.trim()).join("\n\n");
 }
 
 /**
@@ -601,18 +606,23 @@ function beginLaterTurn(state, turnId) {
   }
   state.lastAgentMessage = "";
   state.lastAgentMessageId = null;
+  state.lastMessageIsPartial = false;
   state.partialAnswers = [];
   state.proposedPlan = null;
   state.finalAnswerSeen = false;
   state.unconfirmedLookups = 0;
   state.error = null;
   state.turnId = turnId ?? state.turnId;
-  if (state.nextTurnSettings) {
-    // Settings changed for the thread's next turns are this turn's.
-    const fields = describeChangedSettings(state.nextTurnSettings);
-    state.settingsChange = { ...state.settingsChange, ...state.nextTurnSettings };
+  if (state.nextTurnSettings || state.settingsChange || state.modelReroute) {
+    // A turn update can succeed even when the thread update fails. Only the latter persists.
+    const fields = state.nextTurnSettings ? describeChangedSettings(state.nextTurnSettings) : null;
+    state.threadSettings = { ...state.threadSettings, ...fields?.job };
+    state.settingsChange = null;
+    state.modelReroute = null;
     state.nextTurnSettings = null;
-    emitProgress(state.onProgress, `This turn runs with the settings changed earlier: ${fields.summary}.`, null, fields.job);
+    emitProgress(state.onProgress, fields
+      ? `This turn runs with the settings changed earlier: ${fields.summary}.`
+      : "This turn uses the thread's settings again.", null, { resetTurnSettings: true, ...state.threadSettings });
   }
 }
 
@@ -752,17 +762,12 @@ function describeAutoReviewAction(action) {
 function recordAutoReview(state, params) {
   const review = params?.review ?? {};
   const status = review.status ?? "unknown";
-  // A warning names no decision. One that arrived since the last decision can explain a request
-  // the reviewer turned down without a reason of its own; an approval has none to borrow, and a
-  // warning seen before an earlier decision belongs to that one.
-  const freshWarnings = state.guardianMessages.slice(state.guardianMessagesUsed);
-  state.guardianMessagesUsed = state.guardianMessages.length;
   const ownRationale = typeof review.rationale === "string" && review.rationale.trim() ? review.rationale : null;
   const decision = {
     status,
     riskLevel: review.riskLevel ?? null,
     action: describeAutoReviewAction(params?.action),
-    rationale: ownRationale ?? (status === "approved" ? null : freshWarnings.at(-1) ?? null)
+    rationale: ownRationale
   };
   state.autoReviews.push(decision);
   emitLogEvent(state.onProgress, {
@@ -1008,6 +1013,7 @@ function recordItem(state, item, lifecycle, threadId = null) {
       if (!threadId || threadId === state.threadId) {
         state.lastAgentMessage = item.text;
         state.lastAgentMessageId = item.id ?? null;
+        state.lastMessageIsPartial = lifecycle === "completed" && item.phase === "partial_answer";
         if (lifecycle === "completed" && item.phase === "partial_answer") {
           const part = state.partialAnswers.find((entry) => entry.id === (item.id ?? null) && entry.id !== null);
           if (part) {
@@ -1222,8 +1228,7 @@ function applyTurnNotification(state, message) {
       break;
     case "guardianWarning":
       if (message.params?.message) {
-        state.guardianMessages.push(message.params.message);
-        // Kept in the log as its own entry, whichever decision it turns out to explain.
+        // No review id connects this warning to a decision. It can arrive before or after one.
         emitLogEvent(state.onProgress, {
           message: `Auto-review warning: ${shorten(message.params.message, 96)}`,
           stderrMessage: null,
@@ -3782,6 +3787,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       {
         onProgress: options.onProgress,
         goalMode: Boolean(goal),
+        threadSettings: { model, effort, speed },
         // The first turn can end before Codex's notice that the goal is active is read (a short
         // turn, or a goal Codex took a moment to accept): what happened meanwhile is read only
         // after this, so that turn's end is seen as the goal's first turn, not as the run's end.
@@ -3824,7 +3830,10 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadId,
       turnId: turnState.turnId,
       // Settings changed by /codex:steer while the job ran are the ones it ends with.
-      ...applySettingsChange({ model: turnState.modelReroute?.toModel ?? model, effort, speed }, turnState.settingsChange),
+      ...applySettingsChange({
+        ...turnState.threadSettings,
+        model: turnState.modelReroute?.toModel ?? turnState.threadSettings.model
+      }, turnState.settingsChange),
       tokenUsage: summarizeTokenUsage(turnState),
       // The settings /codex:steer left for the thread's next turns, when this run's last turn kept its own.
       nextTurnSettings: turnState.nextTurnSettings ? describeChangedSettings(turnState.nextTurnSettings).job : null,

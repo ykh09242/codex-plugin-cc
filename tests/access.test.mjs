@@ -124,7 +124,7 @@ test("--auto-review routes Codex's requests to the reviewer and lists its decisi
       status: "denied",
       riskLevel: "high",
       action: "network access to paste.example:443",
-      rationale: "Automatic approval review denied (risk: high): Sends the repository to an unknown host."
+      rationale: null
     }
   ]);
   // The reviewer's verdicts are decisions, not warnings.

@@ -202,6 +202,34 @@ test("a change that reaches the running turn but not the next turns is reported 
   run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
 });
 
+test("a follow-up goes back to the thread's model, effort and speed after a turn-only change", async () => {
+  const releaseFile = path.join(makeTempDir(), "release-turn");
+  const { repo, env, jobId, running } = await startJob("queue-task", {
+    FAKE_CODEX_THREAD_SETTINGS_FAIL: "1",
+    FAKE_CODEX_TURN_RELEASE: releaseFile
+  });
+  const changed = run("node", [
+    SCRIPT, "steer", jobId, "--model", "gpt-6.2-astra", "--effort", "high", "--speed", "fast", "--queue", "update the docs"
+  ], { cwd: repo, env });
+  assert.equal(changed.status, 0, changed.stderr);
+  await waitFor(() => {
+    const live = readJob(repo, env, jobId);
+    return live.model === "gpt-6.2-astra" && live.effort === "high" && live.speed === "fast";
+  });
+  fs.writeFileSync(releaseFile, "");
+  const done = await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.status === "completed" ? job : null;
+  });
+  const stored = JSON.parse(run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env }).stdout).storedJob;
+  assert.equal(stored.result.rawOutput, "Follow-up handled: update the docs");
+  for (const field of ["model", "effort", "speed"]) {
+    assert.equal(done[field] ?? null, running[field] ?? null, `job.${field}`);
+    assert.equal(stored.result[field] ?? null, running[field] ?? null, `result.${field}`);
+  }
+  assert.equal(stored.result.nextTurnSettings, undefined);
+});
+
 test("a change that only reaches the next turns leaves the job on the settings its turn ran with", async () => {
   // The turn runs until this file exists, so the change is made while it runs.
   const releaseFile = path.join(makeTempDir(), "release-turn");
