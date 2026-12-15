@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { exportSnapshotFiles, readWorkingTreeFileStates, snapshotFileStates } from "./git.mjs";
+import { exportSnapshotFiles, readPatchedSnapshotFiles, readWorkingTreeFileStates, snapshotFileStates } from "./git.mjs";
 import { writeFileAtomic } from "./state.mjs";
 
 const MANIFEST_NAME = "manifest.json";
@@ -23,34 +23,99 @@ const SUBMODULE_MODE = "160000";
  * path, or null when nothing changed or git could not compare the snapshots.
  */
 export function recordUndoSnapshot(before, after, undoDir, options = {}) {
-  const reported = options.reportedPaths ? new Set([...options.reportedPaths].map(comparablePath)) : null;
   const states = snapshotFileStates(before, after);
   if (!states || states.length === 0) {
     return null;
   }
+  const paths = states.map((entry) => entry.path);
+  const reported = options.reportedPaths ? matchReportedPaths(before.root, paths, options.reportedPaths) : null;
+  const ignored = before.ignored ? new Set(before.ignored.map(comparablePath)) : null;
+  const patch = options.turnDiff?.trim() ? options.turnDiff : null;
+  const expected = patch ? readPatchedSnapshotFiles(before, patch, paths) : null;
   fs.rmSync(undoDir, { recursive: true, force: true });
   const savedDir = path.join(undoDir, SAVED_FILES_DIR);
   const toSave = states.filter((entry) => entry.before && entry.before.mode !== SUBMODULE_MODE).map((entry) => entry.path);
-  exportSnapshotFiles(before, toSave, savedDir);
-  const files = states.map((entry) => ({
-    path: entry.path,
-    before: entry.before,
-    after: entry.after,
-    saved: entry.before ? pathExists(path.join(savedDir, entry.path)) : true,
-    reported: reported ? reported.has(comparablePath(entry.path)) : true,
-    restored: false
-  }));
+  if (!exportSnapshotFiles(before, toSave, savedDir) || toSave.some((name) => !pathExists(path.join(savedDir, name)))) {
+    throw new Error("Git could not export a complete set of original files. No undo manifest was published.");
+  }
+  const files = states.map((entry) => {
+    const wasReported = !reported || reported.has(entry.path);
+    const movedFrom = options.reportedMoves?.get(entry.path) ?? entry.movedFrom;
+    // The file-change notification may have been lost even when we received a patch.
+    const checkPatch = patch && (wasReported || !expected || !sameState(expected.get(entry.path), entry.before));
+    const patchVerified = checkPatch ? Boolean(expected && sameState(expected.get(entry.path), entry.after)) : null;
+    let unsafeReason = null;
+    if (before.unverifiedPaths?.has(entry.path) || after.unverifiedPaths?.has(entry.path)) {
+      unsafeReason = "an index flag may have hidden the file's contents during the job";
+    } else if (!entry.before && (!ignored || wasIgnored(ignored, entry.path))) {
+      unsafeReason = "it may have existed before the job under an ignore rule";
+    } else if (entry.movedFrom && entry.movedFrom !== movedFrom) {
+      unsafeReason = "Git and Codex disagree about the original path of this move";
+    } else if (patchVerified === false) {
+      unsafeReason = "the reported patch could not account for its changes, possibly due to concurrent edits";
+    }
+    return {
+      ...entry,
+      ...(movedFrom ? { movedFrom } : {}),
+      saved: entry.before ? pathExists(path.join(savedDir, entry.path)) : true,
+      reported: wasReported,
+      patchVerified,
+      unsafeReason,
+      restored: false
+    };
+  });
   const manifestFile = path.join(undoDir, MANIFEST_NAME);
   fs.mkdirSync(undoDir, { recursive: true });
-  writeManifest(manifestFile, { version: 2, root: before.root, files });
+  writeManifest(manifestFile, { version: 3, root: before.root, files });
   return manifestFile;
 }
 
-// Codex names a file the way its edit spelled it. Where file names ignore case, that can differ
-// from the spelling git has; accented letters can be composed differently on any system.
+// A normalized spelling is only a hint. Two differently composed names can coexist on disk.
 function comparablePath(filePath) {
-  const normalized = String(filePath).normalize("NFC");
-  return process.platform === "win32" || process.platform === "darwin" ? normalized.toLowerCase() : normalized;
+  return filePath.normalize("NFC").toLowerCase();
+}
+
+function wasIgnored(ignored, filePath) {
+  const key = comparablePath(filePath);
+  if (ignored.has(key) || ignored.has(key + "/")) {
+    return true;
+  }
+  for (let slash = key.indexOf("/"); slash >= 0; slash = key.indexOf("/", slash + 1)) {
+    if (ignored.has(key.slice(0, slash + 1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchReportedPaths(root, paths, reportedPaths) {
+  const exact = new Set(paths);
+  const unique = new Map();
+  for (const filePath of paths) {
+    const key = comparablePath(filePath);
+    unique.set(key, unique.has(key) ? null : filePath);
+  }
+  const reported = new Set();
+  for (const filePath of reportedPaths) {
+    if (exact.has(filePath)) {
+      reported.add(filePath);
+      continue;
+    }
+    const candidate = unique.get(comparablePath(filePath));
+    if (candidate) {
+      try {
+        // Do not conflate two hard links, symlink targets, or names we cannot check anymore.
+        const left = fs.lstatSync(path.join(root, filePath), { bigint: true });
+        const right = fs.lstatSync(path.join(root, candidate), { bigint: true });
+        if (left.nlink === 1n && left.ino !== 0n && left.ino === right.ino && left.dev === right.dev) {
+          reported.add(candidate);
+        }
+      } catch {
+        // Without evidence of identity only the exact spelling qualifies.
+      }
+    }
+  }
+  return reported;
 }
 
 export function readUndoManifest(manifestFile) {
@@ -82,7 +147,7 @@ function sameState(left, right) {
  * - `restore`: still as the run left it, so undo can put back the earlier version
  * - `unchanged`: already back to the earlier version (undone by hand)
  * - `changedSince`: changed after the run; undo leaves it alone
- * - `notRestorable`: a submodule, or a file whose earlier version the plugin could not save
+ * - `notRestorable`: a submodule or a file whose earlier version or attribution is unsafe
  * - `notReported`: still as the run left it, but Codex did not report editing it; `options.all`
  *   puts these under `restore` instead. Manifests written before the plugin recorded this count
  *   every file as reported.
@@ -99,12 +164,25 @@ export function planUndo(manifest, options = {}) {
   if (!fs.existsSync(manifest.root)) {
     throw new Error(`The repository the job ran in is gone: ${manifest.root}.`);
   }
-  const currentFiles = readWorkingTreeFileStates(manifest.root, pending.map((entry) => entry.path));
+  const sources = new Map(manifest.files.filter((entry) => entry.before && !entry.after).map((entry) => [entry.path, entry]));
+  const candidates = pending.filter((entry) => {
+    // Legacy snapshots have no record of initially ignored files. Avoid reading their
+    // contents just to determine whether we can remove them.
+    const legacyAddition = !entry.before && (manifest.version ?? 0) < 3;
+    if (entry.unsafeReason || legacyAddition) {
+      plan.notRestorable.push({ ...entry, reason: entry.unsafeReason || "the old snapshot cannot establish that it was absent" });
+      return false;
+    }
+    return true;
+  });
+  const currentFiles = readWorkingTreeFileStates(manifest.root, candidates.flatMap((entry) =>
+    entry.movedFrom && sources.has(entry.movedFrom) ? [entry.path, entry.movedFrom] : [entry.path]
+  ));
   if (!currentFiles) {
     throw new Error(`Git could not read the working tree of ${manifest.root}.`);
   }
   const savedDir = options.manifestFile ? path.join(path.dirname(options.manifestFile), SAVED_FILES_DIR) : null;
-  for (const entry of pending) {
+  for (const entry of candidates) {
     const now = currentFiles.get(entry.path) ?? null;
     if (sameState(now, entry.before)) {
       plan.unchanged.push(entry);
@@ -122,14 +200,30 @@ export function planUndo(manifest, options = {}) {
       plan.restore.push(entry);
     }
   }
+  // A source already restored on a prior attempt might have changed again since then.
+  const writes = new Set(plan.restore.filter((entry) => entry.before && !entry.after).map((entry) => entry.path));
+  plan.restore = plan.restore.filter((entry) => {
+    if (!entry.movedFrom) {
+      return true;
+    }
+    const source = sources.get(entry.movedFrom);
+    if (source && !source.unsafeReason && (writes.has(source.path) || sameState(currentFiles.get(source.path), source.before))) {
+      return true;
+    }
+    plan.notRestorable.push({ ...entry, reason: moveBlocked(entry) });
+    return false;
+  });
   return plan;
 }
 
 const MISSING_SAVED_VERSION = "its saved earlier version is missing";
 
+function moveBlocked(entry) {
+  return `its original path ${entry.movedFrom} must be restored first`;
+}
+
 /**
- * Puts back the files the plan can restore: first it removes the files the run added (and the
- * folders that leaves empty), then it writes back the earlier version of the others. Marks each
+ * Removes independent additions, restores saved files, then handles move destinations. Marks each
  * file it put back, and each one already back by hand, in the manifest. Returns
  * `{ restored, failed }`.
  */
@@ -140,27 +234,40 @@ export function applyUndo(manifestFile, manifest, plan) {
   const failed = [];
   const done = new Set(plan.unchanged.map((entry) => entry.path));
 
-  const removals = plan.restore.filter((entry) => !entry.before);
-  const writes = plan.restore.filter((entry) => entry.before);
-  for (const entry of removals) {
+  const restore = (entry) => {
     const target = path.join(root, entry.path);
     try {
-      fs.rmSync(target, { force: true });
-      removeEmptyFolders(path.dirname(target), root);
+      if (entry.before) {
+        writeSavedFile(path.join(savedDir, entry.path), target, !entry.after);
+      } else {
+        fs.rmSync(target, { force: true });
+        removeEmptyFolders(path.dirname(target), root);
+      }
       restored.push(entry);
       done.add(entry.path);
     } catch (error) {
       failed.push({ ...entry, reason: error.message });
     }
-  }
-  for (const entry of writes) {
-    const target = path.join(root, entry.path);
-    try {
-      writeSavedFile(path.join(savedDir, entry.path), target);
-      restored.push(entry);
-      done.add(entry.path);
-    } catch (error) {
-      failed.push({ ...entry, reason: error.message });
+  };
+  const independent = plan.restore.filter((entry) => !entry.movedFrom);
+  independent.filter((entry) => !entry.before).forEach(restore);
+  independent.filter((entry) => entry.before).forEach(restore);
+
+  // Never delete the only copy of a move. Verify the write succeeded and both paths still
+  // match, even on retry or when a file appeared between planning and applying.
+  const destinations = plan.restore.filter((entry) => entry.movedFrom);
+  if (destinations.length) {
+    const sources = new Map(manifest.files.map((entry) => [entry.path, entry]));
+    const current = readWorkingTreeFileStates(root, destinations.flatMap((entry) => [entry.movedFrom, entry.path]));
+    for (const entry of destinations) {
+      const source = sources.get(entry.movedFrom);
+      if (!current || !source?.before || (!done.has(source.path) && !source.restored) || !sameState(current.get(source.path), source.before)) {
+        failed.push({ ...entry, reason: moveBlocked(entry) });
+      } else if (!sameState(current.get(entry.path), entry.after)) {
+        failed.push({ ...entry, reason: "the move destination changed during undo" });
+      } else {
+        restore(entry);
+      }
     }
   }
 
@@ -175,9 +282,9 @@ export function applyUndo(manifestFile, manifest, plan) {
 
 let stagedFiles = 0;
 
-// The earlier version is written beside the file and then moved over it, so the file as it is now
-// stays until its replacement is complete: a missing saved copy or a failed write loses nothing.
-function writeSavedFile(source, target) {
+// Create a deleted file exclusively. For a replacement, keep the current file in place
+// until its replacement is complete.
+function writeSavedFile(source, target, mustBeAbsent) {
   const saved = lstatOrNull(source);
   if (!saved) {
     throw new Error(MISSING_SAVED_VERSION);
@@ -186,6 +293,15 @@ function writeSavedFile(source, target) {
     throw new Error("a folder is in its place now");
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (mustBeAbsent) {
+    if (saved.isSymbolicLink()) {
+      fs.symlinkSync(fs.readlinkSync(source), target);
+    } else {
+      fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(target, saved.mode & 0o777);
+    }
+    return;
+  }
   const staged = path.join(path.dirname(target), `.codex-undo-${process.pid}-${Date.now().toString(36)}-${stagedFiles++}`);
   try {
     if (saved.isSymbolicLink()) {

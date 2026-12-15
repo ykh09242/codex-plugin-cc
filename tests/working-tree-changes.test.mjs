@@ -60,6 +60,72 @@ test("a writing task lists the files Codex changed with shell commands and keeps
   assert.equal(diffJson.diff, fs.readFileSync(payload.diffFile, "utf8"));
 });
 
+test("a patch write failure leaves the answer, the worker's status and its undo backup usable", () => {
+  const repo = initRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "mixed-edits");
+  run("git", ["config", "core.autocrlf", "false"], { cwd: repo });
+  const env = buildEnv(binDir);
+  const fault = path.join(binDir, "busy-patch.cjs");
+  fs.writeFileSync(fault, `
+    const fs = require("node:fs");
+    const write = fs.writeFileSync;
+    fs.writeFileSync = function(file, ...args) {
+      if (typeof file === "string" && file.endsWith(".diff")) {
+        throw Object.assign(new Error("patch file busy"), { code: "EBUSY" });
+      }
+      return write(file, ...args);
+    };
+  `);
+  const result = run("node", ["--require", fault, SCRIPT, "task", "--write", "--json", "format files"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  const answer = JSON.parse(result.stdout);
+  assert.ok(answer.rawOutput.trim());
+  assert.equal(answer.diffFile, null);
+  assert.match(answer.warnings.join("\n"), /patch file busy/);
+  assert.ok(fs.existsSync(answer.undoFile));
+  const stored = JSON.parse(run("node", [SCRIPT, "result", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(stored.job.status, "completed");
+  assert.equal(stored.storedJob.result.rawOutput, answer.rawOutput);
+  const undo = run("node", [SCRIPT, "undo"], { cwd: repo, env });
+  assert.equal(undo.status, 0, undo.stderr);
+  assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "hello\n");
+  assert.equal(fs.readFileSync(path.join(repo, "notes.txt"), "utf8"), "edited by someone else meanwhile\n");
+});
+
+test("a failed checkout cannot advertise a missing or partial backup as safe to restore", () => {
+  for (const partial of [false, true]) {
+    const repo = initRepo();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, "mixed-edits");
+    const env = buildEnv(binDir);
+    const fault = path.join(binDir, "partial-checkout.cjs");
+    fs.writeFileSync(fault, `
+      const cp = require("node:child_process");
+      const spawn = cp.spawnSync;
+      cp.spawnSync = (file, args, options) => {
+        if (file === "git" && args.includes("checkout-index")) {
+          const dest = args.find((arg) => arg.startsWith("--prefix=")).slice(9);
+          if (${partial}) require("node:fs").writeFileSync(dest + "README.md", "truncated");
+          return { status: 1, stdout: "", stderr: "checkout failed" };
+        }
+        return spawn(file, args, options);
+      };
+      require("node:module").syncBuiltinESMExports();
+    `);
+    const result = run("node", ["--require", fault, SCRIPT, "task", "--write", "--json", "format files"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    const answer = JSON.parse(result.stdout);
+    assert.ok(answer.rawOutput.trim());
+    assert.ok(fs.existsSync(answer.diffFile));
+    assert.match(answer.warnings.join("\n"), /could not save the undo backup/i);
+    assert.ok(!answer.undoFile);
+    const edited = fs.readFileSync(path.join(repo, "README.md"), "utf8");
+    run("node", [SCRIPT, "undo", "--all"], { cwd: repo, env });
+    assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), edited);
+  }
+});
+
 test("result --diff explains when a run saved no diff", () => {
   const repo = initRepo();
   const binDir = makeTempDir();

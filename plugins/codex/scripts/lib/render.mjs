@@ -1273,6 +1273,16 @@ export function renderUndoReport(job, report) {
   } else {
     lines.push(`${dryRun ? "/codex:undo would put back" : "Put back"} none of the files ${job.id}${title} changed.`, "");
   }
+  if (dryRun) {
+    const unverified = putBack.filter((entry) => entry.reported !== false && entry.patchVerified == null);
+    if (unverified.length > 0) {
+      lines.push("Undo uses file paths for the following files because no Codex patch is available:");
+      for (const entry of unverified) {
+        lines.push(`  ${entry.path}`);
+      }
+      lines.push(`Undo also reverts any edits made to those same files by others during the run. Review /codex:result ${job.id} --diff and /codex:undo ${job.id} --dry-run before applying it.`, "");
+    }
+  }
   if (report.unchanged.length > 0) {
     lines.push("Already back to how they were before the job:");
     for (const entry of report.unchanged) {

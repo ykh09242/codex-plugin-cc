@@ -1056,16 +1056,20 @@ async function executeReviewRun(request) {
 
 
 /**
- * Without a working tree snapshot (outside a Git repository), saves Codex's own diff of the edits
- * it made with its patch tool, for `/codex:result --diff`. Returns the file, or null.
+ * A patch is optional. A failed write must not lose the turn's answer or prevent an undo backup.
  */
-function recordCodexTurnDiff(workspaceRoot, turnDiff, jobId) {
-  if (!jobId || !turnDiff?.trim()) {
+function recordJobDiff(workspaceRoot, jobId, patch, warnings) {
+  if (!jobId || !patch?.trim()) {
     return null;
   }
-  const diffFile = resolveJobDiffFile(workspaceRoot, jobId);
-  fs.writeFileSync(diffFile, turnDiff, "utf8");
-  return diffFile;
+  try {
+    const diffFile = resolveJobDiffFile(workspaceRoot, jobId);
+    fs.writeFileSync(diffFile, patch, "utf8");
+    return diffFile;
+  } catch (error) {
+    warnings.push(`Could not save the diff for ${jobId}: ${error.message}`);
+    return null;
+  }
 }
 
 /**
@@ -1073,9 +1077,11 @@ function recordCodexTurnDiff(workspaceRoot, turnDiff, jobId) {
  * its edits relative to the folder it ran in, or in full when they are outside it.
  */
 function reportedRepoPaths(fileChangeList, workspaceRoot, repoRoot) {
-  const reported = new Set();
+  const reportedPaths = new Set();
+  const reportedMoves = new Map();
   const roots = [...new Set([repoRoot, realPathOrSelf(repoRoot)])];
   for (const entry of fileChangeList ?? []) {
+    const moveSources = new Map();
     for (const file of [entry.path, entry.movedTo]) {
       if (!file) {
         continue;
@@ -1086,14 +1092,20 @@ function reportedRepoPaths(fileChangeList, workspaceRoot, repoRoot) {
       for (const root of roots) {
         for (const candidate of candidates) {
           const relative = path.relative(root, candidate);
-          if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
-            reported.add(relative.split(path.sep).join("/"));
+          if (relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+            const name = relative.split(path.sep).join("/");
+            reportedPaths.add(name);
+            if (file === entry.path) {
+              moveSources.set(root, name);
+            } else if (moveSources.has(root)) {
+              reportedMoves.set(name, moveSources.get(root));
+            }
           }
         }
       }
     }
   }
-  return reported;
+  return { reportedPaths, reportedMoves };
 }
 
 function realPathOrSelf(target) {
@@ -1108,36 +1120,53 @@ function realPathOrSelf(target) {
  * Compares the working tree with the snapshot taken before the run and saves the patch next to the
  * job, for `/codex:result --diff`, and the earlier version of the changed files, for `/codex:undo`,
  * which also needs to know which of them Codex reported editing (`fileChangeList`).
- * Returns `{ root, changes, diffFile, undoFile, undoUnreported }`, or null without a snapshot.
+ * The turn's own patch helps distinguish other edits to the very same file.
  */
-function recordWorkingTreeChanges(workspaceRoot, before, jobId, fileChangeList = []) {
+function recordWorkingTreeChanges(workspaceRoot, before, jobId, result, warnings) {
   if (!before) {
     return null;
   }
-  const after = snapshotWorkingTree(workspaceRoot);
-  const changes = diffSnapshots(before, after);
+  let after;
+  let changes;
+  try {
+    after = snapshotWorkingTree(workspaceRoot);
+    changes = diffSnapshots(before, after);
+  } catch (error) {
+    warnings.push(`Could not compare the working tree for undo: ${error.message}`);
+    return null;
+  }
   if (!changes) {
+    warnings.push("Could not compare the working tree. No undo backup was created.");
     return null;
   }
   let diffFile = null;
   let undoFile = null;
-  const patch = changes.length > 0 && jobId ? snapshotPatch(before, after) : null;
-  if (patch) {
-    diffFile = resolveJobDiffFile(workspaceRoot, jobId);
-    fs.writeFileSync(diffFile, patch, "utf8");
-  }
   if (changes.length > 0 && jobId) {
     try {
       undoFile = recordUndoSnapshot(before, after, resolveJobUndoDir(workspaceRoot, jobId), {
-        reportedPaths: reportedRepoPaths(fileChangeList, workspaceRoot, before.root)
+        ...reportedRepoPaths(result.fileChangeList, workspaceRoot, before.root),
+        turnDiff: result.turnDiff
       });
-    } catch {
-      // The result stands without it; /codex:undo then says the job cannot be undone.
-      undoFile = null;
+      if (!undoFile) {
+        warnings.push(`No undo backup was created for ${jobId}.`);
+      }
+    } catch (error) {
+      warnings.push(`Could not save the undo backup for ${jobId}: ${error.message}`);
+    }
+    try {
+      const patch = snapshotPatch(before, after);
+      if (patch === null) {
+        warnings.push(`Git could not produce the diff for ${jobId}.`);
+      }
+      diffFile = recordJobDiff(workspaceRoot, jobId, patch, warnings);
+    } catch (error) {
+      warnings.push(`Could not generate the diff for ${jobId}: ${error.message}`);
     }
   }
-  const undoUnreported = (readUndoManifest(undoFile)?.files ?? []).filter((entry) => entry.reported === false).map((entry) => entry.path);
-  return { root: before.root, changes, diffFile, undoFile, undoUnreported };
+  const files = readUndoManifest(undoFile)?.files ?? [];
+  const undoUnreported = files.filter((entry) => !entry.unsafeReason && entry.reported === false).map((entry) => entry.path);
+  const undoUnverified = files.some((entry) => !entry.unsafeReason && entry.reported !== false && entry.patchVerified == null);
+  return { root: before.root, changes, diffFile, undoFile, undoUnreported, undoUnverified };
 }
 
 /**
@@ -1266,8 +1295,9 @@ async function executeTaskRun(request) {
   // What Codex ran with decides, not the name it was asked for.
   const readOnly = permissions ? isReadOnlyProfile(result.permissions ?? permissions) : sandbox === "read-only";
   const write = permissions ? !readOnly : Boolean(request.write);
-  const snapshot = recordWorkingTreeChanges(workspaceRoot, readOnly ? null : before, request.jobId, result.fileChangeList);
-  const codexDiffFile = snapshot || readOnly ? null : recordCodexTurnDiff(workspaceRoot, result.turnDiff, request.jobId);
+  const warnings = [...(result.warnings ?? [])];
+  const snapshot = recordWorkingTreeChanges(workspaceRoot, readOnly ? null : before, request.jobId, result, warnings);
+  const codexDiffFile = snapshot || readOnly ? null : recordJobDiff(workspaceRoot, request.jobId, result.turnDiff, warnings);
   const diffFile = snapshot?.diffFile ?? codexDiffFile;
   const diffSource = snapshot?.diffFile ? "workingTree" : codexDiffFile ? "codex" : null;
   const fileChanges = snapshot ? mergeFileChanges(result.fileChangeList, snapshot.changes) : result.fileChangeList;
@@ -1293,6 +1323,7 @@ async function executeTaskRun(request) {
       diffFile,
       undoFile: snapshot?.undoFile ?? null,
       undoUnreported: snapshot?.undoUnreported ?? [],
+      undoUnverified: snapshot?.undoUnverified ?? false,
       autoReviews: result.autoReviews,
       questions: result.questions ?? [],
       proposedPlan: Boolean(result.proposedPlan),
@@ -1305,7 +1336,7 @@ async function executeTaskRun(request) {
       goalTurns: result.goalTurns ?? null,
       droppedFollowUps: result.droppedFollowUps ?? [],
       nextTurnSettings: result.nextTurnSettings ?? null,
-      warnings: result.warnings
+      warnings
     },
     {
       title: taskMetadata.title,
@@ -1325,6 +1356,7 @@ async function executeTaskRun(request) {
     ...(diffSource ? { diffSource } : {}),
     ...(snapshot?.undoFile ? { undoFile: snapshot.undoFile } : {}),
     ...(snapshot?.undoUnreported?.length > 0 ? { undoUnreported: snapshot.undoUnreported } : {}),
+    ...(snapshot?.undoUnverified ? { undoUnverified: true } : {}),
     autoReviews: result.autoReviews ?? [],
     questions: result.questions ?? [],
     ...(result.proposedPlan ? { proposedPlan: result.proposedPlan } : {}),
@@ -1336,7 +1368,7 @@ async function executeTaskRun(request) {
     ...(result.permissions ? { permissions: result.permissions } : {}),
     ...(result.droppedFollowUps?.length > 0 ? { droppedFollowUps: result.droppedFollowUps } : {}),
     ...(result.nextTurnSettings ? { nextTurnSettings: result.nextTurnSettings } : {}),
-    warnings: result.warnings ?? [],
+    warnings,
     reasoningSummary: result.reasoningSummary,
     ...(request.reasoningSummary ? { reasoningSummaryMode: request.reasoningSummary } : {})
   };
@@ -2276,7 +2308,7 @@ async function handleUndo(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
-    resolveUndoableJob(lookupCwd, reference, { env: process.env })
+    resolveUndoableJob(lookupCwd, reference, { env: process.env, dryRun: Boolean(options["dry-run"]) })
   );
   const storedJob = readStoredJob(workspaceRoot, job.id) ?? {};
   const undoFile = storedJob.result?.undoFile ?? null;
