@@ -87,6 +87,7 @@ import { loadBrokerSession, startOwnedBroker } from "./broker-lifecycle.mjs";
 import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
 import { describePermissionMismatch } from "./resume-permissions.mjs";
+import { listRuntimeJobs, releaseKeptThread, resolveStateRoot, tryAcquireLock } from "./state.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -123,6 +124,7 @@ function buildResumeParams(threadId, cwd, options = {}) {
   return {
     threadId,
     cwd,
+    excludeTurns: true,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
     ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
@@ -1669,8 +1671,7 @@ async function resumeThread(client, threadId, cwd, options = {}) {
 async function forkThread(client, threadId, cwd, options = {}) {
   const response = await client.request("thread/fork", {
     ...buildResumeParams(threadId, cwd, options),
-    ephemeral: false,
-    excludeTurns: true
+    ephemeral: false
   });
   if (options.threadName) {
     try {
@@ -2617,28 +2618,74 @@ async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKE
   }
 }
 
-/**
- * Takes every message still queued on a thread off its queue and returns their texts. A queued
- * message belongs to the job that was running when it was queued: Codex keeps the queue when a
- * turn is interrupted, and starts what is left as turns of its own the next time the thread is
- * resumed, where no job follows them. Best effort; it never throws.
- */
-async function dropQueuedFollowUps(client, threadId, retry = undefined) {
+// The same thread can be reached by an older job id, another workspace or a dedicated runtime.
+// Hold the run lock across the whole run. The separate queue lock is short-lived so the running
+// job can still be steered. Never hold the workspace state lock while awaiting a Codex request.
+function claimThreadLock(threadId, scope) {
+  const dir = path.join(resolveStateRoot(), "thread-locks");
+  fs.mkdirSync(dir, { recursive: true });
+  const key = crypto.createHash("sha256").update(threadId).digest("hex");
+  const release = tryAcquireLock(path.join(dir, `${key}.${scope}.lock`));
+  if (!release) {
+    throw new Error(scope === "run"
+      ? `Another job is already using thread ${threadId}. Wait for it to finish or use --fork.`
+      : `Another command is changing the queue on thread ${threadId}. Check the queue and try again.`);
+  }
+  return release;
+}
+
+// Cancellation and session teardown make a best effort. Before resuming, an unchecked queue
+// could launch an unrelated turn, so require an idle thread and verify every removal.
+async function dropQueuedFollowUps(client, threadId, { beforeResume = false, timeoutMs = BROKER_BUSY_RETRY_MS } = {}) {
   if (!threadId) {
     return [];
   }
   const dropped = [];
+  let releaseQueue;
   try {
+    // A resume already holds this lock until Codex has loaded the thread.
+    if (!beforeResume) {
+      releaseQueue = claimThreadLock(threadId, "queue");
+    }
     // The job's own worker can hold the shared runtime for a moment as its turn ends.
-    const whenFree = (method, params) => requestWhenBrokerFree(client, method, params, retry);
-    for (const submission of await listAllPages(client, "thread/queue/list", { threadId }, whenFree)) {
-      const response = await whenFree("thread/queue/delete", { threadId, queuedSubmissionId: submission.id });
-      if (response?.deleted) {
-        dropped.push(queuedSubmissionText(submission));
+    const whenFree = (method, params) => requestWhenBrokerFree(client, method, params, { timeoutMs });
+    const list = () => listAllPages(client, "thread/queue/list", { threadId }, whenFree);
+    const queued = await list();
+    if (beforeResume && queued.length) {
+      const latest = await readLatestTurn(client, threadId);
+      if (latest && !TERMINAL_TURN_STATUSES.has(latest.status)) {
+        throw new Error("the previous turn may still be running");
       }
     }
-  } catch {
-    // An older Codex without queues, or a runtime that is gone: nothing is queued there.
+    const failures = [];
+    for (const submission of queued) {
+      try {
+        const response = await whenFree("thread/queue/delete", { threadId, queuedSubmissionId: submission.id });
+        if (response?.deleted) {
+          dropped.push(queuedSubmissionText(submission));
+        } else {
+          failures.push(`${submission.id} was not removed`);
+        }
+      } catch (error) {
+        failures.push(`${submission.id}: ${readableCodexErrorMessage(error)}`);
+      }
+    }
+    if (beforeResume && queued.length) {
+      const remaining = await list();
+      if (remaining.length) {
+        failures.push(`still queued: ${remaining.map((item) => item.id).join(", ")}`);
+      }
+      if (failures.length) {
+        throw new Error(failures.join(". "));
+      }
+    }
+  } catch (error) {
+    if (beforeResume) {
+      const removed = dropped.length ? ` Removed ${describeDroppedFollowUps(dropped)}.` : "";
+      throw new Error(`Cannot resume thread ${threadId}. Could not clear its queue: ${readableCodexErrorMessage(error)}.${removed}`, { cause: error });
+    }
+  } finally {
+    releaseQueue?.();
   }
   return dropped;
 }
@@ -2775,7 +2822,9 @@ export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint 
   }
 
   let client = null;
+  let release;
   try {
+    release = claimThreadLock(threadId, "queue");
     client = await connectToJobRuntime(cwd, endpoint);
     const response = await client.request("thread/queue/add", {
       threadId,
@@ -2793,6 +2842,7 @@ export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint 
     }
     return { sent: false, detail: readableCodexErrorMessage(error) };
   } finally {
+    release?.();
     await client?.close().catch(() => {});
   }
 }
@@ -2827,7 +2877,11 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
   }
 
   let client = null;
+  let release;
   try {
+    if (drop !== null || edit !== null || sendNow !== null) {
+      release = claimThreadLock(threadId, "queue");
+    }
     client = await connectToJobRuntime(cwd, endpoint);
     const inputs = new Map();
     const list = async () =>
@@ -2936,6 +2990,7 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
     }
     return { ok: false, detail: readableCodexErrorMessage(error) };
   } finally {
+    release?.();
     await client?.close().catch(() => {});
   }
 }
@@ -3383,7 +3438,10 @@ async function listBackgroundTerminals(client, threadIds, retry = undefined) {
     let cursor = null;
     for (let page = 0; page < 5; page += 1) {
       const response = await requestWhenBrokerFree(client, "thread/backgroundTerminals/list", { threadId, ...(cursor ? { cursor } : {}) }, retry);
-      const entries = (response?.data ?? []).map(describeBackgroundTerminal);
+      if (!Array.isArray(response?.data)) {
+        throw new Error(`Codex did not return the list of background commands for thread ${threadId}.`);
+      }
+      const entries = response.data.map(describeBackgroundTerminal);
       if (entries.length > 0) {
         found.push({ threadId, entries });
       }
@@ -3577,7 +3635,8 @@ export async function runAppServerTurn(cwd, options = {}) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
   }
 
-  return withAppServer(cwd, async (client) => {
+  let releaseRun = options.resumeThreadId ? claimThreadLock(options.resumeThreadId, "run") : null;
+  const run = async (client) => {
     if (client.ownedRuntime) {
       // Recorded with the job, so /codex:ask, /codex:steer and /codex:cancel reach its turn here.
       emitProgress(options.onProgress, "The shared Codex runtime is busy with another job; this one runs in a runtime of its own.", null, {
@@ -3625,29 +3684,52 @@ export async function runAppServerTurn(cwd, options = {}) {
         threadName: options.threadName ?? null
       });
     } else if (options.resumeThreadId) {
+      // Codex can only stop all commands on a thread together. Check the owner while holding
+      // the run lock, before resuming, clearing queued input or inheriting those commands.
+      const heldElsewhere = new Set();
+      for (const job of listRuntimeJobs(cwd)) {
+        if ((job.sessionId ?? null) === (options.sessionId ?? null)) {
+          continue;
+        }
+        for (const held of job.keptProcessThreads ?? []) {
+          if (job.threadId === options.resumeThreadId || held === options.resumeThreadId) {
+            heldElsewhere.add(held);
+          }
+        }
+      }
+      if (heldElsewhere.size) {
+        const kept = client.transport === "broker" && !client.ownedRuntime
+          ? await listBackgroundTerminals(client, heldElsewhere).catch(() => null)
+          : null;
+        if (!kept || kept.length > 0) {
+          const reason = kept ? "has running commands" : "may still have running commands";
+          throw new Error(`Another session ${reason} on this thread. Use --fork to work in a copy, or resume after those commands stop.`);
+        }
+        for (const id of heldElsewhere) {
+          releaseKeptThread(cwd, id);
+        }
+      }
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
       // Codex starts what is queued on a thread as it loads the thread: turns this run did not
       // ask for, running alongside the one it is about to start.
-      const leftover = await dropQueuedFollowUps(client, options.resumeThreadId);
-      if (leftover.length > 0) {
-        warn(
-          `Removed ${describeDroppedFollowUps(leftover)} that an earlier job left on this thread: Codex would have started ${leftover.length === 1 ? "it" : "them"} on its own as the thread was resumed. Send ${leftover.length === 1 ? "it" : "them"} again if still wanted.`
-        );
-      }
-      threadResponse = await resumeThreadWithPermissions(
-        client,
-        options.resumeThreadId,
-        cwd,
-        {
+      const releaseQueue = claimThreadLock(options.resumeThreadId, "queue");
+      try {
+        const leftover = await dropQueuedFollowUps(client, options.resumeThreadId, { beforeResume: true });
+        if (leftover.length > 0) {
+          warn(
+            `Removed ${describeDroppedFollowUps(leftover)} that an earlier job left on this thread: Codex would have started ${leftover.length === 1 ? "it" : "them"} on its own as the thread was resumed. Send ${leftover.length === 1 ? "it" : "them"} again if still wanted.`
+          );
+        }
+        threadResponse = await resumeThreadWithPermissions(client, options.resumeThreadId, cwd, {
           model: options.model,
           sandbox: options.sandbox,
           permissions,
           ...approvalOptions,
-          config,
-          ephemeral: false
-        },
-        warn
-      );
+          config
+        });
+      } finally {
+        releaseQueue();
+      }
     } else {
       emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
       threadResponse = await startThread(client, cwd, {
@@ -3661,6 +3743,14 @@ export async function runAppServerTurn(cwd, options = {}) {
       });
     }
     const threadId = threadResponse.thread.id;
+    if (options.resumeThreadId && threadId !== options.resumeThreadId) {
+      throw new Error(`Codex resumed thread ${threadId} instead of ${options.resumeThreadId}. Nothing was started.`);
+    }
+    if (!options.resumeThreadId) {
+      // A busy broker can force a second attempt with a newly created thread.
+      releaseRun?.();
+      releaseRun = claimThreadLock(threadId, "run");
+    }
     if (checkAfterThread) {
       modelCheck = checkModelRequestInCatalog(catalog, { ...modelRequest, fallbackModel: threadResponse.model || null });
       for (const warning of modelCheck.warnings) {
@@ -3829,7 +3919,12 @@ export async function runAppServerTurn(cwd, options = {}) {
       turnDiff: joinTurnDiffs(turnState.turnDiffs),
       commandExecutions: turnState.commandExecutions
     };
-  }, { ownRuntimeWhenBusy: true });
+  };
+  try {
+    return await withAppServer(cwd, run, { ownRuntimeWhenBusy: true });
+  } finally {
+    releaseRun?.();
+  }
 }
 
 /**
@@ -3852,7 +3947,29 @@ export async function deleteCodexThreads(cwd, threadIds) {
 }
 
 async function requestForEachThread(cwd, threadIds, method) {
-  const unique = [...new Set((threadIds ?? []).filter(Boolean))];
+  // A resume can start after clear chose its candidates. Use the same lock until the
+  // archive/delete RPC is finished, including a retry on a separate app server.
+  const claims = new Map();
+  const conflicts = [];
+  try {
+    for (const threadId of new Set((threadIds ?? []).filter(Boolean))) {
+      try {
+        claims.set(threadId, claimThreadLock(threadId, "run"));
+      } catch (error) {
+        conflicts.push({ threadId, detail: readableCodexErrorMessage(error) });
+      }
+    }
+    const outcome = await requestForClaimedThreads(cwd, [...claims.keys()], method);
+    outcome.failed.push(...conflicts);
+    return outcome;
+  } finally {
+    for (const release of claims.values()) {
+      release();
+    }
+  }
+}
+
+async function requestForClaimedThreads(cwd, unique, method) {
   const outcome = { done: [], failed: [] };
   if (unique.length === 0) {
     return outcome;

@@ -1003,6 +1003,60 @@ function endDevServer(binDir, threadId) {
   fs.writeFileSync(statePath, JSON.stringify(state));
 }
 
+test("resuming another session's thread cannot stop its kept commands", () => {
+  const { repo, binDir, base, envA, envB } = setUpSessions();
+  try {
+    const kept = keepDevServer(repo, envA);
+    const job = JSON.parse(run("node", [SCRIPT, "status", "--json"], { cwd: repo, env: envA }).stdout).latestFinished;
+    const runFromB = (mode) => run("node", [SCRIPT, "task", mode, job.id, "--json", "check and finish at once"], { cwd: repo, env: envB });
+    const conflict = runFromB("--resume");
+    assert.equal(conflict.status, 1, conflict.stdout);
+    assert.match(conflict.stderr, /another session.*--fork/i);
+    assert.equal(readFakeState(binDir).lastThreadResume, undefined);
+    const fork = runFromB("--fork");
+    assert.equal(fork.status, 0, fork.stderr);
+    assert.notEqual(JSON.parse(fork.stdout).threadId, kept.threadId);
+    assert.ok(!cleanedThreads(binDir).includes(kept.threadId));
+    endSession(repo, base, "sess-b");
+    assert.ok(!cleanedThreads(binDir).includes(kept.threadId));
+    endDevServer(binDir, kept.threadId);
+    const retry = run("node", [
+      SCRIPT, "task", "--resume", job.id, "--keep-processes", "--write", "--json", "start the dev server and finish at once"
+    ], { cwd: repo, env: envB });
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.equal(JSON.parse(retry.stdout).threadId, kept.threadId);
+    assert.equal(JSON.parse(retry.stdout).backgroundProcesses.running.length, 1);
+    endSession(repo, base, "sess-a");
+    assert.ok(!cleanedThreads(binDir).includes(kept.threadId), "A stopped B's replacement server");
+    assert.equal(readFakeState(binDir).threads.find((thread) => thread.id === kept.threadId).backgroundTerminals.length, 1);
+  } finally {
+    endSession(repo, base, "sess-b");
+    endSession(repo, base, "sess-a");
+  }
+});
+
+test("a resume protects a kept command running only on another session's child thread", async () => {
+  const { repo, binDir, base, envA, envB, brokerFile } = setUpSessions();
+  try {
+    const parent = keepDevServer(repo, envA);
+    endDevServer(binDir, parent.threadId);
+    const child = await leaveDevServerRunning(JSON.parse(fs.readFileSync(brokerFile, "utf8")).endpoint, repo, "start the dev server and finish at once");
+    const dir = resolveStateDirFor(repo, base);
+    const file = path.join(dir, "state.json");
+    const state = JSON.parse(fs.readFileSync(file, "utf8"));
+    const job = state.jobs.find((item) => item.threadId === parent.threadId);
+    job.keptProcessThreads = [child];
+    fs.writeFileSync(file, JSON.stringify(state));
+    const result = run("node", [SCRIPT, "task", "--resume", job.id, "--json", "check and finish at once"], { cwd: repo, env: envB });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /another session.*--fork/i);
+    assert.ok(!cleanedThreads(binDir).includes(child));
+  } finally {
+    endSession(repo, base, "sess-b");
+    endSession(repo, base, "sess-a");
+  }
+});
+
 test("a session's end stops what its finished --keep-processes job left running, while the runtime stays up for another session's job", async () => {
   const { repo, binDir, base, envA, envB, brokerFile } = setUpSessions();
   const kept = keepDevServer(repo, envA);

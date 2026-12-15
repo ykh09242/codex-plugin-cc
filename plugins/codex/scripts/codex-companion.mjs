@@ -1264,6 +1264,8 @@ async function executeTaskRun(request) {
   const readOnlyRequested = permissions ? isReadOnlyProfile(permissions) : sandbox === "read-only";
   const before = readOnlyRequested ? null : snapshotWorkingTree(workspaceRoot);
   const result = await runAppServerTurn(workspaceRoot, {
+    jobId: request.jobId ?? null,
+    sessionId: getCurrentClaudeSessionId(),
     resumeThreadId,
     forkThreadId: forkSource?.threadId ?? null,
     prompt: request.prompt,

@@ -935,6 +935,7 @@ rl.on("line", (line) => {
         }
         state.lastThreadResume = { threadId: thread.id, model: message.params.model ?? null, sandbox: message.params.sandbox ?? null, permissions: message.params.permissions ?? null, config: message.params.config ?? null, approvalPolicy: message.params.approvalPolicy ?? null, approvalsReviewer: message.params.approvalsReviewer ?? null };
         state.threadResumes = (state.threadResumes || 0) + 1;
+        state.resumeExcludeTurns = message.params.excludeTurns;
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: thread.model || "gpt-6.2-sol", modelProvider: "openai", serviceTier: BEHAVIOR === "default-fast-tier" ? "priority" : null, cwd: thread.cwd, ...settingsFields(threadSettings.get(thread.id)), reasoningEffort: BEHAVIOR === "with-token-usage" ? "medium" : null, collaborationMode: thread.collaborationMode ?? null } });
         break;
@@ -971,6 +972,10 @@ rl.on("line", (line) => {
       }
 
       case "thread/queue/list": {
+        const fail = process.env.FAKE_CODEX_QUEUE_LIST_FAILS;
+        if (fail === "always" || (fail === "after-delete" && state.queueDeletes?.length)) {
+          throw new Error("queue lookup failed");
+        }
         if (!state.capabilities || state.capabilities.experimentalApi !== true) {
           throw new Error("thread/queue/list requires experimentalApi capability");
         }
