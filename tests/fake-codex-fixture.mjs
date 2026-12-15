@@ -1280,8 +1280,8 @@ rl.on("line", (line) => {
         const sourcePath = fs.realpathSync(session.path);
         // Codex canonicalizes with Rust, which on Windows answers in the verbatim form.
         const backslash = String.fromCharCode(92);
-        const recordedPath =
-          process.env.FAKE_CODEX_IMPORT_VERBATIM_PATHS === "1" ? backslash + backslash + "?" + backslash + sourcePath : sourcePath;
+        const recordedPath = process.env.FAKE_CODEX_LEDGER_ALIAS ||
+          (process.env.FAKE_CODEX_IMPORT_VERBATIM_PATHS === "1" ? backslash + backslash + "?" + backslash + sourcePath : sourcePath);
         const contents = fs.readFileSync(sourcePath, "utf8");
         const contentSha256 = crypto.createHash("sha256").update(contents).digest("hex");
         const ledger = loadImportLedger();

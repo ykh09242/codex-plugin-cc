@@ -7,10 +7,15 @@ import process from "node:process";
 /**
  * The shell a command runs through when the caller does not choose: none on POSIX. On Windows,
  * `codex` (installed by npm) and `npm` itself are .cmd shims, and Node starts those only through a
- * shell. Git Bash's SHELL is preferred over cmd.exe there.
+ * shell. Git Bash's SHELL is preferred over cmd.exe there. PowerShell's `-Command` returns 1
+ * instead of a native command's actual nonzero exit code, so use cmd.exe in that environment.
  */
 export function defaultShell() {
-  return process.platform === "win32" ? (process.env.SHELL || true) : false;
+  if (process.platform !== "win32") {
+    return false;
+  }
+  const shell = process.env.SHELL;
+  return shell && !/(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/i.test(shell) ? shell : true;
 }
 
 // Words that mean the same to cmd.exe and to a POSIX shell when left unquoted.

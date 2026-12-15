@@ -145,6 +145,16 @@ test("ask takes what the user typed on stdin and keeps its backticks, dollar sig
   assert.equal(answer.question, "why `parseArgs`? it's $HOME, $(whoami) and two words \\d+");
   assert.equal(readFakeState().samples.at(-1).prompt, answer.question);
 
+  const quoted = run("node", [SCRIPT, "ask", "--args-stdin"], {
+    cwd: repo,
+    env,
+    input: String.raw`${first} --json "explain \"foo\"  in C:\Space Name with \d+"`
+  });
+  assert.equal(quoted.status, 0, quoted.stderr);
+  const question = String.raw`explain "foo"  in C:\Space Name with \d+`;
+  assert.equal(JSON.parse(quoted.stdout).question, question);
+  assert.equal(readFakeState().samples.at(-1).prompt, question);
+
   // A Windows line end is dropped like any other, and no text is still no question.
   const windows = run("node", [SCRIPT, "ask", "--args-stdin"], { cwd: repo, env, input: `${first} --json and now?\r\n` });
   assert.equal(JSON.parse(windows.stdout).question, "and now?");

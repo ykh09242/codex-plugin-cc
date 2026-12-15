@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import process from "node:process";
 
+import { makeTempDir, withPath } from "./helpers.mjs";
 import { startStandInWorker, WORKERS_ARE_TOLD_APART } from "./runtime-helpers.mjs";
 import {
   claimWorkerIdentity,
@@ -64,6 +65,32 @@ test("runCommand through a shell does not trigger the DEP0190 warning", () => {
   assert.equal(result.stderr, "");
   assert.equal(result.status, 0);
   assert.equal(result.stdout.trim(), "ok");
+});
+
+test("Windows keeps native and .cmd exit codes when launched from PowerShell, cmd or Git Bash", { skip: process.platform !== "win32" }, () => {
+  const cwd = makeTempDir();
+  fs.writeFileSync(path.join(cwd, "status-probe.cjs"), 'process.stderr.write("probe failed\\n"); process.exitCode = 3;');
+  fs.writeFileSync(path.join(cwd, "status-probe.cmd"), '@echo off\r\nnode "%~dp0status-probe.cjs"\r\n');
+  const script = `
+    import { runCommand } from ${JSON.stringify(PROCESS_MODULE_URL)};
+    const results = [runCommand("node", ["status-probe.cjs"]), runCommand("status-probe.cmd")];
+    process.stdout.write(JSON.stringify(results.map(({ status, stderr }) => [status, stderr.trim()])));
+  `;
+  const shells = ["powershell.exe", "C:/Program Files/PowerShell/7/pwsh.exe", "cmd.exe"];
+  const gitBash = path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "bin", "bash.exe");
+  if (fs.existsSync(gitBash)) {
+    shells.push(gitBash);
+  }
+  const env = withPath(process.env, `${cwd}${path.delimiter}${process.env.PATH}`);
+  for (const shell of shells) {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd,
+      env: { ...env, SHELL: shell },
+      encoding: "utf8"
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), [[3, "probe failed"], [3, "probe failed"]], shell);
+  }
 });
 
 test("terminateProcessTree uses taskkill on Windows", () => {

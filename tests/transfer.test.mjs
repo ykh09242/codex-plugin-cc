@@ -45,6 +45,39 @@ function grow(sourcePath, repo) {
   fs.appendFileSync(sourcePath, `${JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "One more thing." } })}\n`);
 }
 
+test("the transfer slash-command template passes the same path with spaces as the direct CLI", (t) => {
+  const bash = process.platform === "win32"
+    ? path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", "bin", "bash.exe")
+    : "bash";
+  if (run(bash, ["--version"]).error?.code === "ENOENT") {
+    t.skip("Bash is unavailable");
+    return;
+  }
+  const { repo, env, sourcePath, fakeState } = setUp();
+  const source = path.join(path.dirname(sourcePath), "session with spaces.jsonl");
+  fs.renameSync(sourcePath, source);
+  const pluginRoot = path.join(ROOT, "plugins", "codex");
+  const template = fs.readFileSync(path.join(pluginRoot, "commands", "transfer.md"), "utf8").replace(/\r\n/g, "\n");
+  const block = template.match(/```!\n([\s\S]*?)\n```/);
+  assert.ok(block, "transfer must run its fenced shell command");
+  const raw = `--source "${source.replaceAll("\\", "/")}" --json`;
+  const slash = run(bash, ["--noprofile", "--norc", "-s"], {
+    cwd: repo,
+    env: { ...env, CLAUDE_PLUGIN_ROOT: pluginRoot, SHELL: bash },
+    input: `${block[1].replace("$ARGUMENTS", () => raw)}\n`
+  });
+  assert.equal(slash.status, 0, slash.stderr);
+  const imported = JSON.parse(slash.stdout);
+  assert.equal(imported.imported, true);
+
+  const direct = run("node", [SCRIPT, "transfer", "--source", source, "--json"], { cwd: repo, env });
+  assert.equal(direct.status, 0, direct.stderr);
+  const same = JSON.parse(direct.stdout);
+  assert.equal(same.imported, false);
+  assert.equal(same.threadId, imported.threadId);
+  assert.equal(fakeState().threads.length, 1);
+});
+
 test("transfer returns the thread Codex made when the conversation grows during the import", () => {
   const { transfer, fakeState, sourcePath } = setUp("review-ok", { FAKE_CODEX_IMPORT_SOURCE_GROWS: "1" });
   const before = fs.readFileSync(sourcePath, "utf8");
@@ -158,6 +191,20 @@ test("an import whose completion never arrives is read from Codex's import histo
 
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { threadId: "thr_1", imported: true });
+  assert.equal(fakeState().threads.length, 1);
+});
+
+test("a ledger alias of the same file finds the existing import on the second transfer", () => {
+  const { transfer, sourcePath, fakeState } = setUp();
+  const alias = path.join(path.dirname(path.dirname(sourcePath)), "alias");
+  fs.symlinkSync(path.dirname(sourcePath), alias, process.platform === "win32" ? "junction" : "dir");
+  const env = { FAKE_CODEX_LEDGER_ALIAS: path.join(alias, path.basename(sourcePath)) };
+  const first = transfer(["--json"], env);
+  assert.equal(first.status, 0, first.stderr);
+  const next = transfer(["--json"], env);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(JSON.parse(next.stdout).threadId, JSON.parse(first.stdout).threadId);
+  assert.equal(JSON.parse(next.stdout).imported, false);
   assert.equal(fakeState().threads.length, 1);
 });
 

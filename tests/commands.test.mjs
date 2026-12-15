@@ -360,7 +360,8 @@ test("transfer, result, and cancel commands are exposed as deterministic runtime
   const resultHandling = read("skills/codex-result-handling/SKILL.md");
 
   assert.match(transfer, /disable-model-invocation:\s*true/);
-  assert.match(transfer, /codex-companion\.mjs" transfer "\$ARGUMENTS"/);
+  assert.match(transfer, /^shell: bash$/m);
+  assert.match(transfer, /```!\nnode "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/codex-companion\.mjs" transfer --args-stdin <<'CODEX_ARGUMENTS'\n\$ARGUMENTS\nCODEX_ARGUMENTS\n```/);
   assert.match(transfer, /codex resume <session-id>/);
   // The command runs while the slash command loads, for two minutes at most: a slow import is
   // moved to the background, and the output is then a notice of that and not the result.
@@ -389,7 +390,7 @@ test("commands that take free text hand it to the companion on stdin", () => {
   // `short`, so the first word no longer stood alone as a job id. A quoted heredoc passes every
   // character on. Putting a `$(cat <<...)` inside the quoted word instead does not work: Claude
   // Code refuses a command whose text comes from such a here-document.
-  for (const name of ["ask", "steer"]) {
+  for (const name of ["ask", "steer", "transfer"]) {
     const source = read(`commands/${name}.md`);
     const block = [
       "```!",
@@ -412,8 +413,11 @@ test("commands that take free text hand it to the companion on stdin", () => {
   const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8").replace(/\r\n/g, "\n");
   const requirements = readme.slice(readme.indexOf("\n## Requirements\n"), readme.indexOf("\n## Install\n"));
   assert.match(requirements, /^- \*\*On Windows, \[Git for Windows\]\(https:\/\/git-scm\.com\/downloads\/win\)\*\*$/m);
-  assert.match(requirements, /the rescue subagent has no other, and `\/codex:ask`, `\/codex:steer`, `\/codex:review` and `\/codex:adversarial-review` hand what you typed to the plugin's script through a bash heredoc/);
-  assert.match(requirements, /`\/codex:ask` and `\/codex:steer` stop with Claude Code's message that they need bash/);
+  assert.match(requirements, /rescue subagent.*Bash heredoc/i);
+  for (const name of ["ask", "steer", "transfer", "review", "adversarial-review"]) {
+    assert.ok(requirements.includes(`/codex:${name}`), `Bash requirement for ${name}`);
+  }
+  assert.match(requirements, /Without Bash, Claude Code stops .*ask.*steer.*transfer/);
 });
 
 test("internal docs use task terminology for rescue runs", () => {

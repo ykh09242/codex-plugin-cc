@@ -17,7 +17,7 @@ they already have.
   - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
 - **Node.js 18.18 or later**
 - **On Windows, [Git for Windows](https://git-scm.com/downloads/win)**
-  - Claude Code needs its Git Bash for the Bash tool, and the plugin is written for that tool: the rescue subagent has no other, and `/codex:ask`, `/codex:steer`, `/codex:review` and `/codex:adversarial-review` hand what you typed to the plugin's script through a bash heredoc. Without it Claude Code runs shell commands through PowerShell, and `/codex:ask` and `/codex:steer` stop with Claude Code's message that they need bash. WSL needs nothing extra.
+  - Claude Code uses Git Bash for the Bash tool. The rescue subagent needs that tool, and `/codex:ask`, `/codex:steer`, `/codex:transfer`, `/codex:review` and `/codex:adversarial-review` pass arguments through a Bash heredoc. Without Bash, Claude Code stops `ask`, `steer` and `transfer` before they run. WSL needs nothing extra.
 
 ## Install
 
@@ -230,6 +230,7 @@ Examples:
 ```bash
 /codex:transfer
 /codex:transfer --source ~/.claude/projects/-Users-me-repo/<session-id>.jsonl
+/codex:transfer --source "C:/Users/Dev Name/.claude/projects/-work-repo/session.jsonl"
 ```
 
 The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.

@@ -1484,11 +1484,27 @@ function findEarlierImport(sourcePath) {
     return null;
   }
   const ledger = readJsonFile(ledgerPath);
-  const canonicalSource = fs.realpathSync(sourcePath);
+  // The native call expands Windows 8.3 names the same way as the importer's canonical path.
+  const canonicalSource = fs.realpathSync.native(sourcePath);
   const wanted = comparableSourcePath(canonicalSource);
-  const records = (Array.isArray(ledger?.records) ? ledger.records : []).filter(
-    (record) => typeof record?.imported_thread_id === "string" && comparableSourcePath(record?.source_path) === wanted
-  );
+  const records = (Array.isArray(ledger?.records) ? ledger.records : []).filter((record) => {
+    if (typeof record?.imported_thread_id !== "string" || typeof record.source_path !== "string") {
+      return false;
+    }
+    const recorded = comparableSourcePath(record.source_path);
+    if (recorded === wanted) {
+      return true;
+    }
+    // Older records can use a short path or another name for the same parent directory.
+    if (path.basename(recorded) !== path.basename(wanted)) {
+      return false;
+    }
+    try {
+      return comparableSourcePath(fs.realpathSync.native(record.source_path)) === wanted;
+    } catch {
+      return false;
+    }
+  });
   if (records.length === 0) {
     return null;
   }
