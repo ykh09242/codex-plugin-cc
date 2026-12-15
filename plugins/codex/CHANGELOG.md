@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.3
 
 - Undo checks reported patches, original paths of moves, ignore rules, Git index flags and distinct Unicode paths. A preview leaves job history and backups intact. A failed diff write no longer costs the job its answer or undo record.
 - Job cancellation, session shutdown and history cleanup recheck ownership and final results under a lock. The job list is saved before its discarded files are removed. Kept commands retain their session owner even after the job leaves the list.
