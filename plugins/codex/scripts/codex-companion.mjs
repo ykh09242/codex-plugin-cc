@@ -90,6 +90,7 @@ import {
   createJobRecord,
   createProgressReporter,
   nowIso,
+  pickFinishedJobFields,
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
@@ -913,7 +914,8 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
 
   const trackedTask = findLatestResumableTaskJob(visibleJobs);
   if (trackedTask) {
-    return { id: trackedTask.threadId };
+    const source = resolveTaskSourceJob(workspaceRoot, trackedTask.id, { action: "resume", excludeJobId: options.excludeJobId });
+    return { id: source.threadId, jobId: source.id };
   }
 
   if (sessionId) {
@@ -1190,11 +1192,8 @@ async function executeTaskRun(request) {
     const sourceJob = request.sourceJob
       ? resolveTaskSourceJob(workspaceRoot, request.sourceJob, { action: "resume", excludeJobId: request.jobId })
       : null;
-    if (sourceJob && request.jobId) {
-      upsertJob(workspaceRoot, { id: request.jobId, resumedFrom: { jobId: sourceJob.id, threadId: sourceJob.threadId } });
-    }
     const latestThread = sourceJob
-      ? { id: sourceJob.threadId }
+      ? { id: sourceJob.threadId, jobId: sourceJob.id }
       : await resolveLatestTrackedTaskThread(workspaceRoot, {
           excludeJobId: request.jobId
         });
@@ -1202,6 +1201,9 @@ async function executeTaskRun(request) {
       throw new Error("No previous Codex task thread was found for this repository.");
     }
     resumeThreadId = latestThread.id;
+    if (request.jobId) {
+      upsertJob(workspaceRoot, { id: request.jobId, resumedFrom: { jobId: latestThread.jobId ?? null, threadId: resumeThreadId } });
+    }
   }
 
   let forkSource = null;
@@ -1570,8 +1572,13 @@ function enqueueBackgroundTask(cwd, job, request) {
     });
   } else {
     const failure = { status: "failed", phase: "failed", errorMessage: "The background worker could not be started.", completedAt: nowIso() };
-    writeJobFile(job.workspaceRoot, job.id, { ...queuedRecord, ...failure });
-    upsertJob(job.workspaceRoot, { id: job.id, ...failure });
+    updateState(job.workspaceRoot, (state) => {
+      const queued = state.jobs.find((entry) => entry.id === job.id);
+      if (queued?.status === "queued" && !queued.pid) {
+        writeJobFile(job.workspaceRoot, job.id, { ...queuedRecord, ...failure });
+        Object.assign(queued, failure, { updatedAt: failure.completedAt });
+      }
+    });
     throw new Error(failure.errorMessage);
   }
 
@@ -1816,7 +1823,7 @@ async function handleTaskWorker(argv) {
         ...request,
         onProgress: progress
       }),
-    { logFile }
+    { logFile, requireQueued: true }
   );
 }
 
@@ -1965,9 +1972,12 @@ async function handleClear(argv) {
   let archive = null;
   let deletion = null;
   const heldBack = targets.map(() => new Set());
+  let plans = null;
   if (options["archive-threads"] || options["delete-threads"]) {
-    const plans = targets.map((target) => clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), dryRun: true }));
-    const keptThreads = new Set(plans.flatMap((plan) => plan.remaining.map((job) => job.threadId)).filter(Boolean));
+    plans = targets.map((target) => clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), dryRun: true }));
+    const keptThreads = new Set(plans.flatMap((plan) => plan.remaining.flatMap((job) =>
+      isActiveJobStatus(job.status) ? [job.threadId, job.resumedFrom?.threadId, job.forkedFrom?.threadId] : [job.threadId]
+    )).filter(Boolean));
     const outcome = { done: [], failed: [], skipped: [] };
     const handled = new Set();
     for (const [index, plan] of plans.entries()) {
@@ -2003,7 +2013,7 @@ async function handleClear(argv) {
   }
 
   const results = targets.map((target, index) =>
-    clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), holdBack: heldBack[index] })
+    clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), holdBack: heldBack[index], plan: plans?.[index] })
   );
 
   const report = {
@@ -2042,7 +2052,8 @@ async function handleCancel(argv) {
     workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
   const pauseGoal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
   const interruptSentAt = Date.now();
-  const interrupt = await interruptAppServerTurn(interruptCwd, {
+  const alreadyFinished = ["completed", "failed"].includes(existing.status);
+  const interrupt = alreadyFinished ? { attempted: false, interrupted: false } : await interruptAppServerTurn(interruptCwd, {
     threadId,
     turnId,
     pauseGoal,
@@ -2068,7 +2079,7 @@ async function handleCancel(argv) {
     interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
   // Only the worker is stopped. It often ends with its turn, while the interrupt above was on
   // its way, and its process id can be another process's by now.
-  const workerStop = terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
+  const workerStop = alreadyFinished ? { attempted: false } : terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
   if (workerStop.attempted) {
     await waitForProcessExit(job.pid);
   }
@@ -2112,13 +2123,7 @@ async function handleCancel(argv) {
       finished = { ...job, ...(indexed ?? {}), status: final.status };
       if (indexed && indexed.status !== final.status) {
         // The worker wrote its job file and was stopped before it reached the index.
-        Object.assign(indexed, {
-          status: final.status,
-          phase: final.phase ?? (final.status === "completed" ? "done" : "failed"),
-          pid: null,
-          completedAt: final.completedAt ?? completedAt,
-          updatedAt: completedAt
-        });
+        Object.assign(indexed, pickFinishedJobFields(final, completedAt), { updatedAt: completedAt });
       }
       return;
     }

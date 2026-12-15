@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { readPidNamespace } from "../plugins/codex/scripts/lib/process.mjs";
-import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, setConfig } from "../plugins/codex/scripts/lib/state.mjs";
 import {
   SCRIPT,
   STOP_HOOK,
@@ -1562,10 +1562,8 @@ test("stop hook does not block when Codex is unavailable even if the review gate
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
-    cwd: repo
-  });
-  assert.equal(setup.status, 0, setup.stderr);
+  // Do not run setup against a real Codex installation to arrange an unavailable one.
+  setConfig(repo, "stopReviewGate", true);
 
   const stop = () =>
     run(process.execPath, [STOP_HOOK], {

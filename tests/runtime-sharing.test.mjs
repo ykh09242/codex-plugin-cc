@@ -32,7 +32,7 @@ import {
   waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { isProcessAlive, isWorkerInAnotherNamespace, readPidNamespace } from "../plugins/codex/scripts/lib/process.mjs";
-import { upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
+import { listJobs, listRuntimeJobs, saveState, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 
 const BROKER_SCRIPT = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
 const BUSY = -32001;
@@ -1439,6 +1439,41 @@ test("kept commands that no longer run do not hold a runtime that was started fr
     await stopRuntimes(endpoints);
   }
 });
+
+for (const missing of ["clear", "pruned", "stale index"]) {
+  test(`a runtime update and another session's end preserve kept commands outside the completed job list (${missing})`, async (t) => {
+    const repo = initTaskRepo();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, "interruptible-long-task");
+    const env = buildEnv(binDir);
+    const kept = keepDevServer(repo, { ...env, CODEX_COMPANION_SESSION_ID: "sess-a" });
+    const broker = loadBrokerSession(repo);
+    t.after(() => sendBrokerShutdown(broker.endpoint));
+    const [job] = listJobs(repo);
+    assert.deepEqual(job.keptProcessThreads, [kept.threadId]);
+    if (missing === "stale index") {
+      // Only the worker's own file made it to disk with the completed result.
+      saveState(repo, { jobs: [{ id: job.id, sessionId: job.sessionId, status: "running", pid: deadPid() }] });
+    } else {
+      if (missing === "clear") {
+        const cleared = run("node", [SCRIPT, "clear", job.id, "--json"], { cwd: repo, env });
+        assert.equal(cleared.status, 0, cleared.stderr);
+      } else {
+        const newer = Array.from({ length: 50 }, (_, index) => ({ id: `task-${index}`, updatedAt: "2021-01-01", status: "completed" }));
+        saveState(repo, { jobs: [{ ...job, updatedAt: "2020-01-01" }, ...newer] });
+      }
+      assert.equal(listJobs(repo).some((entry) => entry.id === job.id), false);
+    }
+    recordOtherCode(repo);
+    assert.equal((await ensureBrokerSession(repo, { env })).endpoint, broker.endpoint);
+    endSession(repo, env, "sess-b");
+    assert.equal(await waitForBrokerEndpoint(broker.endpoint, 1000), true);
+    assert.equal(cleanedThreads(binDir).includes(kept.threadId), false);
+    endSession(repo, env, "sess-a");
+    await endpointGone(broker.endpoint);
+    assert.equal(listRuntimeJobs(repo).some((entry) => entry.keptProcessThreads?.includes(kept.threadId)), false);
+  });
+}
 
 test("a runtime is asked to make way only once it has said that no kept command still runs in it", async (t) => {
   const none = { result: { data: [], nextCursor: null } };

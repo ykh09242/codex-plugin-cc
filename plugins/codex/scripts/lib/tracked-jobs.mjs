@@ -1,9 +1,10 @@
 import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
 
 import { formatCapturedProgress } from "./command-output.mjs";
 import { claimWorkerIdentity, releaseWorkerIdentity } from "./process.mjs";
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, upsertJobWith, writeJobFile } from "./state.mjs";
+import { readJobFile, resolveJobLogFile, resolveJobsDir, updateState, upsertJobWith, withStateLock, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -34,6 +35,7 @@ function normalizeProgressEvent(value) {
       model: typeof value.model === "string" && value.model.trim() ? value.model.trim() : null,
       effort: typeof value.effort === "string" && value.effort.trim() ? value.effort.trim() : null,
       speed: typeof value.speed === "string" && value.speed.trim() ? value.speed.trim() : null,
+      resetTurnSettings: value.resetTurnSettings === true,
       runtimeEndpoint: typeof value.runtimeEndpoint === "string" && value.runtimeEndpoint.trim() ? value.runtimeEndpoint.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       detail: value.detail === true,
@@ -52,6 +54,7 @@ function normalizeProgressEvent(value) {
     model: null,
     effort: null,
     speed: null,
+    resetTurnSettings: false,
     runtimeEndpoint: null,
     stderrMessage: String(value ?? "").trim(),
     detail: false,
@@ -84,14 +87,14 @@ export function createJobLogFile(workspaceRoot, jobId, title) {
   return logFile;
 }
 
-// The model, reasoning effort and token usage a run reported, leaving out what it did not.
+// A null setting explicitly clears a turn-only override. Omitted settings stay omitted.
 function pickRuntime(execution) {
   const runtime = {};
-  if (typeof execution?.model === "string" && execution.model) {
-    runtime.model = execution.model;
-  }
-  if (typeof execution?.effort === "string" && execution.effort) {
-    runtime.effort = execution.effort;
+  for (const key of ["model", "effort", "speed"]) {
+    const value = execution?.[key];
+    if (value === null || (typeof value === "string" && value)) {
+      runtime[key] = value;
+    }
   }
   if (execution?.tokenUsage && typeof execution.tokenUsage === "object") {
     runtime.tokenUsage = execution.tokenUsage;
@@ -179,19 +182,19 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
-    if (normalized.model && normalized.model !== lastModel) {
+    if (normalized.resetTurnSettings || (normalized.model && normalized.model !== lastModel)) {
       lastModel = normalized.model;
       patch.model = normalized.model;
       changed = true;
     }
 
-    if (normalized.effort && normalized.effort !== lastEffort) {
+    if (normalized.resetTurnSettings || (normalized.effort && normalized.effort !== lastEffort)) {
       lastEffort = normalized.effort;
       patch.effort = normalized.effort;
       changed = true;
     }
 
-    if (normalized.speed && normalized.speed !== lastSpeed) {
+    if (normalized.resetTurnSettings || (normalized.speed && normalized.speed !== lastSpeed)) {
       lastSpeed = normalized.speed;
       patch.speed = normalized.speed;
       changed = true;
@@ -225,17 +228,21 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
-
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
-      return;
-    }
-
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
+    // A late notification must not put a stopped job back into a running phase, or
+    // replace a result with a copy of the file read before the result was written.
+    updateState(workspaceRoot, (state) => {
+      const indexed = state.jobs.find((entry) => entry.id === jobId);
+      if (indexed?.status !== "running") {
+        return;
+      }
+      const stored = readStoredJobOrNull(workspaceRoot, jobId);
+      if (stored && stored.status !== "running") {
+        return;
+      }
+      if (stored) {
+        writeJobFile(workspaceRoot, jobId, { ...stored, ...patch });
+      }
+      Object.assign(indexed, patch, { updatedAt: nowIso() });
     });
   };
 }
@@ -296,12 +303,17 @@ export function createProgressReporter({
   };
 }
 
-function readStoredJobOrNull(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
+/** Only a missing file is an absent record. An unreadable one may hold a completed result. */
+export function readStoredJobOrNull(workspaceRoot, jobId) {
+  try {
+    // resolveJobFile also creates the directory. A preview must be read-only.
+    return readJobFile(path.join(resolveJobsDir(workspaceRoot), `${jobId}.json`));
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return null;
+    }
+    throw error;
   }
-  return readJobFile(jobFile);
 }
 
 /**
@@ -348,14 +360,6 @@ function stoppedFields(stop) {
   };
 }
 
-function readStoredJobQuietly(workspaceRoot, jobId) {
-  try {
-    return readStoredJobOrNull(workspaceRoot, jobId);
-  } catch {
-    return null;
-  }
-}
-
 export async function runTrackedJob(job, runner, options = {}) {
   // Taken before the record says that the job runs, so that the record names its worker: the
   // process id alone is another process's once the worker is gone (see claimWorkerIdentity).
@@ -377,42 +381,39 @@ async function runAsWorker(job, runner, options, worker) {
     ...(worker ? { worker } : {}),
     logFile: options.logFile ?? job.logFile ?? null
   };
-  writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
+  upsertJobWith(job.workspaceRoot, job.id, (entry) => {
+    // The detached process may have read its request before the session ended or
+    // another worker started. Claim it under the same lock as a cancellation.
+    if (options.requireQueued) {
+      const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+      if (entry?.status !== "queued" || stored?.status !== "queued" || (entry.pid && entry.pid !== process.pid)) {
+        throw new Error(`Job ${job.id} is no longer queued for this worker.`);
+      }
+    }
+    writeJobFile(job.workspaceRoot, job.id, runningRecord);
+    return runningRecord;
+  });
 
   let execution;
   try {
     execution = await runner();
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
     // A stop that was recorded while the run went on stands: the run then failed because it
     // was stopped (its turn interrupted, its runtime stopped with the session). Written over
     // the stop, that failure had the job listed as failed after its cancel had said cancelled.
-    const ended = (stop) => (stop ? stoppedFields(stop) : { status: "failed", phase: "failed", errorMessage, pid: null, completedAt });
-    const writeFailure = (stop) =>
+    upsertJobWith(job.workspaceRoot, job.id, (entry) => {
+      const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
+      const stop = findRecordedStop([existing, entry]);
+      const ended = stop ? stoppedFields(stop) : { status: "failed", phase: "failed", errorMessage, pid: null, completedAt };
       writeJobFile(job.workspaceRoot, job.id, {
         ...existing,
-        ...ended(stop),
+        ...ended,
         ...(stop ? { cancelledAt: stop.cancelledAt ?? stop.completedAt ?? completedAt } : {}),
         logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
       });
-    const stopInFile = findRecordedStop([existing]);
-    writeFailure(stopInFile);
-    upsertJobWith(job.workspaceRoot, job.id, (entry) => {
-      // Looked at again under the lock that a cancel and a session's end record under: one
-      // of them may have recorded its stop since the look above, or in the list alone.
-      const stop = stopInFile ?? findRecordedStop([entry]);
-      if (stop && !stopInFile) {
-        try {
-          writeFailure(stop);
-        } catch {
-          // The job's file keeps the failure written above. The list, which says how the job
-          // ended, keeps the stop, and the error that ended the run is the one to pass on.
-        }
-      }
-      return { id: job.id, ...ended(stop) };
+      return { id: job.id, ...ended };
     });
     throw error;
   }
@@ -440,62 +441,66 @@ async function runAsWorker(job, runner, options, worker) {
   // the interrupted run already recorded. The record keeps what the run has to show, without
   // the text it rendered for a failed run. A run that completed all the same is recorded as
   // completed, which is what happened: nothing had stopped its turn.
-  const stands = (found) => (completionStatus === "failed" ? found : null);
-  const ended = (stop) =>
-    stop
-      ? stoppedFields(stop)
-      : { status: completionStatus, phase: completionStatus === "completed" ? "done" : "failed", pid: null, completedAt, ...failure };
-  let stopFound = findRecordedStop([readStoredJobQuietly(job.workspaceRoot, job.id)]);
-  let stop = stands(stopFound);
-  let resultError = null;
-  const saveResult = () => {
-    try {
+  let stopFound = null;
+  let triedResult = false;
+  const fields = {
+    threadId: execution.threadId ?? null,
+    turnId: execution.turnId ?? null,
+    ...finished
+  };
+  const saveResult = (stored, ended, stop) => {
+    triedResult = true;
+    record("result", () =>
       writeJobFile(job.workspaceRoot, job.id, {
         ...runningRecord,
-        threadId: execution.threadId ?? null,
-        turnId: execution.turnId ?? null,
-        ...ended(stop),
-        ...finished,
+        ...pickRuntime(stored),
+        ...fields,
+        ...ended,
         result: execution.payload,
         ...(stop ? { cancelledAt: stop.cancelledAt ?? stop.completedAt ?? completedAt } : { rendered: execution.rendered })
-      });
-      resultError = null;
-    } catch (error) {
-      resultError = error;
-    }
+      })
+    );
   };
-  saveResult();
   record("list", () =>
-    upsertJobWith(job.workspaceRoot, job.id, (entry) => {
-      // Looked at again under the lock that a cancel and a session's end record under: one of
-      // them may have recorded its stop since the look above, or in the list alone. The job
-      // file then follows the list.
-      stopFound ??= findRecordedStop([entry]);
-      if (!stop && stands(stopFound)) {
-        stop = stopFound;
-        saveResult();
+    withStateLock(job.workspaceRoot, () => {
+      // A cancel and SessionEnd decide from the two records under this lock. Neither
+      // can overwrite the result between their last read and their write.
+      const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+      const completed = { status: "completed", phase: "done", pid: null, completedAt };
+      if (completionStatus === "completed") {
+        // Success stands even after a stop. Save it before reading the index: if
+        // another program holds the index, the next command can still recover it.
+        saveResult(stored, completed, null);
       }
-      return {
-        id: job.id,
-        threadId: execution.threadId ?? null,
-        turnId: execution.turnId ?? null,
-        // A job whose stop stands keeps the line that says what it was asked: the run's own
-        // line would be the failure the stop caused. One that completed after a stop was
-        // recorded no longer has the stop's message.
-        ...(stop ? {} : { summary: execution.summary }),
-        ...(stopFound && !stop ? { errorMessage: undefined } : {}),
-        ...ended(stop),
-        ...finished
-      };
+      upsertJobWith(job.workspaceRoot, job.id, (entry) => {
+        stopFound = findRecordedStop([stored, entry]);
+        const stop = completionStatus === "failed" ? stopFound : null;
+        let ended = completed;
+        if (completionStatus === "failed") {
+          ended = stop ? stoppedFields(stop) : { status: "failed", phase: "failed", pid: null, completedAt, ...failure };
+          saveResult(stored, ended, stop);
+        }
+        return {
+          id: job.id,
+          ...fields,
+          ...ended,
+          // A job whose stop stands keeps the line that says what it was asked: the run's own
+          // line would be the failure the stop caused. One that completed after a stop was
+          // recorded no longer has the stop's message.
+          ...(stop ? {} : { summary: execution.summary }),
+          ...(stopFound && !stop ? { errorMessage: undefined } : {})
+        };
+      });
     })
   );
-  if (resultError) {
-    recordingErrors.unshift({ what: "result", message: resultError instanceof Error ? resultError.message : String(resultError) });
+  if (!triedResult) {
+    // If we could not acquire the lock or read the records we could not safely write either.
+    recordingErrors.unshift({ what: "result", message: "could not confirm the job's current state" });
   }
   const logFile = options.logFile ?? job.logFile ?? null;
   record("log", () => {
     appendLogBlock(logFile, "Final output", execution.rendered);
-    if (stopFound && !stop) {
+    if (stopFound && completionStatus === "completed") {
       appendLogLine(logFile, "The run finished after the job had been recorded as stopped: nothing had stopped its turn. Its result is recorded.");
     }
   });

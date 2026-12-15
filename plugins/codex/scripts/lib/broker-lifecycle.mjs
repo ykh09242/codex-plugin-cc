@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { isJobWorkerAlive, isLockHolderGone, isWorkerInAnotherNamespace, pidNamespaceSuffix, readPidNamespace } from "./process.mjs";
-import { loadState, resolveStateDir, resolveStateFile } from "./state.mjs";
+import { listRuntimeJobs, resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
@@ -514,7 +514,7 @@ export function runsOutdatedCode(theirs, mine) {
 function readRuntimeUse(cwd) {
   let jobs;
   try {
-    jobs = fs.existsSync(resolveStateFile(cwd)) ? loadState(cwd).jobs : [];
+    jobs = listRuntimeJobs(cwd);
   } catch {
     return { busy: true, keptThreads: [] };
   }
@@ -525,7 +525,7 @@ function readRuntimeUse(cwd) {
       if ((job.pid !== process.pid || isWorkerInAnotherNamespace(job.worker)) && isJobWorkerAlive(job)) {
         return { busy: true, keptThreads: [] };
       }
-      continue;
+      // Its own file may already name the commands the worker left running.
     }
     for (const threadId of Array.isArray(job?.keptProcessThreads) ? job.keptProcessThreads : []) {
       if (threadId) {
