@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.4
+
+- Writable Git rescue jobs ask Codex to use its patch tool for text edits, including new files. The guidance travels separately from the user's request and images.
+- Default undo can recover a new file when its edit notification is missing but the requested turn's patch reproduces it exactly. A possible move blocks that inference, even when someone has put the source back before the final snapshot.
+- Results distinguish changes observed during a job from edits attributed to Codex. Shell writes and generated files without edit evidence still require explicit review before using `--all`.
+- The README explains how to check a Codex marketplace clone timeout and reduce the download where sparse checkout is appropriate. Installing this release does not change marketplace settings.
+
 ## 1.5.3
 
 - Undo checks reported patches, original paths of moves, ignore rules, Git index flags and distinct Unicode paths. A preview leaves job history and backups intact. A failed diff write no longer costs the job its answer or undo record.
