@@ -500,6 +500,16 @@ That cleanup does not run when Claude Code is killed, and it looks only at the f
 
 Yes. If you already use Codex, the plugin picks up the same [configuration](#common-configurations).
 
+### Why did Codex warn that a marketplace upgrade timed out?
+
+The Codex app-server can refresh its own Git marketplaces at startup. A shared runtime can repeat a startup warning on later commands. Check the job itself with `/codex:status`. Updating the Claude Code plugin does not refresh a Codex marketplace.
+
+If the warning names `git clone marketplace source`, check `marketplaceSource` and `root` with `codex plugin marketplace list --json`. Codex CLI 0.180.0 gives each upgrade Git command 30 seconds. For a large Git repository, a sparse checkout can reduce the download. Check the catalog and all referenced directories first.
+
+For example, for an existing `dotnet-agent-skills` entry pointing at `dotnet/skills`, the catalog is under `.agents` and the plugin sources are under `plugins`. In the existing `[marketplaces.dotnet-agent-skills]` section of `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), keep the source and ref and set `sparse_paths = [".agents", "plugins"]`. This affects all Codex clients using that home. Keep any additional paths you need.
+
+Run `codex plugin marketplace upgrade dotnet-agent-skills --json` and check for errors. Verify the catalog's source directories in the listed root and check a fresh runtime. To restore the previous selection, put back the old `sparse_paths` value or remove the key if it was absent. The selected paths apply when Codex next clones the marketplace. If even the remote lookup times out, check Git connectivity first.
+
 ### Can I keep using my current API key or base URL setup?
 
 Yes. Because the plugin uses your local Codex CLI, your existing sign-in method and config still apply.
