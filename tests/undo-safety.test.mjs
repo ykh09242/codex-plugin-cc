@@ -185,6 +185,71 @@ test("undo compares the reported patch to each path and preserves concurrent cha
   assert.equal(read("earlier.txt"), "absent from the patch\n");
 });
 
+test("only a verified creation in the task's own patch can replace a missing notification", () => {
+  for (const ownTurn of [true, false]) {
+    const { file, read, write, record } = setup();
+    const turnDiff = ["own.txt", "changed.txt", "later.txt"].map((name) =>
+      `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+task\n`
+    ).join("");
+    const { plan, apply } = record(() => {
+      write("own.txt", "task\n");
+      write("changed.txt", "other\n");
+      write("later.txt", "task\n");
+      write("unrelated.txt", "task\n");
+    }, { reportedPaths: [], turnDiff, singleTaskPatch: ownTurn });
+    write("later.txt", "later\n");
+    const steps = plan();
+    assert.deepEqual(steps.restore.map((entry) => entry.path), ownTurn ? ["own.txt"] : []);
+    assert.deepEqual(steps.notRestorable.map((entry) => entry.path), ["changed.txt"]);
+    assert.deepEqual(steps.changedSince.map((entry) => entry.path), ["later.txt"]);
+    assert.deepEqual(apply(steps).failed, []);
+    assert.equal(fs.existsSync(file("own.txt")), !ownTurn);
+    assert.equal(read("changed.txt"), "other\n");
+    assert.equal(read("later.txt"), "later\n");
+    assert.equal(read("unrelated.txt"), "task\n");
+  }
+});
+
+test("a missing edit notification cannot drop the only copy of a rewritten move", () => {
+  const { file, read, write, record } = setup();
+  write("old.txt", "before\n");
+  const turnDiff = "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-before\n"
+    + "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+after\n";
+  const { manifest, plan, apply } = record(() => {
+    fs.unlinkSync(file("old.txt"));
+    write("new.txt", "after\n");
+  }, { reportedPaths: [], turnDiff, singleTaskPatch: true });
+  const added = manifest.files.find((entry) => entry.path === "new.txt");
+  assert.equal(added.patchVerified, true);
+  assert.equal(added.movedFrom, undefined);
+  assert.deepEqual(plan().restore, []);
+  apply();
+  assert.equal(read("new.txt"), "after\n");
+});
+
+for (const when of ["before", "after"]) {
+  test(`undo preserves a rewritten rename when its source is reclaimed ${when} the snapshot`, () => {
+    const { read, write, record, file } = setup();
+    write("old.txt", "before\n");
+    const turnDiff = "diff --git a/old.txt b/new.txt\nsimilarity index 0%\nrename from old.txt\nrename to new.txt\n"
+      + "--- a/old.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-before\n+after\n";
+    const { manifest, plan, apply } = record(() => {
+      fs.unlinkSync(file("old.txt"));
+      write("new.txt", "after\n");
+      write("old.txt", when === "before" ? "independent\n" : "before\n");
+    }, { reportedPaths: [], turnDiff, singleTaskPatch: true });
+    assert.equal(manifest.files.find((entry) => entry.path === "new.txt").patchVerified, true);
+    if (when === "after") {
+      assert.deepEqual(manifest.files.map((entry) => entry.path), ["new.txt"]);
+      write("old.txt", "independent\n");
+    }
+    assert.deepEqual(plan().restore, []);
+    apply();
+    assert.equal(read("old.txt"), "independent\n");
+    assert.equal(read("new.txt"), "after\n");
+  });
+}
+
 test("undo --all checks the patch even when the file's change notification is missing", () => {
   const { read, write, record } = setup();
   write("shared.txt", "first\nsecond\n");

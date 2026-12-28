@@ -287,7 +287,9 @@ A job id works from any repository: when it is not in the current one, `/codex:r
 
 For a finished rescue job that could write in a Git repository, undo restores earlier versions of edited or deleted files and removes new files. It compares the current files with the end of the job and skips later edits. For a move, undo checks that the original file has been restored before it removes the destination. You can retry after correcting a problem such as a missing backup.
 
-By default, undo only restores files Codex reported editing. `/codex:undo <job> --all` also considers other changes during the run, including those made by a formatter, a generator or another person. Preview them with `/codex:undo <job> --all --dry-run`.
+A writable Git rescue asks Codex to use its native patch tool for text edits, including new files. Default undo uses the edits Codex reported. If a file notification is missing, a new file can still qualify when the requested turn's own patch alone reproduces its path, Git mode and contents from the starting snapshot. If a deleted source could indicate a move, undo skips this inference.
+
+Shell writes and generated files can appear in the diff without a reported edit or patch. They stay in place by default because another person could have written them during the run. Check `/codex:undo <job> --all --dry-run` before choosing `/codex:undo <job> --all`. Existing backups keep their original decisions.
 
 Where Codex supplied a patch, the plugin checks whether it accounts for the reported file's contents. If the patch is missing, undo warns that it can only use the reported paths. **Undo can then revert concurrent edits in the same file.** Check `/codex:result <job> --diff` before proceeding.
 

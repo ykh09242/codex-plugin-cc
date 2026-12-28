@@ -54,7 +54,10 @@ test("--image sends each image with the prompt, resolved against the working dir
   const result = run("node", [SCRIPT, "task", "--write", "--image", "shots/broken.png", "--image", "mockup.JPG", "match the mockup"], { cwd: repo, env });
   assert.equal(result.status, 0, result.stderr);
   const turn = readFakeState().lastTurnStart;
-  assert.equal(turn.prompt, "match the mockup");
+  const [request, ...guidance] = turn.textInputs;
+  assert.equal(request, "match the mockup");
+  assert.equal(guidance.length, 1);
+  assert.match(guidance[0].trim(), /^\[Codex companion undo\].*apply_patch/);
   assert.deepEqual(turn.images, [path.join(repo, "shots", "broken.png"), path.join(repo, "mockup.JPG")]);
 });
 

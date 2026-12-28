@@ -177,6 +177,21 @@ test("/codex:undo explains when a job has nothing it can put back", () => {
   assert.match(refused.stderr, new RegExp(`${jobId} changed no files the plugin recorded\\. Only rescue runs that could write \\(--write\\) in a Git repository can be undone\\.`));
 });
 
+test("Git rescue asks for trackable edits only during a writable task", () => {
+  const { repo, env, readFakeState } = setUp("review-ok");
+  for (const args of [[], ["--write", "--plan"], ["--write"]]) {
+    const task = companion(repo, env, ["task", ...args, "--json", "create a source file"]);
+    assert.equal(task.status, 0, task.stderr);
+    const { prompt } = readFakeState().lastTurnStart;
+    if (args.length === 1) {
+      assert.match(prompt, /apply_patch.*new files/);
+      assert.match(prompt, /create a source file/);
+    } else {
+      assert.equal(prompt, "create a source file");
+    }
+  }
+});
+
 test("/codex:undo puts back only the files Codex reported editing unless --all is given", () => {
   const { repo, env } = setUp("mixed-edits");
   const task = runWritingTask(repo, env);

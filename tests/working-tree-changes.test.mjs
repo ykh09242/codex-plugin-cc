@@ -46,7 +46,7 @@ test("a writing task lists the files Codex changed with shell commands and keeps
 
   const shown = run("node", [SCRIPT, "result"], { cwd: repo, env });
   assert.equal(shown.status, 0, shown.stderr);
-  assert.match(shown.stdout, /Files changed by Codex:\n {2}M README\.md\n {2}A gen\/out\.txt\nFull diff: \/codex:result task-[\w-]+ --diff\n/);
+  assert.match(shown.stdout, /Files changed during the Codex run:\n {2}M README\.md\n {2}A gen\/out\.txt\nFull diff: \/codex:result task-[\w-]+ --diff\n/);
 
   const diff = run("node", [SCRIPT, "result", "--diff"], { cwd: repo, env });
   assert.equal(diff.status, 0, diff.stderr);

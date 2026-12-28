@@ -403,7 +403,7 @@ function indexStates(root, env, wanted) {
 }
 
 /** Replay the reported patch against the starting tree without writing to the checkout or its object store. */
-export function readPatchedSnapshotFiles(before, patch, paths) {
+export function replaySnapshotPatch(before, patch, paths, { checkDeletions = false } = {}) {
   return withTemporaryIndex(before.root, (env) => {
     const read = git(before.root, ["read-tree", before.tree], { env });
     if (read.status !== 0 || read.error) {
@@ -412,7 +412,23 @@ export function readPatchedSnapshotFiles(before, patch, paths) {
     const applied = git(before.root, ["apply", "--cached", "--whitespace=nowarn"], {
       env, input: patch, maxBuffer: SNAPSHOT_MAX_BUFFER
     });
-    return applied.status === 0 && !applied.error ? indexStates(before.root, env, new Set(paths)) : null;
+    if (applied.status !== 0 || applied.error) {
+      return null;
+    }
+    const files = indexStates(before.root, env, new Set(paths));
+    if (!files) {
+      return null;
+    }
+    // A source restored before the final snapshot will be absent from paths. Look for
+    // deletions across the entire replayed index, including the source of a rename.
+    let noDeletions = false;
+    if (checkDeletions) {
+      const deleted = git(before.root, [
+        "diff-index", "--cached", "--no-renames", "--diff-filter=D", "--quiet", before.tree, "--"
+      ], { env });
+      noDeletions = deleted.status === 0 && !deleted.error;
+    }
+    return { files, noDeletions };
   });
 }
 

@@ -1147,7 +1147,8 @@ function recordWorkingTreeChanges(workspaceRoot, before, jobId, result, warnings
     try {
       undoFile = recordUndoSnapshot(before, after, resolveJobUndoDir(workspaceRoot, jobId), {
         ...reportedRepoPaths(result.fileChangeList, workspaceRoot, before.root),
-        turnDiff: result.turnDiff
+        turnDiff: result.turnDiff,
+        singleTaskPatch: result.singleTaskPatch
       });
       if (!undoFile) {
         warnings.push(`No undo backup was created for ${jobId}.`);
@@ -1290,6 +1291,7 @@ async function executeTaskRun(request) {
     sandbox,
     onProgress: request.onProgress,
     planTool: true,
+    trackEdits: Boolean(before && request.jobId && !request.plan),
     // A review gate's thread is a one-off check, not work to come back to: keep it out of the
     // threads `codex resume` and the latest-thread lookup list.
     persistThread: !taskMetadata.stopGate,

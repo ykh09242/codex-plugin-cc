@@ -697,7 +697,7 @@ export function renderFileChanges(fileChanges, options = {}) {
   if (!Array.isArray(fileChanges) || fileChanges.length === 0) {
     return "";
   }
-  const lines = ["", "Files changed by Codex:"];
+  const lines = ["", options.undoUnreported?.length ? "Files changed during the Codex run:" : "Files changed by Codex:"];
   for (const entry of fileChanges) {
     const marker = FILE_CHANGE_MARKERS[entry?.change] ?? "M";
     const target = entry?.change === "moved" && entry.movedTo ? ` -> ${entry.movedTo}` : "";

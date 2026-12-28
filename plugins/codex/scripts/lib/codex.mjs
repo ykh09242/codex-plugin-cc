@@ -3787,7 +3787,22 @@ export async function runAppServerTurn(cwd, options = {}) {
       model,
       effort
     });
+    // Shell redirection has no fileChange event. Keep this turn-local so a later read-only
+    // rescue or a review does not inherit a thread-wide developer instruction.
+    const trackEdits = options.trackEdits && threadResponse.sandbox?.type !== "readOnly"
+      && (threadResponse.activePermissionProfile?.id ?? permissions) !== ":read-only";
+    const taskInput = buildTurnInput(prompt, options.images ?? []);
+    if (trackEdits) {
+      taskInput.push({
+        type: "text",
+        text: "\n\n[Codex companion undo] For requested text edits, use the native apply_patch tool (including Add File for new files) "
+          + "instead of shell writes or scripts so the editor reports the changes for undo. Respect explicit editing requirements. "
+          + "If another method is required, identify those paths when the requested output allows it.",
+        text_elements: []
+      });
+    }
     let acceptedGoal = null;
+    let requestedTurnId = null;
     const turnState = await captureTurn(
       client,
       threadId,
@@ -3797,7 +3812,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         // until it marks the goal complete or blocked, or the token budget runs out.
         const response = await client.request("turn/start", {
           threadId,
-          input: buildTurnInput(prompt, options.images ?? []),
+          input: taskInput,
           model: options.model ?? null,
           effort: options.effort ?? null,
           // Like model and effort, a summary level asked for here stays for the turns after it.
@@ -3808,6 +3823,7 @@ export async function runAppServerTurn(cwd, options = {}) {
           ...(collaborationMode ? { collaborationMode } : {}),
           outputSchema: options.outputSchema ?? null
         });
+        requestedTurnId = response.turn?.id ?? null;
         if (goal) {
           let goalSet;
           try {
@@ -3917,6 +3933,10 @@ export async function runAppServerTurn(cwd, options = {}) {
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
       fileChangeList: collectFileChangeList(turnState.fileChanges, cwd),
       turnDiff: joinTurnDiffs(turnState.turnDiffs),
+      // A combined diff can include subagents or multiple turns. Only the task turn's
+      // own patch can stand in for a missing fileChange notification.
+      singleTaskPatch: Boolean(requestedTurnId && requestedTurnId === turnState.turnId
+        && turnState.turnDiffs.size === 1 && turnState.turnDiffs.has(`${threadId}:${requestedTurnId}`)),
       commandExecutions: turnState.commandExecutions
     };
   };

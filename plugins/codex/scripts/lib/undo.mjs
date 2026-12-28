@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { exportSnapshotFiles, readPatchedSnapshotFiles, readWorkingTreeFileStates, snapshotFileStates } from "./git.mjs";
+import { exportSnapshotFiles, readWorkingTreeFileStates, replaySnapshotPatch, snapshotFileStates } from "./git.mjs";
 import { writeFileAtomic } from "./state.mjs";
 
 const MANIFEST_NAME = "manifest.json";
@@ -19,8 +19,9 @@ const SUBMODULE_MODE = "160000";
 /**
  * Records what changed during a run so `/codex:undo` can put it back: the earlier version of each
  * changed file, saved under `undoDir`, and the manifest. `reportedPaths` holds the repository
- * paths Codex reported editing; without it every file counts as Codex's. Returns the manifest's
- * path, or null when nothing changed or git could not compare the snapshots.
+ * paths Codex reported editing. Without it every file counts as Codex's. A single task patch
+ * can also identify a verified addition. Returns the manifest's path, or null when nothing
+ * changed or git could not compare the snapshots.
  */
 export function recordUndoSnapshot(before, after, undoDir, options = {}) {
   const states = snapshotFileStates(before, after);
@@ -31,7 +32,13 @@ export function recordUndoSnapshot(before, after, undoDir, options = {}) {
   const reported = options.reportedPaths ? matchReportedPaths(before.root, paths, options.reportedPaths) : null;
   const ignored = before.ignored ? new Set(before.ignored.map(comparablePath)) : null;
   const patch = options.turnDiff?.trim() ? options.turnDiff : null;
-  const expected = patch ? readPatchedSnapshotFiles(before, patch, paths) : null;
+  // Git can split a heavily rewritten move into a deletion and an addition. Only
+  // infer a missing notification when neither the checkout nor the patch lost a source.
+  const checkDeletions = Boolean(options.singleTaskPatch && reported
+    && states.every((entry) => entry.after)
+    && states.some((entry) => !entry.before && !reported.has(entry.path)));
+  const replay = patch ? replaySnapshotPatch(before, patch, paths, { checkDeletions }) : null;
+  const expected = replay?.files;
   fs.rmSync(undoDir, { recursive: true, force: true });
   const savedDir = path.join(undoDir, SAVED_FILES_DIR);
   const toSave = states.filter((entry) => entry.before && entry.before.mode !== SUBMODULE_MODE).map((entry) => entry.path);
@@ -58,7 +65,10 @@ export function recordUndoSnapshot(before, after, undoDir, options = {}) {
       ...entry,
       ...(movedFrom ? { movedFrom } : {}),
       saved: entry.before ? pathExists(path.join(savedDir, entry.path)) : true,
-      reported: wasReported,
+      // A new file can be identified by the task's patch alone when applying it to
+      // the original tree reproduces this exact path, mode and blob. A snapshot alone
+      // cannot distinguish a shell write from someone else's concurrent creation.
+      reported: wasReported || Boolean(replay?.noDeletions && !entry.before && !movedFrom && patchVerified),
       patchVerified,
       unsafeReason,
       restored: false

@@ -13,7 +13,7 @@ const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.m
 const NOTES_DIFF = "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n";
 const ADDED_DIFF = "diff --git a/added.txt b/added.txt\nnew file mode 100644\n--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+fresh\n";
 
-function setUp({ git = false } = {}) {
+function setUp({ git = false, behavior = "patch-diff" } = {}) {
   const dir = makeTempDir();
   fs.writeFileSync(path.join(dir, "notes.txt"), "old\n");
   if (git) {
@@ -22,7 +22,7 @@ function setUp({ git = false } = {}) {
     run("git", ["commit", "-m", "init"], { cwd: dir });
   }
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "patch-diff");
+  installFakeCodex(binDir, behavior);
   return { dir, env: { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-turn-diff" } };
 }
 
@@ -54,6 +54,30 @@ test("in a Git repository the working tree comparison decides, not Codex's diff"
   // The fake reports edits it never wrote, so the working tree shows no change and no diff is kept.
   assert.equal(payload.diffFile, null);
   assert.equal(payload.diffSource, undefined);
+});
+
+test("default undo accepts an exact new file from the task turn even if fileChange was lost", () => {
+  const { dir, env } = setUp({ git: true, behavior: "diff-only" });
+  const result = run("node", [SCRIPT, "task", "--write", "--json", "create a source file"], { cwd: dir, env });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.deepEqual(payload.undoUnreported, ["generated.txt", "notes.txt"]);
+  const undone = run("node", [SCRIPT, "undo", "--json"], { cwd: dir, env });
+  assert.equal(undone.status, 0, undone.stderr);
+  assert.deepEqual(JSON.parse(undone.stdout).restored, [{ path: "added.txt", change: "added" }]);
+  assert.equal(fs.existsSync(path.join(dir, "added.txt")), false);
+  assert.equal(fs.readFileSync(path.join(dir, "notes.txt"), "utf8"), "new\n");
+  assert.equal(fs.readFileSync(path.join(dir, "generated.txt"), "utf8"), "unrelated\n");
+});
+
+test("a patch without a matching turn/start response cannot claim an unreported file", () => {
+  const { dir, env } = setUp({ git: true, behavior: "diff-only-no-id" });
+  const result = run("node", [SCRIPT, "task", "--write", "--json", "create a source file"], { cwd: dir, env });
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.deepEqual(payload.undoUnreported, ["added.txt", "generated.txt", "notes.txt"]);
+  const manifest = JSON.parse(fs.readFileSync(payload.undoFile, "utf8"));
+  assert.equal(manifest.files.find((entry) => entry.path === "added.txt").patchVerified, true);
 });
 
 test("a read-only run outside a Git repository keeps no diff", () => {

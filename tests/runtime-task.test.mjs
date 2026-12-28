@@ -125,7 +125,8 @@ test("task reads a heredoc prompt from stdin with quotes, backticks and $ intact
       : run("bash", ["-c", script], { cwd: repo, env: buildEnv(binDir) });
   assert.equal(result.status, 0, result.stderr);
   const fakeState = readFakeState(binDir);
-  assert.equal(fakeState.lastTurnStart.prompt.trim(), text);
+  assert.equal(fakeState.lastTurnStart.textInputs[0], text);
+  assert.equal(fakeState.lastTurnStart.textInputs.length, 2);
   assert.equal(fakeState.lastThreadStart.sandbox, "workspace-write");
 });
 

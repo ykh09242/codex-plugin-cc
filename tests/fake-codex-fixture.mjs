@@ -1429,10 +1429,8 @@ rl.on("line", (line) => {
 	      case "turn/start": {
 	        const thread = ensureThread(state, message.params.threadId);
         state.turnStartCount = (state.turnStartCount || 0) + 1;
-	        const prompt = (message.params.input || [])
-          .filter((item) => item.type === "text")
-          .map((item) => item.text)
-          .join("\\n");
+	        const textInputs = (message.params.input || []).filter((item) => item.type === "text").map((item) => item.text);
+	        const prompt = textInputs.join("\\n");
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
         thread.lastTurnId = turnId;
@@ -1455,6 +1453,7 @@ rl.on("line", (line) => {
 	          model: message.params.model ?? null,
 	          effort: message.params.effort ?? null,
 	          collaborationMode: message.params.collaborationMode ?? null,
+	          textInputs,
 	          images: (message.params.input || []).filter((item) => item.type === "localImage").map((item) => item.path),
 	          sandboxPolicy: message.params.sandboxPolicy ?? null,
 	          serviceTier: message.params.serviceTier ?? null,
@@ -1482,7 +1481,7 @@ rl.on("line", (line) => {
           // Simulate a notification sent before the turn/start response.
           send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
         }
-        if (BEHAVIOR === "missing-turn-id" || BEHAVIOR === "missing-turn-id-with-early-event") {
+        if (BEHAVIOR === "missing-turn-id" || BEHAVIOR === "missing-turn-id-with-early-event" || BEHAVIOR === "diff-only-no-id") {
           send({ id: message.id, result: { turn: { status: "inProgress", items: [] } } });
         } else {
           send({ id: message.id, result: { turn: buildTurn(turnId) } });
@@ -1715,7 +1714,7 @@ rl.on("line", (line) => {
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
-	        } else if (BEHAVIOR === "patch-diff") {
+	        } else if (BEHAVIOR === "patch-diff" || BEHAVIOR.startsWith("diff-only")) {
 	          // Edits made with the patch tool: Codex sends the turn's aggregated diff as it grows.
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const notesDiff = "diff --git a/notes.txt b/notes.txt\\n--- a/notes.txt\\n+++ b/notes.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n";
@@ -1723,6 +1722,13 @@ rl.on("line", (line) => {
 	          send({ method: "turn/diff/updated", params: { threadId: thread.id, turnId, diff: notesDiff } });
 	          send({ method: "turn/diff/updated", params: { threadId: "thr_elsewhere", turnId: "turn_elsewhere", diff: "diff --git a/other.txt b/other.txt\\n" } });
 	          send({ method: "turn/diff/updated", params: { threadId: thread.id, turnId, diff: notesDiff + addedDiff } });
+	          if (BEHAVIOR.startsWith("diff-only")) {
+	            fs.writeFileSync(path.join(thread.cwd, "notes.txt"), "new\\n");
+	            fs.writeFileSync(path.join(thread.cwd, "added.txt"), "fresh\\n");
+	            fs.writeFileSync(path.join(thread.cwd, "generated.txt"), "unrelated\\n");
+	            emitTurnCompleted(thread.id, turnId, items);
+	            return;
+	          }
 	          emitTurnCompleted(thread.id, turnId, items.concat([
 	            {
 	              completed: {
