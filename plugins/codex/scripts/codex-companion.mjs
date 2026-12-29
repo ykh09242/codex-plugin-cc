@@ -1581,6 +1581,11 @@ async function runForegroundCommand(job, runner, options = {}) {
   let registered = false;
   const execution = await runTrackedJob(job, () => {
     registered = true;
+    // Write the real ID only after registration, before a long turn can be
+    // interrupted. This line survives progress filtering and stays out of the stored answer.
+    if (options.jobReceipt && !options.json) {
+      process.stdout.write(`Codex job ID: ${job.id}\n`);
+    }
     if (job.kind === "task" && process.env.CLAUDE_PID && !options.json) {
       progress(`Job ${job.id} is running. Check /codex:status ${job.id}.`);
     }
@@ -1899,7 +1904,7 @@ async function handleTask(argv) {
         jobId: job.id,
         onProgress: progress
       }),
-    { json: options.json }
+    { json: options.json, jobReceipt: options["job-receipt"] }
   );
 }
 

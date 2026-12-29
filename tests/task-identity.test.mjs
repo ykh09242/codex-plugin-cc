@@ -44,6 +44,71 @@ test("a foreground task exposes its job and final turn without changing the comm
   assert.equal(withoutProgressLines(plain.stderr + plain.stdout), plain.stdout);
 });
 
+test("the job receipt survives forwarding and saved output without changing the answer", () => {
+  const { invoke, env, cwd, bin } = setup();
+  env.CLAUDE_PID = String(process.pid);
+  const answer = "Received.\n[codex] quoted progress\nCodex job ID: task-quoted-example";
+  env.FAKE_CODEX_TURN_SCRIPT = path.join(bin, "turn.json");
+  fs.writeFileSync(env.FAKE_CODEX_TURN_SCRIPT, JSON.stringify([{ started: true }, { message: answer }, { end: "completed" }]));
+  const args = ["task", "--job-receipt", "--fresh", "--sandbox", "read-only", "--request-id", "handoff-1"];
+  const task = run(process.execPath, [SCRIPT, ...args], { cwd, env, input: "follow the script\n" });
+  assert.equal(task.status, 0, task.stderr);
+  const { id } = JSON.parse(invoke("status", "--json").stdout).latestFinished;
+  assert.match(id, /^task-r[a-f0-9]{24}-[a-z0-9]+-[a-z0-9]+$/);
+  assert.ok(task.stderr.includes(`Job ${id} is running`), task.stderr);
+  const receipt = `Codex job ID: ${id}\n`;
+  assert.equal(task.stdout, receipt + answer + "\n");
+  const capture = task.stderr + task.stdout;
+  assert.equal(withoutProgressLines(capture), task.stdout);
+  const file = path.join(bin, "command.output");
+  fs.writeFileSync(file, capture);
+  assert.equal(invoke("command-output", file).stdout, task.stdout);
+  fs.appendFileSync(file, "\n[exited with code 0]\n");
+  assert.equal(invoke("command-output", "--wait", file).stdout, task.stdout);
+  fs.writeFileSync(file, receipt + task.stderr + "\n[killed]\n");
+  const stopped = invoke("command-output", "--wait", file);
+  assert.ok(stopped.stdout.startsWith(receipt));
+  assert.match(stopped.stdout, /stopped this command before Codex finished/);
+  const { storedJob } = JSON.parse(invoke("result", id, "--json").stdout);
+  assert.equal(storedJob.result.rawOutput, answer);
+  assert.equal(storedJob.rendered, answer + "\n");
+  assert.equal(storedJob.result.jobId, id);
+  const retry = invoke(...args, "retry");
+  assert.equal(retry.status, 1);
+  assert.equal(retry.stdout, "");
+  assert.ok(retry.stderr.includes(`already used for ${id}`), retry.stderr);
+  assert.equal(readFakeState(bin).turnStartCount, 1);
+});
+
+test("a job receipt identifies a registered failure but never invents an ID before registration", () => {
+  const { invoke } = setup();
+  const invalid = invoke("task", "--job-receipt", "--image", "absent.png", "inspect");
+  assert.equal(invalid.status, 1);
+  assert.equal(invalid.stdout, "");
+  const crash = invoke("task", "--job-receipt", "crash the app server");
+  assert.equal(crash.status, 1, crash.stderr);
+  assert.match(crash.stderr, /exited unexpectedly/);
+  const job = JSON.parse(invoke("status", "--json").stdout).latestFinished;
+  assert.equal(job.status, "failed");
+  assert.equal(crash.stdout, `Codex job ID: ${job.id}\n`);
+});
+
+test("a job receipt on resume names the new job and never prefixes JSON", () => {
+  const { invoke } = setup();
+  const first = invoke("task", "--job-receipt", "--json", "inspect");
+  assert.equal(first.status, 0, first.stderr);
+  const original = JSON.parse(first.stdout);
+  const next = invoke("task", "--job-receipt", "--resume-last", original.jobId, "continue");
+  assert.equal(next.status, 0, next.stderr);
+  const latest = JSON.parse(invoke("status", "--json").stdout).latestFinished;
+  assert.equal(latest.threadId, original.threadId);
+  assert.notEqual(latest.id, original.jobId);
+  assert.equal(next.stdout.split("\n")[0], `Codex job ID: ${latest.id}`);
+  // A preview of the first answer may reach the caller after the second job.
+  assert.equal(JSON.parse(invoke("result", "--json").stdout).job.id, latest.id);
+  assert.equal(JSON.parse(invoke("result", original.jobId, "--json").stdout).job.id, original.jobId);
+});
+
 test("a repeated request ID refuses a second write across sessions and preserves the first result", () => {
   const { env, bin, cwd, invoke } = setup();
   const args = ["task", "--write", "--request-id", "attempt-1", "--json", "format once"];
