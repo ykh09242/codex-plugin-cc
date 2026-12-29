@@ -236,7 +236,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" result "${job_id:?}" --
 ```
 
 - `--request-id` is optional. Supply one unique caller ID per intended attempt, up to 128 ASCII letters, digits, dots, underscores or hyphens starting with a letter or digit. Reusing it in the same workspace, even with different text or from another Claude session, refuses a second launch. The command exits 1 and names the original job on stderr. With `--json` stdout contains `{ "jobId": "task-…", "duplicate": true }`. An interrupted launch can leave a reservation without a usable result. Check it before authorizing new work. Protection lasts while the plugin retains the job or its files. History cleanup, a different plugin data directory or a different worktree can remove that protection. Keep a durable record of consumed job IDs in the caller. Identical prompts alone never imply the same request.
-- Paths that resolve to the same workspace share the request guard, including directory junctions outside Git. If older versions split that workspace's history across path aliases, status, result and task selection also consult the older records. No history files are migrated.
+- Paths that resolve to the same workspace share the request guard, including directory junctions outside Git. If older versions split the history across aliases, job commands consult those records together. Use a job ID if more than one active job matches. An existing alias keeps its review gate settings. No history files are migrated.
 - A foreground `task --json` returns `jobId`, `threadId` and `turnId` with its existing numeric `status`. If a registered run throws, the error response includes `status: 1`, `jobId`, `errorMessage` and any known thread and turn IDs. Unknown IDs are null. The command still writes the error to stderr and exits 1. Validation errors before registration can have no JSON output.
 - Under Claude Code the plain command also includes the job ID in framed progress when `CLAUDE_PID` is present. For active jobs, inspect `status --json` for `job.status`, `phase`, timestamps and progress. A timed-out JSON wait exits 1 with `waitTimedOut: true`. Keep waiting on that ID.
 - In `result --json`, inspect `job.status` (`completed`, `failed` or `cancelled`), `job.errorMessage`, `job.sessionId` (Claude), `threadId` (Codex), `turnId`, `startedAt` and `completedAt`. The lookup can succeed for a failed job. `storedJob.result` can be missing after an abrupt stop or a recording failure. A partial answer or a missing result warrants inspection. Never infer that files are unchanged. A worker killed mid-write may leave no undo snapshot.
@@ -387,7 +387,7 @@ Examples:
 
 Removes finished job records and their logs. Running and queued jobs are always kept.
 
-- With no arguments it clears the current repository.
+- With no arguments it clears the current repository, including finished jobs recorded under older aliases of the same worktree.
 - `--all-workspaces` clears every repository, and also drops the plugin state of folders that no longer exist.
 - A job id clears just that job, from any repository.
 - `--archive-threads` also archives the Codex threads of cleared rescue tasks, so they leave `codex resume`'s list. A thread that a kept job still uses is left alone. Review threads are not kept by Codex, so there is nothing to archive for them.

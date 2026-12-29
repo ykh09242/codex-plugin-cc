@@ -319,6 +319,105 @@ test("all-workspaces status and named results keep both old alias and real-path 
   }
 });
 
+for (const [flag, outcome, field] of [
+  ["--delete-threads", "deletion", "deletedThreads"],
+  ["--archive-threads", "archive", "archivedThreads"]
+]) {
+  test(`clear ${flag} protects threads retained across interrupted or missing alias histories`, () => {
+    const workspace = setupAliasedWorkspace();
+    const { cwd, alias, env, runTask, bin } = workspace;
+    const { original, canonicalDir, legacyDir } = seedLegacyAliasHistory(workspace);
+    fs.mkdirSync(canonicalDir);
+    const resumed = JSON.parse(runTask(alias, "--resume", original.jobId, "more").stdout);
+    assert.equal(resumed.threadId, original.threadId);
+    const clearNew = field === "deletedThreads";
+    if (clearNew) {
+      // The index write was interrupted. Only the finished job file knows the thread.
+      const file = path.join(legacyDir, "state.json");
+      const state = JSON.parse(fs.readFileSync(file));
+      Object.assign(state.jobs[0], { status: "running", pid: deadPid(), worker: null, threadId: null });
+      fs.writeFileSync(file, JSON.stringify(state));
+    } else {
+      // The old alias disappeared before a named clear from another repository.
+      fs.unlinkSync(alias);
+    }
+    const target = clearNew ? resumed.jobId : original.jobId;
+    const response = run(process.execPath, [SCRIPT, "clear", target, flag, "--json"], { cwd: clearNew ? cwd : makeTempDir(), env });
+    assert.equal(response.status, 0, response.stderr);
+    assert.deepEqual(JSON.parse(response.stdout)[outcome].skipped, [original.threadId]);
+    assert.equal(readFakeState(bin)[field], undefined);
+  });
+}
+
+test("clear without an id clears both alias histories and keeps unrelated jobs", () => {
+  const { cwd, alias, env, runTask, original, latest } = setupInterruptedAliasFinish();
+  const elsewhere = JSON.parse(runTask(makeTempDir(), "separate").stdout);
+  const result = run(process.execPath, [SCRIPT, "clear", "--cwd", alias, "--json"], { cwd, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).workspaces.flatMap((entry) => entry.removed).sort(), [original.jobId, latest.jobId].sort());
+  const remaining = run(process.execPath, [SCRIPT, "status", "--all-workspaces", "--json"], { cwd, env });
+  assert.deepEqual(JSON.parse(remaining.stdout).jobs.map((job) => job.id), [elsewhere.jobId]);
+});
+
+function seedQueuedState(dir, workspaceRoot, id) {
+  fs.mkdirSync(dir, { recursive: true });
+  const job = { id, status: "queued", sessionId: "first", jobClass: "task", pid: null, workspaceRoot };
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ workspaceRoot, jobs: [job] }));
+}
+
+test("implicit job control considers all alias histories and updates only the selected job", () => {
+  const workspace = setupAliasedWorkspace();
+  const { cwd, alias, env } = workspace;
+  const { legacyDir, canonicalDir } = seedLegacyAliasHistory(workspace);
+  seedQueuedState(legacyDir, alias, "task-shared-a");
+  seedQueuedState(canonicalDir, cwd, "task-shared-b");
+  const invoke = (...args) => run(process.execPath, [SCRIPT, ...args, "--cwd", alias, "--json"], { cwd, env });
+  const running = () => JSON.parse(invoke("status").stdout).running.map(({ id }) => id).sort();
+  assert.deepEqual(running(), ["task-shared-a", "task-shared-b"]);
+  for (const args of [["steer", "--queued"], ["ask", "progress?"], ["cancel"]]) {
+    assert.match(invoke(...args).stderr, /Multiple .*jobs/i);
+  }
+  for (const command of ["clear", "status", "cancel"]) {
+    assert.match(invoke(command, "task-shared").stderr, /ambiguous/);
+  }
+  assert.deepEqual(running(), ["task-shared-a", "task-shared-b"]);
+  fs.writeFileSync(path.join(canonicalDir, "state.json"), JSON.stringify({ workspaceRoot: cwd, jobs: [] }));
+  const response = invoke("cancel");
+  assert.equal(response.status, 0, response.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(legacyDir, "state.json"))).jobs[0].status, "cancelled");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(canonicalDir, "state.json"))).jobs, []);
+});
+
+test("an existing alias review gate survives creation of the canonical state directory", () => {
+  const workspace = setupAliasedWorkspace();
+  const { cwd, alias, env } = workspace;
+  const { legacyDir, canonicalDir } = seedLegacyAliasHistory(workspace);
+  const file = path.join(legacyDir, "state.json");
+  const state = JSON.parse(fs.readFileSync(file));
+  state.config = { stopReviewGate: true };
+  fs.writeFileSync(file, JSON.stringify(state));
+  const status = () => JSON.parse(run(process.execPath, [SCRIPT, "status", "--cwd", alias, "--json"], { cwd, env }).stdout);
+  assert.equal(status().needsReview, true);
+  fs.mkdirSync(canonicalDir);
+  assert.equal(status().needsReview, true);
+});
+
+test("case-only alias histories are counted once per physical directory", () => {
+  const { cwd, env } = setupAliasedWorkspace();
+  const real = fs.realpathSync.native(cwd);
+  const hash = createHash("sha256").update(real).digest("hex").slice(0, 16);
+  const dir = (slug) => path.join(env.CLAUDE_PLUGIN_DATA, "state", `${slug}-${hash}`);
+  const slug = path.basename(real);
+  seedQueuedState(dir(slug.toUpperCase()), cwd, "task-old");
+  const ids = ["task-old"];
+  if (!fs.existsSync(dir(slug))) {
+    seedQueuedState(dir(slug), cwd, "task-new");
+    ids.unshift("task-new");
+  }
+  const response = run(process.execPath, [SCRIPT, "status", "--json"], { cwd, env });
+  assert.deepEqual(JSON.parse(response.stdout).running.map(({ id }) => id).sort(), ids);
+});
+
 test("simultaneous background submissions claim a request only once, even if its index is later lost", async () => {
   const { env, bin, cwd, invoke } = setup();
   const args = ["task", "--background", "--request-id", "issue-314", "--json", "inspect"];

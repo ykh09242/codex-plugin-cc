@@ -58,7 +58,11 @@ import {
   findTaskRequestJobId,
   generateJobId,
   getConfig,
+  listAlternateWorkspaceStateDirs,
   listJobs,
+  listWorkspaceStateDirs,
+  listWorkspaceStates,
+  pinWorkspaceStateDir,
   resolveConfigRoot,
   resolveJobDiffFile,
   resolveJobUndoDir,
@@ -77,7 +81,6 @@ import {
   findJobWorkspace,
   isStopGateJob,
   listJobsForTaskSource,
-  listKnownWorkspaces,
   readStoredJob,
   reconcileStaleJobs,
   resolveCancelableJob,
@@ -813,8 +816,9 @@ const UNKNOWN_JOB_ERROR = /^No (finished |active )?job found for /;
  * recorded it, so a job id works from any repository.
  */
 async function withJobWorkspace(cwd, reference, lookup) {
+  let selected;
   try {
-    return await lookup(cwd);
+    selected = await lookup(cwd);
   } catch (error) {
     if (!reference || !UNKNOWN_JOB_ERROR.test(error instanceof Error ? error.message : "")) {
       throw error;
@@ -823,8 +827,13 @@ async function withJobWorkspace(cwd, reference, lookup) {
     if (!other) {
       throw error;
     }
-    return lookup(other.workspaceRoot);
+    pinWorkspaceStateDir(other.workspaceRoot, other.stateDir);
+    selected = await lookup(other.workspaceRoot);
   }
+  // One command per process. Keep all subsequent reads, locks and writes
+  // for this job in the history that actually owns it.
+  if (selected.stateDir) pinWorkspaceStateDir(selected.workspaceRoot, selected.stateDir);
+  return selected;
 }
 
 function isActiveJobStatus(status) {
@@ -1996,10 +2005,10 @@ async function handleResult(argv) {
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, stateDir, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
     resolveResultJob(lookupCwd, reference)
   );
-  const storedJob = withPinnedWorkspaceStateDir(workspaceRoot, stateDir, () => readStoredJob(workspaceRoot, job.id));
+  const storedJob = readStoredJob(workspaceRoot, job.id);
   if (options.diff) {
     const diff = readJobDiff(storedJob);
     const diffSource = diff ? storedJob?.result?.diffSource ?? "workingTree" : null;
@@ -2068,22 +2077,25 @@ async function handleClear(argv) {
 
   let targets;
   if (options["all-workspaces"]) {
-    targets = listKnownWorkspaces().map((workspace) => ({ workspaceRoot: workspace.workspaceRoot, exists: workspace.exists }));
-  } else {
-    const current = resolveCommandWorkspace(options);
-    const holdsJob = !reference || reconcileStaleJobs(current).some((job) => job.id === reference || job.id.startsWith(reference));
-    const other = holdsJob ? null : findJobWorkspace(cwd, reference);
-    if (reference && !holdsJob && !other) {
+    targets = listWorkspaceStates();
+  } else if (reference) {
+    const target = findJobWorkspace(cwd, reference);
+    if (!target) {
       throw new Error(`No job found for "${reference}". Run /codex:status --all-workspaces to list known jobs.`);
     }
-    targets = [other ? { workspaceRoot: other.workspaceRoot, exists: other.exists } : { workspaceRoot: current, exists: true }];
+    targets = [target];
+  } else {
+    const workspaceRoot = resolveCommandWorkspace(options);
+    targets = listWorkspaceStateDirs(workspaceRoot).map((stateDir) => ({ workspaceRoot, stateDir, exists: true }));
   }
 
-  const clearOptions = (target) => ({
-    jobId: reference || null,
-    // The settings and state of a folder that is gone have nothing left to serve.
-    removeStateWhenEmpty: !target.exists
-  });
+  const clear = ({ workspaceRoot, stateDir, exists }, extra) =>
+    withPinnedWorkspaceStateDir(workspaceRoot, stateDir, () => clearFinishedJobs(workspaceRoot, {
+      jobId: reference || null,
+      // The settings and state of a folder that is gone have nothing left to serve.
+      removeStateWhenEmpty: !exists,
+      ...extra
+    }));
 
   // Codex's threads go first, and the plugin's records after: a job whose thread could not be
   // archived or deleted stays in the list, so the same command finds it again.
@@ -2092,10 +2104,17 @@ async function handleClear(argv) {
   const heldBack = targets.map(() => new Set());
   let plans = null;
   if (options["archive-threads"] || options["delete-threads"]) {
-    plans = targets.map((target) => clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), dryRun: true }));
-    const keptThreads = new Set(plans.flatMap((plan) => plan.remaining.flatMap((job) =>
+    plans = targets.map((target) => clear(target, { dryRun: true }));
+    const keptJobs = plans.flatMap((plan) => plan.remaining);
+    if (reference) {
+      const { workspaceRoot, stateDir } = targets[0];
+      for (const dir of listAlternateWorkspaceStateDirs(workspaceRoot, stateDir)) {
+        keptJobs.push(...withPinnedWorkspaceStateDir(workspaceRoot, dir, () => reconcileStaleJobs(workspaceRoot, { dryRun: true })));
+      }
+    }
+    const keptThreads = new Set(keptJobs.flatMap((job) =>
       isActiveJobStatus(job.status) ? [job.threadId, job.resumedFrom?.threadId, job.forkedFrom?.threadId] : [job.threadId]
-    )).filter(Boolean));
+    ).filter(Boolean));
     const outcome = { done: [], failed: [], skipped: [] };
     const handled = new Set();
     for (const [index, plan] of plans.entries()) {
@@ -2109,6 +2128,7 @@ async function handleClear(argv) {
       // A thread is open in the runtime of the repository that ran its job, and only that Codex
       // may archive or delete it: ask from there, not from where this command was typed.
       const threadCwd = targets[index].exists ? plan.workspaceRoot : cwd;
+      if (targets[index].exists) pinWorkspaceStateDir(threadCwd, targets[index].stateDir);
       const result = options["delete-threads"]
         ? await deleteCodexThreads(threadCwd, threadIds)
         : await archiveCodexThreads(threadCwd, threadIds);
@@ -2131,7 +2151,7 @@ async function handleClear(argv) {
   }
 
   const results = targets.map((target, index) =>
-    clearFinishedJobs(target.workspaceRoot, { ...clearOptions(target), holdBack: heldBack[index], plan: plans?.[index] })
+    clear(target, { holdBack: heldBack[index], plan: plans?.[index] })
   );
 
   const report = {

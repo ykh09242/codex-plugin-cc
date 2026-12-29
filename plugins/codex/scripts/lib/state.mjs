@@ -262,6 +262,10 @@ export function withPinnedWorkspaceStateDir(workspaceRoot, stateDir, fn) {
   }
 }
 
+function workspaceSlug(root) {
+  return path.basename(root).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
+}
+
 function workspaceStateLocation(workspaceRoot) {
   let canonicalWorkspaceRoot = workspaceRoot;
   try {
@@ -270,8 +274,7 @@ function workspaceStateLocation(workspaceRoot) {
     canonicalWorkspaceRoot = workspaceRoot;
   }
 
-  const slugSource = path.basename(canonicalWorkspaceRoot) || "workspace";
-  const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
+  const slug = workspaceSlug(canonicalWorkspaceRoot);
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
   const stateRoot = resolveStateRoot();
   return { stateRoot, hash, canonicalWorkspaceRoot, canonicalDir: path.join(stateRoot, `${slug}-${hash}`) };
@@ -311,9 +314,22 @@ export function resolveStateDir(cwd) {
   return existingWorkspaceStateDirs(location)[0] ?? location.canonicalDir;
 }
 
+export function listWorkspaceStateDirs(cwd, stateDir = resolveStateDir(cwd)) {
+  // The recorded hash still identifies sibling histories after an alias or
+  // checkout has disappeared. Re-resolving the missing path would lose them.
+  const hash = /-([a-f0-9]{16})$/.exec(path.basename(stateDir))?.[1];
+  if (!hash) return [stateDir];
+  const dirs = existingWorkspaceStateDirs({ stateRoot: path.dirname(stateDir), hash });
+  // Use the on-disk spelling for comparisons with listWorkspaceStates. Case-only
+  // variants can be distinct histories on a case-sensitive volume.
+  if (dirs.length && !dirs.includes(stateDir) && fs.existsSync(stateDir)) {
+    stateDir = dirs.find((dir) => dir.toLowerCase() === stateDir.toLowerCase()) ?? stateDir;
+  }
+  return [stateDir, ...dirs.filter((candidate) => candidate !== stateDir)];
+}
+
 export function listAlternateWorkspaceStateDirs(cwd, stateDir = resolveStateDir(cwd)) {
-  const location = workspaceStateLocation(resolveWorkspaceRoot(cwd));
-  return existingWorkspaceStateDirs(location).filter((candidate) => candidate !== stateDir);
+  return listWorkspaceStateDirs(cwd, stateDir).slice(1);
 }
 
 /**
@@ -763,17 +779,29 @@ export function resolveConfigRoot(cwd) {
   return fs.existsSync(primaryRoot) ? primaryRoot : workspaceRoot;
 }
 
+function withConfigRoot(cwd, operation) {
+  const root = resolveConfigRoot(cwd);
+  const { stateRoot, hash, canonicalDir } = workspaceStateLocation(root);
+  // Existing aliases can have their own stop gate setting from before job
+  // storage was shared. Keep reading and updating that same configuration.
+  const legacy = path.join(stateRoot, `${workspaceSlug(root)}-${hash}`);
+  if (legacy !== canonicalDir && fs.existsSync(path.join(legacy, STATE_FILE_NAME))) {
+    return withPinnedWorkspaceStateDir(root, legacy, () => operation(root));
+  }
+  return operation(root);
+}
+
 export function setConfig(cwd, key, value) {
-  return updateState(resolveConfigRoot(cwd), (state) => {
+  return withConfigRoot(cwd, (root) => updateState(root, (state) => {
     state.config = {
       ...state.config,
       [key]: value
     };
-  });
+  }));
 }
 
 export function getConfig(cwd) {
-  return loadState(resolveConfigRoot(cwd)).config;
+  return withConfigRoot(cwd, (root) => loadState(root).config);
 }
 
 function resolveStopGateFile(cwd) {

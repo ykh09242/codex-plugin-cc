@@ -5,12 +5,10 @@ import { getSessionRuntimeStatus } from "./codex.mjs";
 import { isJobWorkerAlive, isLockHolderGone, isWorkerInAnotherNamespace } from "./process.mjs";
 import {
   getConfig,
-  listAlternateWorkspaceStateDirs,
   listJobs,
+  listWorkspaceStateDirs,
   listWorkspaceStates,
-  pinWorkspaceStateDir,
   removeWorkspaceState,
-  resolveStateDir,
   updateState,
   withPinnedWorkspaceStateDir,
   writeJobFile
@@ -343,25 +341,34 @@ function matchJobReference(jobs, reference, predicate = () => true) {
   throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
 }
 
-function workspaceJobHistories(workspaceRoot) {
-  const stateDir = resolveStateDir(workspaceRoot);
-  const current = { stateDir, jobs: reconcileStaleJobs(workspaceRoot) };
-  const alternates = listAlternateWorkspaceStateDirs(workspaceRoot, stateDir).map((alternateDir) => ({
-    stateDir: alternateDir,
-    jobs: withPinnedWorkspaceStateDir(workspaceRoot, alternateDir, () => reconcileStaleJobs(workspaceRoot, { dryRun: true }))
-  }));
-  return [current, ...alternates];
+// Select from the same histories status shows. Keep the owning directory out of
+// job records and JSON, and don't rewrite old histories just to inspect them.
+function workspaceJobs(workspaceRoot, { dryRun = false } = {}) {
+  const byDir = new Map();
+  const owners = new Map();
+  for (const stateDir of listWorkspaceStateDirs(workspaceRoot)) {
+    const jobs = withPinnedWorkspaceStateDir(workspaceRoot, stateDir, () =>
+      reconcileStaleJobs(workspaceRoot, { dryRun: dryRun || byDir.size > 0 })
+    );
+    byDir.set(stateDir, jobs);
+    for (const job of jobs) owners.set(job, stateDir);
+  }
+  return {
+    byDir,
+    jobs: sortJobsNewestFirst([...owners.keys()]),
+    located: (job) => ({ workspaceRoot, stateDir: owners.get(job), job })
+  };
 }
 
 export function listJobsForTaskSource(workspaceRoot) {
-  return sortJobsNewestFirst(workspaceJobHistories(workspaceRoot).flatMap(({ jobs }) => jobs));
+  return workspaceJobs(workspaceRoot).jobs;
 }
 
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
-  const histories = workspaceJobHistories(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(histories.flatMap((history) => history.jobs), options));
+  const { byDir, jobs: allJobs } = workspaceJobs(workspaceRoot);
+  const jobs = filterJobsForCurrentSession(allJobs, options);
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -383,7 +390,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
     running,
     latestFinished,
     recent,
-    ...(options.includeElsewhere ? { elsewhere: buildElsewhereSnapshot(cwd, options, histories) } : {}),
+    ...(options.includeElsewhere ? { elsewhere: buildElsewhereSnapshot(cwd, options, byDir) } : {}),
     needsReview: Boolean(config.stopReviewGate)
   };
 }
@@ -393,8 +400,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
  * repositories, and those another Claude session started in this one. Also counts the other
  * repositories' jobs, so the view can point at `--all-workspaces`.
  */
-export function buildElsewhereSnapshot(cwd, options = {}, histories = workspaceJobHistories(resolveWorkspaceRoot(cwd))) {
-  const currentJobsByDir = new Map(histories.map(({ stateDir, jobs }) => [stateDir, jobs]));
+export function buildElsewhereSnapshot(cwd, options = {}, currentJobsByDir = workspaceJobs(resolveWorkspaceRoot(cwd)).byDir) {
   const sessionId = getCurrentSessionId(options);
   const active = [];
   let otherWorkspaceCount = 0;
@@ -425,7 +431,7 @@ export function buildElsewhereSnapshot(cwd, options = {}, histories = workspaceJ
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
+  const { jobs } = workspaceJobs(workspaceRoot);
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
@@ -439,15 +445,13 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const histories = workspaceJobHistories(workspaceRoot);
-  const allJobs = histories.flatMap(({ jobs }) => jobs);
-  const isFinished = (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled";
-  const located = (job) => ({ workspaceRoot, stateDir: histories.find(({ jobs }) => jobs.includes(job)).stateDir, job });
+  const { jobs: allJobs, located } = workspaceJobs(workspaceRoot);
+  const isFinished = (job) => TERMINAL_STATUSES.has(job.status);
 
   if (reference) {
     // A named job is looked up among all of them, so one that has not finished is reported as
     // still running instead of as unknown.
-    const named = matchJobReference(sortJobsNewestFirst(allJobs), reference);
+    const named = matchJobReference(allJobs, reference);
     if (isFinished(named)) {
       return located(named);
     }
@@ -456,7 +460,7 @@ export function resolveResultJob(cwd, reference) {
     );
   }
 
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(allJobs));
+  const jobs = filterJobsForCurrentSession(allJobs);
   const selected = matchJobReference(jobs, reference, isFinished);
   if (selected) {
     return located(selected);
@@ -510,14 +514,14 @@ export function resolveTaskSourceJob(cwd, reference, { action, excludeJobId = nu
  */
 export function resolveAskableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
+  const { jobs: allJobs, located } = workspaceJobs(workspaceRoot);
   const jobs = allJobs.filter((job) => job.jobClass === "task");
   if (reference) {
     const review = allJobs.find((job) => job.jobClass !== "task" && job.id === reference);
     if (review) {
       throw new Error(`Job ${review.id} is a review; /codex:ask asks rescue jobs.`);
     }
-    return { workspaceRoot, job: matchJobReference(jobs, reference) };
+    return located(matchJobReference(jobs, reference));
   }
   const sessionJobs = filterJobsForCurrentSession(jobs, options).filter((job) => !isStopGateJob(job));
   const active = sessionJobs.filter((job) => isActiveStatus(job.status));
@@ -528,7 +532,7 @@ export function resolveAskableJob(cwd, reference, options = {}) {
   if (!job) {
     throw new Error("No Codex rescue job to ask yet. Start one with /codex:rescue.");
   }
-  return { workspaceRoot, job };
+  return located(job);
 }
 
 /**
@@ -537,7 +541,7 @@ export function resolveAskableJob(cwd, reference, options = {}) {
  */
 export function resolveUndoableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot, { dryRun: options.dryRun }));
+  const { jobs: allJobs, located } = workspaceJobs(workspaceRoot, options);
   const jobs = allJobs.filter((job) => job.jobClass === "task");
   let job;
   if (reference) {
@@ -548,9 +552,9 @@ export function resolveUndoableJob(cwd, reference, options = {}) {
     job = matchJobReference(jobs, reference);
   } else {
     const finished = filterJobsForCurrentSession(jobs, options).filter((candidate) => !isActiveStatus(candidate.status));
-    job =
-      finished.find((candidate) => pendingUndoFiles(readUndoManifest(readStoredJob(workspaceRoot, candidate.id)?.result?.undoFile)).length > 0) ??
-      null;
+    job = finished.find((candidate) => withPinnedWorkspaceStateDir(workspaceRoot, located(candidate).stateDir, () =>
+      pendingUndoFiles(readUndoManifest(readStoredJob(workspaceRoot, candidate.id)?.result?.undoFile)).length > 0
+    ));
     if (!job) {
       throw new Error(
         finished.length > 0
@@ -562,14 +566,14 @@ export function resolveUndoableJob(cwd, reference, options = {}) {
   if (isActiveStatus(job.status)) {
     throw new Error(`Job ${job.id} is still ${job.status}. Undo it once it finishes, or stop it first with /codex:cancel ${job.id}.`);
   }
-  return { workspaceRoot, job };
+  return located(job);
 }
 
 /** The active job `/codex:<action>` acts on: the one named, or the session's only active job. */
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const action = options.action ?? "cancel";
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot));
+  const { jobs, located } = workspaceJobs(workspaceRoot);
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   if (reference) {
@@ -590,13 +594,13 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
       }
       throw new Error(`No active job found for "${reference}". Run /codex:status to list known jobs.`);
     }
-    return { workspaceRoot, job: selected };
+    return located(selected);
   }
 
   const sessionScopedActiveJobs = filterJobsForCurrentSession(activeJobs, options);
 
   if (sessionScopedActiveJobs.length === 1) {
-    return { workspaceRoot, job: sessionScopedActiveJobs[0] };
+    return located(sessionScopedActiveJobs[0]);
   }
   if (sessionScopedActiveJobs.length > 1) {
     throw new Error(`Multiple Codex jobs are active. Pass a job id to /codex:${action}.`);
@@ -611,25 +615,15 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
 
 export const DEFAULT_MAX_ALL_WORKSPACE_JOBS = 20;
 
-/**
- * Every workspace with plugin state, each pinned to the state directory it was found in so the
- * job helpers below also reach checkouts that were moved or deleted.
- */
-export function listKnownWorkspaces() {
-  const workspaces = listWorkspaceStates();
-  for (const workspace of workspaces) {
-    pinWorkspaceStateDir(workspace.workspaceRoot, workspace.stateDir);
-  }
-  return workspaces;
-}
-
 /** Jobs from every workspace, newest first, each tagged with its workspace. */
 export function buildAllWorkspacesSnapshot(options = {}) {
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_ALL_WORKSPACE_JOBS;
   const workspaces = [];
   const jobs = [];
-  for (const workspace of listKnownWorkspaces()) {
-    const workspaceJobs = reconcileStaleJobs(workspace.workspaceRoot);
+  for (const workspace of listWorkspaceStates()) {
+    const workspaceJobs = withPinnedWorkspaceStateDir(workspace.workspaceRoot, workspace.stateDir, () =>
+      reconcileStaleJobs(workspace.workspaceRoot)
+    );
     if (workspaceJobs.length === 0) {
       continue;
     }
@@ -652,22 +646,26 @@ export function buildAllWorkspacesSnapshot(options = {}) {
 }
 
 /**
- * The workspace other than `cwd`'s that holds the job `reference` names (an id or a unique id
- * prefix), or null. Lets /codex:result, /codex:status and /codex:cancel take an id from any
- * repository.
+ * Prefer this workspace (including old aliases), then try other repositories.
+ * A moved or deleted checkout still has a usable state directory.
  */
 export function findJobWorkspace(cwd, reference) {
   if (!reference) {
     return null;
   }
-  const currentStateDir = resolveStateDir(cwd);
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const { jobs, located, byDir } = workspaceJobs(workspaceRoot, { dryRun: true });
+  if (jobs.some((job) => job.id.startsWith(reference))) {
+    return { ...located(matchJobReference(jobs, reference)), exists: true };
+  }
   const exact = [];
   const prefixed = [];
-  for (const workspace of listKnownWorkspaces()) {
-    if (workspace.stateDir === currentStateDir) {
+  for (const workspace of listWorkspaceStates()) {
+    if (byDir.has(workspace.stateDir)) {
       continue;
     }
-    for (const job of listJobs(workspace.workspaceRoot)) {
+    const otherJobs = withPinnedWorkspaceStateDir(workspace.workspaceRoot, workspace.stateDir, () => listJobs(workspace.workspaceRoot));
+    for (const job of otherJobs) {
       if (job.id === reference) {
         exact.push(workspace);
       } else if (job.id.startsWith(reference)) {
