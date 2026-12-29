@@ -352,6 +352,8 @@ A run in the foreground stops with the command that runs it. When that command i
 
 Use the full job ID when several jobs share a project. If the job ends or another job takes over its thread while the command is connecting, check the current owner before sending further instructions. If `--send-now` loses the reply after sending a message, delivery is uncertain and the plugin does not automatically requeue it. A reply can also be lost while putting a refused message back. Check the queue, the turn and the working tree before deciding whether to send it again.
 
+If a queued follow-up is neither confirmed to have started nor removed within 30 seconds after the previous turn ends, the job reports an unconfirmed failure. The earlier answer may still be available. Check the thread and queue before retrying, since Codex may already have acted on the message.
+
 If a queue change succeeds and refreshing the list fails, the CLI keeps the receipt. A `warning` in the JSON means `queued` is an estimate. Run `--queued` again before using a position from that list.
 
 Sends new instructions to a background rescue job while it runs, without starting over. Codex reads the message at its next step, keeps what it has done so far, and the job's log records the message. Without a job id it steers this session's only active job; a message to a job that already finished is refused.

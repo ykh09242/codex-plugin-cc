@@ -1472,12 +1472,14 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
 
 function createTrackedProgress(job, options = {}) {
   const logFile = options.logFile ?? job.logFile ?? createJobLogFile(job.workspaceRoot, job.id, job.title);
+  const turnHistory = {};
   return {
     logFile,
+    turnHistory,
     progress: createProgressReporter({
       stderr: Boolean(options.stderr),
       logFile,
-      onEvent: createJobProgressUpdater(job.workspaceRoot, job.id)
+      onEvent: createJobProgressUpdater(job.workspaceRoot, job.id, turnHistory)
     })
   };
 }
@@ -1572,7 +1574,7 @@ function requireTaskRequest(prompt, resumeLast) {
 }
 
 async function runForegroundCommand(job, runner, options = {}) {
-  const { logFile, progress } = createTrackedProgress(job, {
+  const { logFile, progress, turnHistory } = createTrackedProgress(job, {
     logFile: options.logFile,
     stderr: !options.json
   });
@@ -1583,7 +1585,7 @@ async function runForegroundCommand(job, runner, options = {}) {
       progress(`Job ${job.id} is running. Check /codex:status ${job.id}.`);
     }
     return runner(progress);
-  }, { logFile }).catch((error) => {
+  }, { logFile, turnHistory }).catch((error) => {
     // Even a lost connection can leave edits behind. Identify the registered
     // attempt for callers without changing stderr or the exit status.
     if (registered && job.kind === "task" && options.json) {
@@ -1930,7 +1932,7 @@ async function handleTaskWorker(argv) {
     throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
   }
 
-  const { logFile, progress } = createTrackedProgress(
+  const { logFile, progress, turnHistory } = createTrackedProgress(
     {
       ...storedJob,
       workspaceRoot
@@ -1950,7 +1952,7 @@ async function handleTaskWorker(argv) {
         ...request,
         onProgress: progress
       }),
-    { logFile, requireQueued: true }
+    { logFile, turnHistory, requireQueued: true }
   );
 }
 

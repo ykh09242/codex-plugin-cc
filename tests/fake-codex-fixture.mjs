@@ -313,7 +313,7 @@ function runGoalTurn(threadId, turnId, index) {
   const startState = loadState();
   const startThread = startState.threads.find((candidate) => candidate.id === threadId);
   if (startThread) {
-    startThread.lastTurnId = turnId;
+    recordTurn(startThread, turnId);
     saveState(startState);
   }
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
@@ -390,6 +390,13 @@ function nextTurnId(state) {
   const turnId = "turn_" + state.nextTurnId++;
   saveState(state);
   return turnId;
+}
+
+function recordTurn(thread, turnId) {
+  if (thread.lastTurnId && thread.lastTurnId !== turnId) {
+    (thread.previousTurns ??= []).unshift(thread.lastTurnId);
+  }
+  thread.lastTurnId = turnId;
 }
 
 function importLedgerPath() {
@@ -575,7 +582,7 @@ function runTurnScript(threadId, firstTurnId, steps) {
       turnId = nextTurnId(state);
       const thread = state.threads.find((candidate) => candidate.id === threadId);
       if (thread) {
-        thread.lastTurnId = turnId;
+        recordTurn(thread, turnId);
         saveState(state);
       }
       markRunning();
@@ -1058,12 +1065,19 @@ rl.on("line", (line) => {
         const answer = () => {
           const current = loadState();
           const thread = ensureThread(current, message.params.threadId);
-          const data = thread.lastTurnId
-            ? [{ id: thread.lastTurnId, status: interruptibleTurns.has(thread.lastTurnId) ? "inProgress" : (endedTurns.get(thread.lastTurnId) || { status: "completed" }).status, error: (endedTurns.get(thread.lastTurnId) || { error: null }).error, items: [] }]
-            : [];
+          const ids = thread.lastTurnId ? [thread.lastTurnId, ...(thread.previousTurns || [])] : [];
+          const offset = Number(message.params.cursor ?? 0);
+          const count = lookup === "paged" ? 1 : message.params.limit ?? ids.length;
+          const data = ids.slice(offset, offset + count).map((id) => ({
+            id,
+            status: interruptibleTurns.has(id) ? "inProgress" : endedTurns.get(id)?.status ?? "completed",
+            error: endedTurns.get(id)?.error ?? null,
+            items: []
+          }));
           current.turnsListed = (current.turnsListed || []).concat([thread.id]);
           saveState(current);
-          send({ id: message.id, result: { data, nextCursor: null } });
+          const nextCursor = offset + count < ids.length ? String(offset + count) : null;
+          send({ id: message.id, result: { data, nextCursor } });
         };
         const slowFor = Number(process.env.FAKE_CODEX_SLOW_TURNS_LIST) || 0;
         if (slowFor > 0) {
@@ -1443,7 +1457,7 @@ rl.on("line", (line) => {
 	        const prompt = textInputs.join("\\n");
         const turnId = nextTurnId(state);
         thread.updatedAt = now();
-        thread.lastTurnId = turnId;
+        recordTurn(thread, turnId);
 	        if (requiresExperimental("collaborationMode", message, state)) {
 	          throw new Error("turn/start.collaborationMode requires experimentalApi capability");
 	        }

@@ -15,6 +15,24 @@ import { readStoredJob, reconcileStaleJobs, resolveResultJob } from "../plugins/
 import { renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
 import { createProgressReporter, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
+test("a new single-turn job records a complete history without a lookup on resume", () => {
+  const cwd = initCommittedRepo();
+  const bin = makeTempDir();
+  installFakeCodex(bin);
+  const env = { ...buildEnv(bin), FAKE_CODEX_TURN_LOOKUP: "error" };
+  const task = (...args) => run(process.execPath, [SCRIPT, "task", "--json", ...args], { cwd, env });
+  const first = task("start");
+  assert.equal(first.status, 0, first.stderr);
+  const { jobId } = JSON.parse(first.stdout);
+  const result = run(process.execPath, [SCRIPT, "result", jobId, "--json"], { cwd, env });
+  const { job, storedJob } = JSON.parse(result.stdout);
+  assert.deepEqual(job.earlierTurnIds, []);
+  assert.deepEqual(storedJob.earlierTurnIds, []);
+  const resumed = task("--resume", jobId, "continue");
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.doesNotMatch(resumed.stderr + resumed.stdout, /could not verify the full turn history/i);
+});
+
 test("a stop-gate review is not the rescue thread that --resume continues or the resume prompt offers", () => {
   const repo = initCommittedRepo();
   const binDir = makeTempDir();

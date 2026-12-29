@@ -120,6 +120,7 @@ async function openClient(endpoint, { claudePid = null } = {}) {
   };
   const client = {
     socket,
+    notifications,
     request,
     requestWhenFree,
     turnCompleted: (threadId) =>
@@ -240,6 +241,34 @@ test("the broker refuses a late queue add when no job follows that thread anymor
   } finally {
     await broker.stop();
   }
+});
+
+test("a refused queue add does not tell older workers an accepted follow-up was deleted", async (t) => {
+  const releaseFile = path.join(makeTempDir(), "release");
+  const broker = await startBroker("queue-task", { FAKE_CODEX_TURN_RELEASE: releaseFile });
+  t.after(broker.stop);
+  const owner = await openClient(broker.endpoint);
+  const threadId = await owner.startThread(broker.repo);
+  const started = await owner.request("turn/start", { threadId, input: text("first turn") });
+  assert.ok(started.result?.turn?.id, JSON.stringify(started));
+  const other = await openClient(broker.endpoint);
+  const accepted = await other.request("thread/queue/add", { threadId, clientUserMessageId: "accepted", input: text("follow up") });
+  assert.ok(accepted.result?.queuedSubmission?.id, JSON.stringify(accepted));
+  await owner.notified((message) => message.method === "codexCompanion/followUpQueued");
+
+  // Send malformed input on the raw connection to make Codex explicitly refuse the second add.
+  const refused = await other.request("thread/queue/add", { threadId, clientUserMessageId: "refused", input: [null] });
+  assert.equal(refused.error?.code, -32000, JSON.stringify(refused));
+  assert.equal(refused.error.data?.deliveryUnknown, undefined);
+  // A reply on the owner's socket arrives after any notification for the refusal.
+  const listed = await owner.request("thread/queue/list", { threadId });
+  assert.deepEqual(listed.result?.data.map((item) => item.id), [accepted.result.queuedSubmission.id]);
+  const isDrop = (message) => message.method === "codexCompanion/followUpDropped";
+  assert.equal(owner.notifications.some(isDrop), false, "the refusal was announced as a deletion");
+
+  const removed = await other.request("thread/queue/delete", { threadId, queuedSubmissionId: accepted.result.queuedSubmission.id });
+  assert.equal(removed.result?.deleted, true, JSON.stringify(removed));
+  assert.equal((await owner.notified(isDrop)).params.threadId, threadId);
 });
 
 test("a turn whose client went away while it ran is stopped, and what was queued behind it is dropped", async () => {

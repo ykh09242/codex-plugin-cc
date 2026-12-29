@@ -297,50 +297,59 @@ test("the broker preserves uncertainty if a refused steer was requeued but lost 
   }
 });
 
-test("--send-now does not suggest a retry when restoring a refused steer loses its reply", async (t) => {
-  const entry = { id: "item", input: [{ type: "text", text: "only once" }] };
-  const queue = [entry];
-  t.mock.method(CodexAppServerClient, "connect", async () => ({
-    close: async () => {},
-    async request(method) {
-      if (method === "thread/turns/list") return { data: [{ id: "turn", status: "inProgress" }] };
-      if (method === "thread/queue/list") return { data: [...queue] };
-      if (method === "thread/queue/delete") return { deleted: Boolean(queue.pop()) };
-      if (method === "turn/steer") throw Object.assign(new Error("refused"), { rpcCode: -32602 });
-      if (method === "thread/queue/add") {
-        queue.push({ ...entry, id: "restored" });
-        throw Object.assign(new Error("reply lost"), { code: "ETIMEDOUT" });
-      }
-      throw new Error(method);
-    }
-  }));
-  const result = await manageQueuedFollowUps(makeTempDir(), { threadId: "lost-requeue", endpoint: "mock", sendNow: "1" });
-  assert.equal(result.ok, false);
-  assert.deepEqual(result.queued, [{ id: "restored", text: "only once" }]);
-  assert.doesNotMatch(result.detail, /send it again/i);
-  assert.match(result.detail, /could not confirm/i);
-});
+for (const legacyBroker of [false, true]) {
+  const runtime = legacyBroker ? " through a legacy broker" : "";
+  const lostReply = () => legacyBroker
+    ? Object.assign(new Error("reply lost"), { rpcCode: -32000, data: { code: -32000, message: "reply lost" } })
+    : Object.assign(new Error("reply lost"), { code: "ETIMEDOUT" });
 
-test("--send-now never requeues a steer whose acknowledgement was lost", async (t) => {
-  const queued = [{ id: "item", input: [{ type: "text", text: "apply once" }] }];
-  const writes = [];
-  t.mock.method(CodexAppServerClient, "connect", async () => ({
-    close: async () => {},
-    async request(method) {
-      if (method === "thread/turns/list") return { data: [{ id: "turn", status: "inProgress" }] };
-      if (method === "thread/queue/list") return { data: [...queued] };
-      writes.push(method);
-      if (method === "thread/queue/delete") return { deleted: Boolean(queued.pop()) };
-      if (method === "turn/steer") throw Object.assign(new Error("reply lost"), { code: "ETIMEDOUT" });
-      return {};
-    }
-  }));
-  const result = await manageQueuedFollowUps(makeTempDir(), { threadId: "lost-reply", endpoint: "mock", sendNow: "1" });
-  assert.deepEqual(writes, ["thread/queue/delete", "turn/steer"]);
-  assert.equal(result.ok, false);
-  assert.match(result.detail, /could not confirm/i);
-  assert.doesNotMatch(result.detail, /send it again/i);
-});
+  test(`--send-now does not suggest a retry when restoring a refused steer loses its reply${runtime}`, async (t) => {
+    const entry = { id: "item", input: [{ type: "text", text: "only once" }] };
+    const queue = [entry];
+    t.mock.method(CodexAppServerClient, "connect", async () => ({
+      transport: legacyBroker ? "broker" : "direct",
+      close: async () => {},
+      async request(method) {
+        if (method === "thread/turns/list") return { data: [{ id: "turn", status: "inProgress" }] };
+        if (method === "thread/queue/list") return { data: [...queue] };
+        if (method === "thread/queue/delete") return { deleted: Boolean(queue.pop()) };
+        if (method === "turn/steer") throw Object.assign(new Error("refused"), { rpcCode: -32602 });
+        if (method === "thread/queue/add") {
+          queue.push({ ...entry, id: "restored" });
+          throw lostReply();
+        }
+        throw new Error(method);
+      }
+    }));
+    const result = await manageQueuedFollowUps(makeTempDir(), { threadId: "lost-requeue", endpoint: "mock", sendNow: "1" });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.queued, [{ id: "restored", text: "only once" }]);
+    assert.doesNotMatch(result.detail, /send it again/i);
+    assert.match(result.detail, /could not confirm/i);
+  });
+
+  test(`--send-now never requeues a steer whose acknowledgement was lost${runtime}`, async (t) => {
+    const queued = [{ id: "item", input: [{ type: "text", text: "apply once" }] }];
+    const writes = [];
+    t.mock.method(CodexAppServerClient, "connect", async () => ({
+      transport: legacyBroker ? "broker" : "direct",
+      close: async () => {},
+      async request(method) {
+        if (method === "thread/turns/list") return { data: [{ id: "turn", status: "inProgress" }] };
+        if (method === "thread/queue/list") return { data: [...queued] };
+        writes.push(method);
+        if (method === "thread/queue/delete") return { deleted: Boolean(queued.pop()) };
+        if (method === "turn/steer") throw lostReply();
+        return {};
+      }
+    }));
+    const result = await manageQueuedFollowUps(makeTempDir(), { threadId: "lost-reply", endpoint: "mock", sendNow: "1" });
+    assert.deepEqual(writes, ["thread/queue/delete", "turn/steer"]);
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /could not confirm/i);
+    assert.doesNotMatch(result.detail, /send it again/i);
+  });
+}
 
 test("an edit cannot succeed after --send-now has already read the previous text", async (t) => {
   const cwd = makeTempDir();

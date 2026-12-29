@@ -81,6 +81,7 @@ import {
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_PENDING_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
+  FOLLOW_UP_REJECTED_NOTIFICATION,
   RESUMED_TURNS_NOTIFICATION,
   RUN_SETTLED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION,
@@ -92,7 +93,7 @@ import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
 import { describePermissionMismatch } from "./resume-permissions.mjs";
 import {
-  inspectLock, listAlternateWorkspaceStateDirs, listRuntimeJobs, releaseKeptThread, resolveStateRoot,
+  inspectLock, listAlternateWorkspaceStateDirs, listRuntimeJobs, releaseKeptThread, resolveJobsDir, resolveStateRoot,
   tryAcquireLock, withPinnedWorkspaceStateDir
 } from "./state.mjs";
 
@@ -624,6 +625,9 @@ function beginLaterTurn(state, turnId) {
   state.partialAnswers = [];
   state.proposedPlan = null;
   state.finalAnswerSeen = false;
+  // Late tool completions from the previous turn are ignored. Running child
+  // turns are tracked separately and can still outlive their parent's turn.
+  state.pendingCollaborations.clear();
   state.unconfirmedLookups = 0;
   state.error = null;
   state.turnId = turnId ?? state.turnId;
@@ -722,8 +726,13 @@ function finishTaskTurn(state, turn, options = {}) {
   state.followUpTimer = setTimeout(() => {
     state.followUpTimer = null;
     if (state.awaitingFollowUp) {
+      // A broker can lose the stream while Codex runs the queued turn. Only
+      // a confirmed removal lets the previous turn stand as the final result.
       state.awaitingFollowUp = false;
-      completeTurn(state, state.lastTurn);
+      state.error ??= {
+        message: `Could not confirm the queued follow-up on thread ${state.threadId}. Check the thread and queue before retrying.`
+      };
+      completeTurn(state, null);
     }
   }, FOLLOW_UP_START_TIMEOUT_MS);
   state.followUpTimer.unref?.();
@@ -1323,10 +1332,11 @@ function applyTurnNotification(state, message) {
         state.pendingFollowUps += 1;
       }
       break;
+    case FOLLOW_UP_REJECTED_NOTIFICATION:
     case FOLLOW_UP_DROPPED_NOTIFICATION:
       if (!state.goalMode && (message.params.threadId ?? null) === state.threadId && state.pendingFollowUps > 0) {
         state.pendingFollowUps -= 1;
-        if (!message.params.rejected) {
+        if (message.method === FOLLOW_UP_DROPPED_NOTIFICATION && !message.params.rejected) {
           emitProgress(state.onProgress, "A queued follow-up message was removed; Codex will not start a turn for it.");
         }
         if (state.awaitingFollowUp && state.pendingFollowUps === 0) {
@@ -2641,6 +2651,69 @@ async function readLatestTurn(client, threadId) {
   return response.data[0] ?? null;
 }
 
+// Older jobs saved only the last turn. If Codex cannot list the history,
+// recover progress lines for that thread up to the job's recorded last turn.
+function addLoggedTurnIds(logs, threadId, ids) {
+  let remaining = 1024 * 1024;
+  let recovered = 0;
+  for (const [file, lastTurnId] of logs) {
+    if (!remaining) break;
+    let fd;
+    try {
+      if (!fs.lstatSync(file).isFile()) continue;
+      fd = fs.openSync(file, "r");
+      const buffer = Buffer.alloc(Math.min(remaining, 256 * 1024, fs.fstatSync(fd).size));
+      const bytes = fs.readSync(fd, buffer);
+      remaining -= bytes;
+      let matchingThread = false;
+      const lines = buffer.toString("utf8", 0, bytes);
+      for (const [, event, id] of lines.matchAll(/^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\] (Thread ready|Turn started) \(([\w-]+)\)\.$/gm)) {
+        if (event === "Thread ready") {
+          matchingThread = id === threadId;
+        } else if (matchingThread) {
+          if (id === lastTurnId) {
+            recovered += 1;
+            break;
+          }
+          ids.add(id);
+        }
+      }
+    } catch {
+      // Logs are optional and may already have been pruned.
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+  return recovered === logs.size;
+}
+
+async function addResumedTurnIds(client, threadId, ids, logs, warn) {
+  const deadline = Date.now() + 5000;
+  const missing = new Set(logs.values());
+  try {
+    await listAllPages(client, "thread/turns/list", {
+      threadId, limit: 50, sortDirection: "desc", itemsView: "notLoaded"
+    }, async (method, params) => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("Turn history lookup timed out.");
+      const page = await requestWithin(client, method, params, remaining);
+      // Keep earlier pages even if a later page is unavailable.
+      if (!Array.isArray(page?.data) || !page.data.length) throw new Error("Missing turn history.");
+      for (const turn of page.data) {
+        if (typeof turn?.id !== "string" || !turn.id) throw new Error("Missing turn id.");
+        ids.add(turn.id);
+        missing.delete(turn.id);
+      }
+      return page;
+    });
+    if (missing.size) throw new Error("Turn history omitted a recorded turn.");
+  } catch {
+    if (!addLoggedTurnIds(logs, threadId, ids)) {
+      warn("Could not verify the full turn history. Replayed events missing from local job records may affect queued follow-ups.");
+    }
+  }
+}
+
 async function readRunningTurnId(client, threadId) {
   try {
     const turn = await readLatestTurn(client, threadId);
@@ -2978,8 +3051,10 @@ function queuedSubmissionText(submission) {
     .trim();
 }
 
-function deliveryUnknown(error) {
-  return error?.rpcCode == null || error.data?.data?.deliveryUnknown;
+function deliveryUnknown(error, client) {
+  // Older brokers used -32000 both for a lost connection and for some Codex refusals.
+  return error?.rpcCode == null || error.data?.data?.deliveryUnknown ||
+    (error.rpcCode === -32000 && client.transport === "broker" && !client.serverInfo?.codexCompanionDeliveryStatus);
 }
 
 /**
@@ -3070,7 +3145,7 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
           } catch (error) {
             // Only a definite refusal makes replay safe. A broken connection
             // can hide an accepted steer, even if the turn is still running.
-            if (deliveryUnknown(error)) {
+            if (deliveryUnknown(error, client)) {
               return {
                 ok: false,
                 detail: `Could not confirm delivery of "${entry.text}". Check the turn before retrying. ${readableCodexErrorMessage(error)}`,
@@ -3087,7 +3162,7 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
                 await client.request("thread/queue/add", { threadId, clientUserMessageId: crypto.randomUUID(), input });
                 detail = `"${entry.text}" is back in the queue, as its last message`;
               } catch (restoreError) {
-                if (deliveryUnknown(restoreError)) {
+                if (deliveryUnknown(restoreError, client)) {
                   detail = `Could not confirm whether "${entry.text}" went back in the queue. Check the queue and turn before retrying.`;
                 }
               }
@@ -3820,6 +3895,7 @@ export async function runAppServerTurn(cwd, options = {}) {
     }
     let threadResponse;
     const resumedTurnIds = new Set();
+    const legacyLogs = new Map();
     const permissions = options.permissions ? await resolvePermissionProfile(client, cwd, options.permissions) : null;
     // Auto-review lets Codex ask to go past its sandbox (network, .git, outside the workspace); a
     // reviewer agent approves or denies each request, since nobody can answer one mid-run here.
@@ -3845,7 +3921,17 @@ export async function runAppServerTurn(cwd, options = {}) {
       // Resume can select a job recorded under an older path alias. Read its
       // turn ids too. The current broker cannot attest to an older broker's
       // kept commands, so never clear their ownership from here.
-      const resumeJobs = () => listRuntimeJobs(cwd, undefined, { resumeThreadId: options.resumeThreadId });
+      const resumeJobs = () => {
+        const jobs = listRuntimeJobs(cwd, undefined, { resumeThreadId: options.resumeThreadId });
+        for (const job of jobs) {
+          if (job.threadId === options.resumeThreadId && job.turnId && !Array.isArray(job.earlierTurnIds)
+              && /^[\w-]+$/.test(job.id)) {
+            // Resolve under the selected history, not a path supplied by a job.
+            legacyLogs.set(path.join(resolveJobsDir(cwd), job.id + ".log"), job.turnId);
+          }
+        }
+        return jobs;
+      };
       const currentJobs = resumeJobs();
       const previousJobs = listAlternateWorkspaceStateDirs(cwd).flatMap((dir) =>
         withPinnedWorkspaceStateDir(cwd, dir, resumeJobs)
@@ -3920,6 +4006,9 @@ export async function runAppServerTurn(cwd, options = {}) {
     if (options.resumeThreadId && threadId !== options.resumeThreadId) {
       throw new Error(`Codex resumed thread ${threadId} instead of ${options.resumeThreadId}. Nothing was started.`);
     }
+    if (legacyLogs.size) {
+      await addResumedTurnIds(client, threadId, resumedTurnIds, legacyLogs, warn);
+    }
     if (!options.resumeThreadId) {
       // A busy broker can force a second attempt with a newly created thread.
       releaseRun?.();
@@ -3981,8 +4070,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       client,
       threadId,
       async (state) => {
-        // Resume excludes turn history. Use the ids the jobs already recorded, even
-        // if this runtime was started after those jobs finished.
+        // The worker and broker must reject the same replays from earlier jobs.
         if (resumedTurnIds.size) {
           state.earlierTurnIds = resumedTurnIds;
           if (client.transport === "broker") {

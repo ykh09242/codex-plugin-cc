@@ -15,6 +15,7 @@ import {
   FOLLOW_UP_DROPPED_NOTIFICATION,
   FOLLOW_UP_PENDING_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
+  FOLLOW_UP_REJECTED_NOTIFICATION,
   RESUMED_TURNS_NOTIFICATION,
   RUNTIME_STOPPED_NOTIFICATION,
   RUN_SETTLED_NOTIFICATION,
@@ -627,7 +628,8 @@ async function main() {
             id: message.id,
             result: {
               ...(appClient.serverInfo ?? {}),
-              userAgent: "codex-companion-broker"
+              userAgent: "codex-companion-broker",
+              codexCompanionDeliveryStatus: true
             }
           });
           for (const { message: warning } of rememberedWarnings) {
@@ -736,9 +738,9 @@ async function main() {
               throw new Error("The job ended before Codex could accept the queued message.");
             }
           };
-          const dropFollowUp = (rejected) => {
+          const dropFollowUp = (notification) => {
             queuedFollowUps = Math.max(0, queuedFollowUps - 1);
-            send(activeStreamSocket, { method: FOLLOW_UP_DROPPED_NOTIFICATION, params: { threadId, rejected } });
+            send(activeStreamSocket, { method: notification, params: { threadId } });
             if (!turnRunning && !queuedFollowUps) {
               endStream();
             }
@@ -751,7 +753,7 @@ async function main() {
               pendingAdd = false;
               send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId, reserved: true } });
             } else if (message.method === "thread/queue/delete" && result?.deleted) {
-              dropFollowUp(false);
+              dropFollowUp(FOLLOW_UP_DROPPED_NOTIFICATION);
             }
           };
           try {
@@ -776,7 +778,7 @@ async function main() {
                 // start, a confirmed removal, or the client's usual follow-up timeout.
                 send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId, reserved: true, deliveryUnknown: true } });
               } else {
-                dropFollowUp(true);
+                dropFollowUp(FOLLOW_UP_REJECTED_NOTIFICATION);
               }
             }
             send(socket, {

@@ -102,6 +102,23 @@ test("a turn whose completion never arrives takes the outcome Codex reports for 
 
 const queuedFollowUp = { notify: { method: "codexCompanion/followUpQueued", params: { threadId: "$thread" } } };
 
+test("a missing follow-up stream cannot report the previous turn as success", () => {
+  const { repo, env, readFakeState } = setUp([
+    { started: true }, queuedFollowUp, { message: "Earlier answer." }, { end: "completed" }
+  ]);
+  // An older broker can drop the stream between two turns. Advance only
+  // the worker's 30-second wait, leaving the mock runtime untouched.
+  const preload = path.join(makeTempDir(), "follow-up-timeout.mjs");
+  fs.writeFileSync(preload, `
+    const schedule = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 30000 ? 50 : ms, ...args);
+  `);
+  const result = run(process.execPath, ["--import", pathToFileURL(preload).href, SCRIPT, "task", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /could not confirm.*queued follow-up[\s\S]*Earlier answer/i);
+  assert.equal(readFakeState().turnStartCount, 1);
+});
+
 test("a confirmed interruption ends the run even with a follow-up queued", () => {
   const { repo, env } = setUp([
     { started: true },
@@ -194,6 +211,28 @@ test("a delayed start and completion cannot use another queued message", async (
   assert.equal(finished.errorMessage, "stream disconnected before completion");
   const result = run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
   assert.equal(JSON.parse(result.stdout).storedJob.result.rawOutput, "Third answer.");
+});
+
+test("a late collaboration result cannot block confirmation of the next queued turn", async () => {
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
+  const collaboration = { type: "collabAgentToolCall", id: "c", tool: "wait", senderThreadId: "$thread", receiverThreadIds: ["child"] };
+  const { repo, env } = setUp([
+    { started: true },
+    { waitFor: turnMayEnd },
+    { notify: { method: "item/started", params: {
+      threadId: "$thread", turnId: "$turn", item: { ...collaboration, status: "inProgress" }
+    } } },
+    { end: "completed" },
+    { notify: { method: "item/completed", params: {
+      threadId: "$thread", turnId: "$turn", item: { ...collaboration, status: "completed" }
+    } } },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "completed", silent: true }
+  ]);
+  const { finished } = await queueAndFinish(repo, env, turnMayEnd, ["second turn"]);
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.turnId, "turn_2");
 });
 
 const replayFirstTurn = [
@@ -351,6 +390,18 @@ for (const interrupted of [false, true]) {
   });
 }
 
+// A 1.5.4 job recorded only its final turn, in both the index and the job file.
+function useLegacyTurnRecord(repo, jobId) {
+  const index = resolveStateFile(repo);
+  const state = JSON.parse(fs.readFileSync(index, "utf8"));
+  delete state.jobs.find((job) => job.id === jobId).earlierTurnIds;
+  fs.writeFileSync(index, JSON.stringify(state));
+  const file = path.join(path.dirname(index), "jobs", jobId + ".json");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete stored.earlierTurnIds;
+  fs.writeFileSync(file, JSON.stringify(stored));
+}
+
 test("a resumed task cannot spend a queued message on a replay from its previous job", () => resumeOnReplay(false));
 test("a resumed task also filters replays from an older alias history", () => resumeOnReplay(true));
 test("resume filters the turn in a finished alias record even when the index write was lost", () => resumeOnReplay(true, true));
@@ -358,6 +409,7 @@ test("resume filters the turn in a finished alias record even when the index wri
 async function resumeOnReplay(splitHistory, missedIndex = false) {
   const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
   const { repo, env, readFakeState } = setUp([{ started: true }, { message: "First answer." }, { end: "completed" }]);
+  if (splitHistory) env.FAKE_CODEX_TURN_LOOKUP = "error";
   const initial = run("node", [SCRIPT, "task", "--json", PROMPT], { cwd: repo, env });
   assert.equal(initial.status, 0, initial.stderr);
   let legacyIndex;
@@ -365,6 +417,7 @@ async function resumeOnReplay(splitHistory, missedIndex = false) {
   if (splitHistory) {
     // Simulate the old alias directory name while keeping the active broker
     // in place. Only the legacy history now knows the previous turn id.
+    if (missedIndex) useLegacyTurnRecord(repo, JSON.parse(initial.stdout).jobId);
     const file = resolveStateFile(repo);
     const state = JSON.parse(fs.readFileSync(file, "utf8"));
     const legacy = path.join(path.dirname(path.dirname(file)), "old-alias-" + path.basename(path.dirname(file)).slice(-16));
@@ -396,10 +449,18 @@ async function resumeOnReplay(splitHistory, missedIndex = false) {
   assert.equal(finished.turnId, "turn_3");
   assert.equal(finished.errorMessage, STREAM_ERROR.message);
   assert.equal(readFakeState().turnStartCount, 2);
+  if (!splitHistory) assert.equal(readFakeState().turnsListed?.length ?? 0, 0);
+  if (missedIndex) assert.match(fs.readFileSync(finished.logFile, "utf8"), /Warning: .*turn history/i);
   if (legacyIndex) assert.equal(fs.readFileSync(legacyIndex, "utf8"), originalIndex);
 }
 
-test("a resumed task remembers nonfinal turns of its previous job without recording them again", async () => {
+test("a resumed task remembers nonfinal turns of its previous job without recording them again", () => resumeAfterQueuedTurn(false));
+test("a replay from before the previous job's final turn cannot hide a queued failure after upgrade", () => resumeAfterQueuedTurn(true));
+test("a replay on a later history page cannot hide a queued failure after upgrade", () => resumeAfterQueuedTurn(true, "paged"));
+test("an older job's log protects queued turns when the history lookup fails", () => resumeAfterQueuedTurn(true, "error"));
+test("an older job's log protects queued turns when the history omits its last turn", () => resumeAfterQueuedTurn(true, "other"));
+
+async function resumeAfterQueuedTurn(legacy, lookup = "") {
   const firstMayEnd = path.join(makeTempDir(), "first-may-end");
   const { repo, env, readFakeState } = setUp([
     { started: true },
@@ -409,9 +470,17 @@ test("a resumed task remembers nonfinal turns of its previous job without record
     { message: "Second answer." },
     { end: "completed" }
   ]);
+  env.FAKE_CODEX_TURN_LOOKUP = lookup;
   const first = await queueAndFinish(repo, env, firstMayEnd, ["second turn"]);
   assert.equal(first.finished.status, "completed");
   assert.equal(first.finished.turnId, "turn_2");
+  assert.deepEqual(first.finished.earlierTurnIds, ["turn_1"]);
+  if (legacy) {
+    useLegacyTurnRecord(repo, first.jobId);
+    if (lookup !== "error" && lookup !== "other") {
+      fs.truncateSync(first.finished.logFile);
+    }
+  }
 
   const thirdMayEnd = path.join(makeTempDir(), "third-may-end");
   fs.writeFileSync(env.FAKE_CODEX_TURN_SCRIPT, JSON.stringify([
@@ -429,10 +498,56 @@ test("a resumed task remembers nonfinal turns of its previous job without record
   assert.equal(resumed.finished.turnId, "turn_4");
   assert.equal(resumed.finished.errorMessage, STREAM_ERROR.message);
   assert.equal(readFakeState().turnStartCount, 2);
-  for (const [job, previous] of [[first, "turn_1"], [resumed, "turn_3"]]) {
-    assert.deepEqual(job.finished.earlierTurnIds, [previous]);
+  assert.deepEqual(resumed.finished.earlierTurnIds, ["turn_3"]);
+  for (const [job, previous] of [[first, legacy ? undefined : ["turn_1"]], [resumed, ["turn_3"]]]) {
     const result = run("node", [SCRIPT, "result", job.jobId, "--json"], { cwd: repo, env });
-    assert.deepEqual(JSON.parse(result.stdout).storedJob.earlierTurnIds, [previous]);
+    assert.deepEqual(JSON.parse(result.stdout).storedJob.earlierTurnIds, previous);
+  }
+}
+
+for (const missAll of [false, true]) {
+  test(`a missed first progress write preserves the turn history at ${missAll ? "completion" : "the next update"}`, async (t) => {
+    const repo = makeTempDir();
+    const job = { id: "task-missed-first", workspaceRoot: repo, jobClass: "task" };
+    const turnHistory = {};
+    const update = createJobProgressUpdater(repo, job.id, turnHistory);
+    await runTrackedJob(job, async () => {
+      update({ threadId: "root" });
+      const rename = fs.renameSync;
+      t.mock.method(fs, "renameSync", (from, to) => {
+        if (path.basename(to) === job.id + ".json") throw new Error("progress write failed");
+        return rename(from, to);
+      });
+      for (const id of ["a", "b"]) {
+        assert.throws(() => update({ threadId: "root", turnId: id }), /progress write failed/);
+      }
+      t.mock.restoreAll();
+      if (!missAll) {
+        update({ threadId: "root", turnId: "c" });
+        assert.deepEqual(readStoredJobOrNull(repo, job.id).earlierTurnIds, ["a", "b"]);
+      }
+      return { exitStatus: 0, threadId: "root", turnId: "c", payload: {}, rendered: "ok", summary: "ok" };
+    }, { turnHistory });
+    const state = JSON.parse(fs.readFileSync(resolveStateFile(repo), "utf8"));
+    for (const record of [state.jobs[0], readStoredJobOrNull(repo, job.id)]) {
+      assert.equal(record.turnId, "c");
+      assert.deepEqual(record.earlierTurnIds, ["a", "b"]);
+    }
+  });
+}
+
+test("the final record preserves the previous turn when the last progress write was missed", async () => {
+  const repo = makeTempDir();
+  const job = { id: "task-missed-progress", workspaceRoot: repo, jobClass: "task" };
+  const update = createJobProgressUpdater(repo, job.id);
+  await runTrackedJob(job, async () => {
+    update({ threadId: "root", turnId: "a" });
+    return { exitStatus: 0, threadId: "root", turnId: "b", payload: { rawOutput: "ok" }, rendered: "ok", summary: "ok" };
+  });
+  const state = JSON.parse(fs.readFileSync(resolveStateFile(repo), "utf8"));
+  for (const record of [state.jobs[0], readStoredJobOrNull(repo, job.id)]) {
+    assert.equal(record.turnId, "b");
+    assert.deepEqual(record.earlierTurnIds, ["a"]);
   }
 });
 

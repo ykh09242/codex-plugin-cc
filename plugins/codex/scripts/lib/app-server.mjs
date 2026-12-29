@@ -120,6 +120,8 @@ export const CODEX_QUESTIONS_NOTIFICATION = "codexCompanion/questionsAsked";
  */
 export const FOLLOW_UP_QUEUED_NOTIFICATION = "codexCompanion/followUpQueued";
 export const FOLLOW_UP_PENDING_NOTIFICATION = "codexCompanion/followUpPending";
+// Only clients that count pending adds should release one when Codex refuses it.
+export const FOLLOW_UP_REJECTED_NOTIFICATION = "codexCompanion/followUpRejected";
 
 /**
  * The broker tells the same client that a queued follow-up message was taken off the queue
@@ -293,7 +295,7 @@ class AppServerClientBase {
     this.ownedRuntime = false;
     /**
      * What the server answered to `initialize`: its user agent, Codex home and platform.
-     * @type {import("./app-server-protocol").InitializeResponse | null}
+     * @type {(import("./app-server-protocol").InitializeResponse & { codexCompanionDeliveryStatus?: boolean }) | null}
      */
     this.serverInfo = null;
     /** @type {string[]} */

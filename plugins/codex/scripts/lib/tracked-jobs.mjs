@@ -160,10 +160,15 @@ export function createJobRecord(base, options = {}) {
   };
 }
 
-export function createJobProgressUpdater(workspaceRoot, jobId) {
+function turnsBefore(record, nextTurnId) {
+  const earlier = record.earlierTurnIds ?? [];
+  return record.turnId && nextTurnId && record.turnId !== nextTurnId
+    ? [...new Set([...earlier, record.turnId])]
+    : earlier;
+}
+
+export function createJobProgressUpdater(workspaceRoot, jobId, turnHistory = {}) {
   let lastPhase = null;
-  let lastThreadId = null;
-  let lastTurnId = null;
   let lastModel = null;
   let lastEffort = null;
   let lastSpeed = null;
@@ -181,16 +186,16 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
-    if (normalized.threadId && normalized.threadId !== lastThreadId) {
-      lastThreadId = normalized.threadId;
-      lastTurnId = null;
-      patch.threadId = normalized.threadId;
+    // A progress write can fail. Keep this job's root turns in memory until
+    // completion, resetting them if fallback starts a different thread.
+    if (normalized.threadId && normalized.threadId !== turnHistory.threadId) {
+      Object.assign(turnHistory, { threadId: normalized.threadId, turnId: null, earlierTurnIds: [] });
       changed = true;
     }
 
-    if (normalized.turnId && normalized.turnId !== lastTurnId) {
-      lastTurnId = normalized.turnId;
-      patch.turnId = normalized.turnId;
+    if (normalized.turnId && normalized.turnId !== turnHistory.turnId) {
+      turnHistory.earlierTurnIds = turnsBefore(turnHistory, normalized.turnId);
+      turnHistory.turnId = normalized.turnId;
       changed = true;
     }
 
@@ -251,16 +256,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       if (stored && stored.status !== "running") {
         return;
       }
-      // Only the job's own root turns replace its turnId. Never copy the history
-      // it inherited on resume, or carry it to a different thread after fallback.
-      const current = stored ?? indexed;
-      if (patch.threadId && current.threadId && patch.threadId !== current.threadId) {
-        patch.turnId ??= null;
-        patch.earlierTurnIds = undefined;
-      } else if (patch.turnId && current.turnId && current.turnId !== patch.turnId) {
-        const earlier = Array.isArray(current.earlierTurnIds) ? current.earlierTurnIds : [];
-        patch.earlierTurnIds = [...new Set([...earlier, current.turnId])];
-      }
+      Object.assign(patch, turnHistory);
       if (stored) {
         writeJobFile(workspaceRoot, jobId, { ...stored, ...patch });
       }
@@ -488,8 +484,9 @@ async function runAsWorker(job, runner, options, worker) {
       // A cancel and SessionEnd decide from the two records under this lock. Neither
       // can overwrite the result between their last read and their write.
       const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
-      if (stored?.threadId === fields.threadId && Array.isArray(stored?.earlierTurnIds)) {
-        fields.earlierTurnIds = stored.earlierTurnIds;
+      const history = options.turnHistory?.threadId === fields.threadId ? options.turnHistory : stored;
+      if (history?.threadId === fields.threadId && Array.isArray(history?.earlierTurnIds)) {
+        fields.earlierTurnIds = turnsBefore(history, fields.turnId);
       }
       const completed = { status: "completed", phase: "done", pid: null, completedAt };
       if (completionStatus === "completed") {
