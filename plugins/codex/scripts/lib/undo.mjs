@@ -259,7 +259,17 @@ export function applyUndo(manifestFile, manifest, plan) {
       failed.push({ ...entry, reason: error.message });
     }
   };
-  const independent = plan.restore.filter((entry) => !entry.movedFrom);
+  // A later edit can invalidate even a --all plan. Recheck the selected paths
+  // before removing additions or replacing files, just as for moves below.
+  const selected = plan.restore.filter((entry) => !entry.movedFrom);
+  const currentFiles = readWorkingTreeFileStates(root, selected.map((entry) => entry.path));
+  const independent = selected.filter((entry) => {
+    if (currentFiles && sameState(currentFiles.get(entry.path), entry.after)) {
+      return true;
+    }
+    failed.push({ ...entry, reason: currentFiles ? "the file changed during undo" : "Git could not read the working tree" });
+    return false;
+  });
   independent.filter((entry) => !entry.before).forEach(restore);
   independent.filter((entry) => entry.before).forEach(restore);
 

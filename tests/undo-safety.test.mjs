@@ -58,6 +58,30 @@ for (const all of [false, true]) {
   });
 }
 
+for (const added of [false, true]) {
+  test(`undo preserves edits made after planning to ${added ? "an unreported addition with --all" : "a modified file"}`, () => {
+    const { file, read, write, record } = setup();
+    if (!added) {
+      write("shared.txt", "original\n");
+    }
+    const { apply, plan } = record(() => {
+      write("shared.txt", "task\n");
+      write("other.txt", "independent\n");
+    }, { reportedPaths: added ? ["other.txt"] : ["other.txt", "shared.txt"] });
+    const steps = plan(added);
+    assert.deepEqual(steps.restore.map((entry) => entry.path), ["other.txt", "shared.txt"]);
+    write("shared.txt", "user\n");
+
+    const outcome = apply(steps);
+    assert.equal(fs.existsSync(file("shared.txt")), true);
+    assert.equal(read("shared.txt"), "user\n");
+    assert.deepEqual(outcome.failed.map((entry) => entry.path), ["shared.txt"]);
+    assert.deepEqual(outcome.restored.map((entry) => entry.path), ["other.txt"]);
+    assert.equal(fs.existsSync(file("other.txt")), false);
+    assert.deepEqual(plan(added).changedSince.map((entry) => entry.path), ["shared.txt"]);
+  });
+}
+
 for (const failure of ["missing backup", "occupied source", "write failure", "source occupied after preview"]) {
   test(`undo keeps a rename destination until the source is restored and can retry after ${failure}`, () => {
     const { file, read, write, record } = setup();
