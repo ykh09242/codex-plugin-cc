@@ -20,7 +20,7 @@ import {
   requestWithin
 } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
-import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { runAppServerReview, runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import {
   brokerPidToSignal,
   ensureBrokerSession,
@@ -823,6 +823,63 @@ for (const explicit of [false, true]) {
     assert.equal(state.turnStartCount, 1);
   });
 }
+
+for (const method of ["turn/start", "review/start"]) {
+  test(`a timeout that loses the ${method} reply does not repeat the run directly`, async (t) => {
+    const broker = await startBroker("review-ok");
+    t.after(broker.stop);
+    saveBrokerSession(broker.repo, { endpoint: broker.endpoint, pid: process.pid });
+    const connect = CodexAppServerClient.connect;
+    t.mock.method(CodexAppServerClient, "connect", async (cwd, options) => {
+      const client = await connect(cwd, { ...options, env: buildEnv(broker.binDir) });
+      if (client.transport === "broker") {
+        // Codex has acted on the request, but the reply never reaches the request handler.
+        const handleLine = client.handleLine.bind(client);
+        t.mock.method(client, "handleLine", (line) => {
+          if (JSON.parse(line).result?.turn) {
+            client.socket.destroy(Object.assign(new Error("lost start reply"), { code: "ETIMEDOUT" }));
+            return;
+          }
+          handleLine(line);
+        });
+      }
+      return client;
+    });
+    const outcome = await (method === "turn/start"
+      ? runAppServerTurn(broker.repo, { prompt: "work", sandbox: "workspace-write" })
+      : runAppServerReview(broker.repo, { target: { type: "uncommittedChanges" } })).catch((error) => error);
+    const state = readFakeState(broker.binDir);
+    assert.equal(state.nextTurnId, 2, "only turn_1 should have started");
+    assert.equal(state.appServerStarts, 1);
+    assert.equal(outcome.code, "ETIMEDOUT");
+  });
+}
+
+test("an explicit busy refusal of review/start allows direct fallback and overload retry", async (t) => {
+  const repo = initTaskRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "review-ok");
+  const stub = await startScriptedRuntime(({ method }) => {
+    if (method === "review/start") {
+      return { error: { code: BUSY, message: "Shared Codex broker is busy.", data: { source: "codex-companion-broker", reason: "busy" } } };
+    }
+    if (method === "thread/start") return { result: { thread: { id: "thr_review" } } };
+    if (method === "model/list") return { result: { data: [], nextCursor: null } };
+    return { result: {} };
+  });
+  t.after(stub.close);
+  saveBrokerSession(repo, { endpoint: stub.endpoint, pid: process.pid });
+  const env = { ...buildEnv(binDir), [BROKER_ENDPOINT_ENV]: stub.endpoint, FAKE_CODEX_OVERLOAD_ONCE: "review/start" };
+  const connect = CodexAppServerClient.connect;
+  t.mock.method(CodexAppServerClient, "connect", (cwd, options) => connect(cwd, { ...options, env }));
+  const result = await runAppServerReview(repo, { target: { type: "uncommittedChanges" } });
+  assert.equal(result.status, 0);
+  assert.equal(stub.methods().filter((method) => method === "review/start").length, 1);
+  const state = readFakeState(binDir);
+  assert.equal(state.overloads, 1);
+  assert.equal(state.appServerStarts, 1);
+  assert.equal(result.turnId, "turn_1");
+});
 
 test("a timeout after the broker accepted a turn does not start another turn", async (t) => {
   const broker = await startBroker("review-ok");

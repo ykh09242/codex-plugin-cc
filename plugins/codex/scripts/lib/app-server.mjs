@@ -279,6 +279,8 @@ class AppServerClientBase {
     this.notificationHandler = null;
     this.lineBuffer = "";
     this.transport = "unknown";
+    /** A lost reply cannot tell us whether the turn started. */
+    this.turnStartSent = false;
     /** Whether Codex accepted a turn this client asked it to start. */
     this.turnAccepted = false;
     /** Whether this client sends a request again when Codex answers that it is overloaded. */
@@ -349,6 +351,9 @@ class AppServerClientBase {
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, method });
       this.sendMessage({ id, method, params });
+      if (TURN_STARTING_METHODS.has(method)) {
+        this.turnStartSent = true;
+      }
     });
   }
 

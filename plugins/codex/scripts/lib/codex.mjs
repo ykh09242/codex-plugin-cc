@@ -1407,8 +1407,8 @@ function leaveInGoodOrder(client, result) {
 /**
  * Runs `fn` with a client of the repository's shared runtime, or of a Codex of its own when the
  * shared one cannot be reached or is taken by another client's turn. `fn` runs again from its
- * start in that case, so it only happens before Codex has accepted a turn from it: after that the
- * run exists in the shared runtime, and starting it again elsewhere would do the work twice.
+ * start in that case. Once a start request has been sent, only an explicit busy refusal permits
+ * fallback. A lost reply can leave a turn running in the shared runtime.
  * With `ownRuntimeWhenBusy`, the Codex of its own is served by a broker of its own, so the run
  * can be reached while it goes (asked, steered, stopped) like one in the shared runtime.
  */
@@ -1426,7 +1426,8 @@ async function withAppServer(cwd, fn, options = {}) {
     busy = client?.transport === "broker" && isBrokerBusyError(error);
     const shouldRetryDirect =
       !client?.turnAccepted && !error?.turnAccepted &&
-      (busy || (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED" || error?.code === "ETIMEDOUT")));
+      (busy || (!client?.turnStartSent && brokerRequested &&
+        (error?.code === "ENOENT" || error?.code === "ECONNREFUSED" || error?.code === "ETIMEDOUT")));
 
     if (client) {
       await client.close().catch(() => {});
