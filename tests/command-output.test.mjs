@@ -86,6 +86,9 @@ test("one wait ends inside the time a Bash call may run without a timeout of its
   assert.equal(defaultOutputWaitMs({}), 100000);
   assert.equal(defaultOutputWaitMs({ BASH_DEFAULT_TIMEOUT_MS: "600000" }), 540000);
   assert.equal(defaultOutputWaitMs({ BASH_DEFAULT_TIMEOUT_MS: "7200000" }), 540000);
+  // An interactive background subagent can lose control of the waiter itself at 180s.
+  assert.equal(defaultOutputWaitMs({ CLAUDE_PID: "123", BASH_DEFAULT_TIMEOUT_MS: "600000" }), 160000);
+  assert.equal(defaultOutputWaitMs({ CLAUDE_PID: "123" }), 100000);
   assert.equal(defaultOutputWaitMs({ BASH_DEFAULT_TIMEOUT_MS: "15000" }), 5000);
   assert.equal(defaultOutputWaitMs({ BASH_DEFAULT_TIMEOUT_MS: "soon" }), 100000);
 });

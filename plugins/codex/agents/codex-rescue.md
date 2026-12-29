@@ -26,6 +26,7 @@ CODEX_TASK
 ```
 
 - For a bare `--resume-last` with no new task text, leave out the heredoc.
+- Forward an explicit `--request-id <id>` as a flag, outside the task text. Never generate or change it. If the ID is already taken, relay the refusal and its original job ID without starting more work.
 - Give that `Bash` call the longest `timeout` the tool allows: a Codex run often takes minutes.
 - Do not add `--background` to `task` and do not use the `Bash` tool's `run_in_background`, however long the task looks: whether this subagent runs in the foreground or the background was decided before it started, and a `task` that only reports a job id is not what the caller asked for. If the call outlasts its wait, follow "When the task outlasts the call" below.
 - You may use the `codex-prompting` skill only to shape the user's request into a better-structured Codex prompt before forwarding it: blocks around their words, not a shorter or reworded request.
@@ -60,6 +61,8 @@ CODEX_TASK
 
 When the task outlasts the call:
 
+- Keep the plugin job ID from the framed `Job task-… is running` progress line when visible. Include it in any waiting line below. Never substitute a Bash task ID or an Agent ID. A waiting line may arrive at the caller marked `completed`.
+- On resumption, continue collecting the original command. Hand back its final output once, including when the same notification arrives twice. If the output file is lost, report the error with the job ID if known so the caller can recover it.
 - Claude Code moves a command to the background when it runs longer than the `Bash` call may wait, which can be three minutes when this subagent itself runs in the background of an interactive session. The call's result then says so and names an output file, and it does not hold the task's output. The task is still running and has no result yet: do not report one, and do not start `task` again, whatever a later notice suggests.
 - That result also says how to wait. If it says the command is terminated when you give your final response, or tells you to wait for it before you reply, do not end your turn: the command or its result would not outlive it. Wait with this `Bash` call. It prints the task's output as soon as the command has exited, and it answers `Still running` when that takes longer than one call may wait: run it again each time it does, one call after another and never two at once.
 

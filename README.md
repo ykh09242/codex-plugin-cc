@@ -220,6 +220,27 @@ Ask Codex to redesign the database connection to be more resilient.
 - `--plan` runs the task in Codex's plan mode: Codex explores the code without editing it (the run is read-only unless you pass `--write` or `--sandbox`), may ask you questions, and answers with a proposed plan instead of a change. The result is the plan, followed by `To carry out this plan: /codex:rescue --resume --write ...`; resuming the thread takes Codex out of plan mode, so it carries the plan out with everything it learned. `/codex:status` shows `Mode: plan` for these jobs. It cannot be combined with `--goal`.
 - `--goal` makes the task a Codex goal: instead of stopping after one answer, Codex keeps starting new turns until it marks the goal complete, or blocked when it cannot make progress on its own. `--goal-budget <tokens>` (such as `500k` or `2m`) caps what it may spend and implies `--goal`; without it the goal runs until it is done, blocked or your Codex usage limit stops it. The task text is the goal's objective, which Codex limits to 4,000 characters: a longer one is refused before anything starts, so put long instructions in a file the objective names. The result ends with a `Goal:` line that says how it ended, after how many turns and with how many tokens, `/codex:status` shows the goal's status and tokens while it runs, `/codex:steer` can redirect it, and `/codex:cancel` pauses the goal before it stops the turn, so Codex starts no more turns. Use it in the background for long work.
 
+#### Collecting a delegated task
+
+Claude can select `codex:codex-rescue` from a natural-language request or call it with a brief. Give it the scope, constraints, checks and expected output. The forwarding agent starts one foreground `task` command. Claude Code schedules the agent and its Bash calls independently. An agent may report that it is waiting, receive a notification and resume under the same agent ID. Both returns can have hooks and a `completed` notification. Count plugin jobs by workspace and full `task-…` ID. The Bash task ID, Claude agent ID and Codex thread ID each describe something different.
+
+The agent collects a moved command through `command-output --wait` on the file Claude named. A waiting message is provisional. If delivery is interrupted, the caller can use `/codex:status <job-id> --wait` and then `/codex:result <job-id>`. Never rerun a write because a notification or result is missing. Check the saved job, the log and the working tree first. After a context reset, use the full ID in the original workspace and verify `workspaceRoot` because explicit IDs can also resolve across workspaces. Avoid selecting the latest job when several are active.
+
+For callers using the companion directly, a detached launch returns its ID immediately. Pin the ID before waiting. These examples use Bash in the project's directory.
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --background --write --request-id issue-314-try-1 --prompt-file brief.md --json
+# Set job_id to the full jobId from the launch response before continuing.
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" status "${job_id:?}" --wait --json
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" result "${job_id:?}" --json
+```
+
+- `--request-id` is optional. Supply one unique caller ID per intended attempt, up to 128 ASCII letters, digits, dots, underscores or hyphens starting with a letter or digit. Reusing it in the same workspace, even with different text or from another Claude session, refuses a second launch. The command exits 1 and names the original job on stderr. With `--json` stdout contains `{ "jobId": "task-…", "duplicate": true }`. An interrupted launch can leave a reservation without a usable result. Check it before authorizing new work. Protection lasts while the plugin retains the job or its files. History cleanup, a different plugin data directory or a different worktree can remove that protection. Keep a durable record of consumed job IDs in the caller. Identical prompts alone never imply the same request.
+- A foreground `task --json` returns `jobId`, `threadId` and `turnId` with its existing numeric `status`. Under Claude Code the plain command also includes the job ID in framed progress when `CLAUDE_PID` is present. For active jobs, inspect `status --json` for `job.status`, `phase`, timestamps and progress. A timed-out JSON wait exits 1 with `waitTimedOut: true`. Keep waiting on that ID.
+- In `result --json`, inspect `job.status` (`completed`, `failed` or `cancelled`), `job.errorMessage`, `job.sessionId` (Claude), `threadId` (Codex), `turnId`, `startedAt` and `completedAt`. The lookup can succeed for a failed job. `storedJob.result` can be missing after an abrupt stop or a recording failure. A partial answer or a missing result warrants inspection. Never infer that files are unchanged. A worker killed mid-write may leave no undo snapshot.
+- When available, `storedJob.result` contains `rawOutput`, `touchedFiles`, `fileChanges`, `warnings`, `backgroundProcesses` and `tokenUsage`. Use `result <job-id> --diff` for the saved patch and `undo <job-id> --dry-run` for recovery options. The process report describes what Codex saw at the end of the run. It is not a live inventory.
+- Process the final result once per job even if delivery repeats. Successful execution alone says nothing about test success or acceptance. For a machine-readable account of checks, failures and unverified items, request those fields with `--output-schema` and check `structuredOutput` and `structuredOutputError`. Review the diff and rerun the checks independently. A correction via `--resume <job-id>` starts a new job on the same thread and needs its own request ID if using this guard. Use a separate worktree for overlapping writers.
+
 ### `/codex:transfer`
 
 Creates a persistent Codex thread from the current Claude Code session and prints a `codex resume <session-id>` command.
@@ -253,7 +274,7 @@ Examples:
 /codex:status --all-workspaces
 ```
 
-With a job ID, `--wait` waits for that job to finish before it reports. Left to itself, the wait ends inside the time Claude Code gives the command a slash command runs: after 100 seconds by default (the Bash tool's two minutes less a margin; it follows `BASH_DEFAULT_TIMEOUT_MS` if you set that, up to four minutes) it reports the job as still running, and you run it again to keep waiting. `--timeout-ms <ms>` sets the wait yourself. When that is longer than Claude Code lets the command run, Claude Code moves the command to the background, and Claude waits for it there and shows the status when it ends.
+With a job ID, `--wait` waits for that job to finish before it reports. By default the wait lasts up to 100 seconds. It follows `BASH_DEFAULT_TIMEOUT_MS` with a margin, capped at 160 seconds when `CLAUDE_PID` is present and four minutes elsewhere. This keeps a helper below the three-minute point when an interactive background agent's Bash call can itself move to the background. Use `--timeout-ms <ms>` to choose a different wait. If the job is still running, wait again with the same ID.
 
 Use it to:
 

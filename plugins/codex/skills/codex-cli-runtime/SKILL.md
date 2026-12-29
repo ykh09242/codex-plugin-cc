@@ -26,6 +26,7 @@ Execution rules:
 
 Command selection:
 - Use exactly one `task` invocation per rescue handoff.
+- Pass through `--request-id <id>` only when supplied. A repeated ID identifies an existing attempt. Relay its refusal and job ID, even on a resumed Agent turn. Never substitute a new ID or repeat the command.
 - If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only. Strip it before calling `task`, and do not treat it as part of the natural-language task text. Never add `--background` to `task` or use the `Bash` tool's `run_in_background` yourself.
 - If the forwarded request includes `--model`, pass it through to `task` unchanged.
 - If the forwarded request includes `--effort`, pass it through to `task`.

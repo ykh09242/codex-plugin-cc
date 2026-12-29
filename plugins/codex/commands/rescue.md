@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Codex rescue subagent
-argument-hint: "[--background|--wait] [--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>] [--output-schema <file>] [--reasoning-summary <auto|concise|detailed|none>] [what Codex should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--request-id <id>] [--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--sandbox <read-only|workspace-write|danger-full-access>] [--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>] [--output-schema <file>] [--reasoning-summary <auto|concise|detailed|none>] [what Codex should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -20,6 +20,8 @@ Execution mode:
 - If the `Agent` call returns the subagent's report, that report is the result.
 - If it returns saying that the subagent was launched or is running in the background, there is no result yet. Tell the user in one line that Codex is working and that the result will follow, and end your turn: do not guess the result, do not wait or check with commands of your own, and do not start the subagent again. When its report arrives, show that verbatim as the result, by the operating rules below.
 - A report that only says Codex is still running, or that there is no result yet, is not the result either: pass it on in one line and wait for the next report.
+- A `completed` notification can carry that waiting line. Keep the plugin job ID if the line includes it. A repeated Agent hook or notification for the same handoff never authorizes another submission. Deliver the final report only once.
+- Preserve an explicit `--request-id <id>` for the subagent. Never invent or change one to bypass a duplicate refusal.
 - `--background` and `--wait` are execution flags for Claude Code. Do not forward them to `task`, and do not treat them as part of the natural-language task text.
 - `--model` and `--effort` are runtime-selection flags. Preserve them for the forwarded `task` call, but do not treat them as part of the natural-language task text.
 - `--sandbox` is a runtime-selection flag too. Preserve it for the forwarded `task` call. Never add `--sandbox danger-full-access` unless the user asked for it.

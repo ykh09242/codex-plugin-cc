@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -56,12 +57,15 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
+  listJobs,
   resolveConfigRoot,
   resolveJobDiffFile,
+  resolveJobsDir,
   resolveJobUndoDir,
   setConfig,
   updateState,
   upsertJob,
+  withStateLock,
   writeJobFile
 } from "./lib/state.mjs";
 import {
@@ -1353,6 +1357,8 @@ async function executeTaskRun(request) {
   );
   const payload = {
     status: result.status,
+    jobId: request.jobId,
+    turnId: result.turnId ?? null,
     threadId: result.threadId,
     ...runtimeFields(result),
     rawOutput,
@@ -1454,7 +1460,7 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
 }
 
 function createTrackedProgress(job, options = {}) {
-  const logFile = options.logFile ?? createJobLogFile(job.workspaceRoot, job.id, job.title);
+  const logFile = options.logFile ?? job.logFile ?? createJobLogFile(job.workspaceRoot, job.id, job.title);
   return {
     logFile,
     progress: createProgressReporter({
@@ -1559,7 +1565,12 @@ async function runForegroundCommand(job, runner, options = {}) {
     logFile: options.logFile,
     stderr: !options.json
   });
-  const execution = await runTrackedJob(job, () => runner(progress), { logFile });
+  const execution = await runTrackedJob(job, () => {
+    if (job.kind === "task" && process.env.CLAUDE_PID && !options.json) {
+      progress(`Job ${job.id} is running. Check /codex:status ${job.id}.`);
+    }
+    return runner(progress);
+  }, { logFile });
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
@@ -1700,12 +1711,44 @@ async function handleReview(argv) {
   });
 }
 
+// Reserve a caller's attempt under the workspace lock before a worker can run.
+// The first log creation is the claim. A lost index or a crash before the first
+// JSON write must not allow another submission. The normal history cleanup
+// removes these files together. Keep a fresh suffix even after history is cleared
+// so an old notification can never name the replacement job.
+function checkTaskRequest(root, key, asJson) {
+  const prefix = `${key}-`;
+  const previous = listJobs(root).find((entry) => entry.id.startsWith(prefix))?.id ??
+    fs.readdirSync(resolveJobsDir(root))
+      .find((name) => name.startsWith(prefix) && /^task-[a-z0-9-]+\.(log|json|diff|undo)$/.test(name))?.split(".")[0];
+  if (!previous) {
+    return;
+  }
+  if (asJson) {
+    outputResult({ jobId: previous, duplicate: true }, true);
+  }
+  throw new Error(`This request ID was already used for ${previous}. No new task started. Check /codex:status ${previous} and /codex:result ${previous}.`);
+}
+
 async function handleTask(argv) {
   const { options, positionals, unknownOptions } = parseCommandInput(argv, "task");
   warnAboutUnknownOptions(unknownOptions, "prompt text");
+  const requestIds = options["request-id"] ?? [];
+  if (requestIds.length > 1) {
+    throw new Error("Pass --request-id only once per task.");
+  }
+  const [requestId] = requestIds;
+  if (requestId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(requestId)) {
+    throw new Error("--request-id needs 1 to 128 letters, digits, dots, underscores or hyphens, starting with a letter or digit.");
+  }
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
+  const key = requestId ? `task-r${createHash("sha256").update(requestId).digest("hex").slice(0, 24)}` : null;
+  if (key) {
+    // A retry may no longer have the original prompt file or a resumable source.
+    withStateLock(workspaceRoot, () => checkTaskRequest(workspaceRoot, key, options.json));
+  }
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
   await ensureEffortOffered(workspaceRoot, effort);
@@ -1718,9 +1761,9 @@ async function handleTask(argv) {
   // the latest one; the id is the first word after them.
   const sourceJob = (resumeLast || fork) && TASK_JOB_REFERENCE.test(positionals[0] ?? "") ? positionals[0] : null;
   const prompt = readTaskPrompt(cwd, options, sourceJob ? positionals.slice(1) : positionals);
-  if (sourceJob) {
-    // Check it now, so a background run does not fail later for a mistyped id.
-    resolveTaskSourceJob(workspaceRoot, sourceJob, { action: fork ? "fork" : "resume" });
+  const checkSource = () => resolveTaskSourceJob(workspaceRoot, sourceJob, { action: fork ? "fork" : "resume" });
+  if (sourceJob && !key) {
+    checkSource();
   }
   if (resumeLast && fresh) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
@@ -1754,11 +1797,23 @@ async function handleTask(argv) {
     resumeLast
   });
 
-  if (options.background) {
+  if (options.background || requestId) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
-
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, { goal, plan, permissions, outputSchema });
+  }
+  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, { goal, plan, permissions, outputSchema });
+  if (key) {
+    withStateLock(workspaceRoot, () => {
+      // Another process may have claimed the request while we validated the inputs.
+      checkTaskRequest(workspaceRoot, key, options.json);
+      if (sourceJob) {
+        checkSource();
+      }
+      job.id = generateJobId(key);
+      job.logFile = createJobLogFile(workspaceRoot, job.id, job.title);
+    });
+  }
+  if (options.background) {
     const request = buildTaskRequest({
       cwd,
       model,
@@ -1785,7 +1840,6 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write, sandbox, access, { goal, plan, permissions, outputSchema });
   await runForegroundCommand(
     job,
     (progress) =>

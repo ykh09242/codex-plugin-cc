@@ -25,6 +25,7 @@ const TAIL_BYTES = 128;
 const UNSET_CALL_TIMEOUT_MS = 2 * 60 * 1000;
 const CALL_MARGIN_MS = 20 * 1000;
 const LONGEST_OUTPUT_WAIT_MS = 9 * 60 * 1000;
+const INTERACTIVE_BACKGROUND_MS = 3 * 60 * 1000;
 
 /**
  * How long one --wait takes at most. A Bash call that is given no timeout of its own may run for
@@ -35,7 +36,11 @@ const LONGEST_OUTPUT_WAIT_MS = 9 * 60 * 1000;
 export function defaultOutputWaitMs(env = process.env) {
   const configured = Number(env.BASH_DEFAULT_TIMEOUT_MS);
   const callMs = Number.isFinite(configured) && configured > 0 ? configured : UNSET_CALL_TIMEOUT_MS;
-  return Math.max(5000, Math.min(callMs - CALL_MARGIN_MS, LONGEST_OUTPUT_WAIT_MS));
+  // A background agent in Claude Code can have its Bash command moved after
+  // three minutes even when Bash was given a longer timeout. Keep the waiter
+  // itself in the foreground. A shorter configured timeout still wins.
+  const ceiling = env.CLAUDE_PID ? Math.min(callMs, INTERACTIVE_BACKGROUND_MS) : callMs;
+  return Math.max(5000, Math.min(ceiling - CALL_MARGIN_MS, LONGEST_OUTPUT_WAIT_MS));
 }
 
 export const STILL_RUNNING_LINE = "Still running: the command has not exited yet. Run this again to keep waiting.";
