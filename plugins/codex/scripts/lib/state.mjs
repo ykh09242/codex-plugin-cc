@@ -247,6 +247,55 @@ export function pinWorkspaceStateDir(workspaceRoot, stateDir) {
   pinnedStateDirs.set(workspaceRoot, stateDir);
 }
 
+/** Temporarily select an existing history for a synchronous operation. */
+export function withPinnedWorkspaceStateDir(workspaceRoot, stateDir, fn) {
+  const previous = pinnedStateDirs.get(workspaceRoot);
+  pinWorkspaceStateDir(workspaceRoot, stateDir);
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) {
+      pinnedStateDirs.delete(workspaceRoot);
+    } else {
+      pinWorkspaceStateDir(workspaceRoot, previous);
+    }
+  }
+}
+
+function workspaceStateLocation(workspaceRoot) {
+  let canonicalWorkspaceRoot = workspaceRoot;
+  try {
+    canonicalWorkspaceRoot = fs.realpathSync.native(workspaceRoot);
+  } catch {
+    canonicalWorkspaceRoot = workspaceRoot;
+  }
+
+  const slugSource = path.basename(canonicalWorkspaceRoot) || "workspace";
+  const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
+  const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
+  const stateRoot = resolveStateRoot();
+  return { stateRoot, hash, canonicalWorkspaceRoot, canonicalDir: path.join(stateRoot, `${slug}-${hash}`) };
+}
+
+function readDirectoryIfPresent(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+}
+
+function existingWorkspaceStateDirs({ stateRoot, hash }) {
+  // Older versions used the input path for the slug. All spellings of the same root shared its hash.
+  return readDirectoryIfPresent(stateRoot)
+    .filter((entry) => entry.isDirectory() && entry.name.endsWith(`-${hash}`))
+    .map((entry) => path.join(stateRoot, entry.name))
+    .sort();
+}
+
 export function resolveStateDir(cwd) {
   if (pinnedStateDirs.has(cwd)) {
     return pinnedStateDirs.get(cwd);
@@ -255,17 +304,16 @@ export function resolveStateDir(cwd) {
   if (pinnedStateDirs.has(workspaceRoot)) {
     return pinnedStateDirs.get(workspaceRoot);
   }
-  let canonicalWorkspaceRoot = workspaceRoot;
-  try {
-    canonicalWorkspaceRoot = fs.realpathSync.native(workspaceRoot);
-  } catch {
-    canonicalWorkspaceRoot = workspaceRoot;
+  const location = workspaceStateLocation(workspaceRoot);
+  if (fs.existsSync(location.canonicalDir)) {
+    return location.canonicalDir;
   }
+  return existingWorkspaceStateDirs(location)[0] ?? location.canonicalDir;
+}
 
-  const slugSource = path.basename(workspaceRoot) || "workspace";
-  const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
-  const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  return path.join(resolveStateRoot(), `${slug}-${hash}`);
+export function listAlternateWorkspaceStateDirs(cwd, stateDir = resolveStateDir(cwd)) {
+  const location = workspaceStateLocation(resolveWorkspaceRoot(cwd));
+  return existingWorkspaceStateDirs(location).filter((candidate) => candidate !== stateDir);
 }
 
 /**
@@ -391,7 +439,10 @@ function normalizeState(parsed) {
  * that is not JSON is reported as `corrupt`, with the default state.
  */
 function readState(cwd, options = {}) {
-  const stateFile = resolveStateFile(cwd);
+  return readStateFile(resolveStateFile(cwd), options);
+}
+
+function readStateFile(stateFile, options = {}) {
   let text;
   try {
     text = readFileRetrying(stateFile, options);
@@ -423,7 +474,7 @@ export function loadState(cwd) {
  * have a finished record on disk when the worker missed its final index
  * update. Keep the worker details for the caller's independent liveness check.
  */
-export function listRuntimeJobs(cwd, state = undefined, { endingSessionId = null } = {}) {
+export function listRuntimeJobs(cwd, state = undefined, { endingSessionId = null, resumeThreadId = null } = {}) {
   if (!state) {
     const result = readState(cwd);
     if (result.corrupt) {
@@ -445,6 +496,16 @@ export function listRuntimeJobs(cwd, state = undefined, { endingSessionId = null
         return job;
       }
       throw error;
+    }
+    // An older history can be reconciled read-only. Its final turn ids may
+    // exist only in the job file, even after the resume source was selected.
+    if (resumeThreadId && stored?.threadId === resumeThreadId && ["completed", "failed", "cancelled"].includes(stored.status)) {
+      job = {
+        ...job,
+        threadId: resumeThreadId,
+        turnId: stored.turnId ?? job.turnId,
+        earlierTurnIds: stored.earlierTurnIds ?? job.earlierTurnIds
+      };
     }
     if (!Array.isArray(stored?.keptProcessThreads) || stored.keptProcessThreads.length === 0) {
       return job;
@@ -559,9 +620,14 @@ function saveStateLocked(cwd, state, previous, { retryUntil = Infinity } = {}) {
   const pending = [...new Set([...(previous.pendingJobCleanup ?? []), ...dropped.keys()])].filter(
     (id) => typeof id === "string" && /^[\w.-]+$/.test(id) && !retainedNames.has(id.toLowerCase())
   );
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const { canonicalDir, canonicalWorkspaceRoot } = workspaceStateLocation(workspaceRoot);
+  const recordedRoot = typeof state.workspaceRoot === "string" && state.workspaceRoot ? state.workspaceRoot : workspaceRoot;
+  // The real-path history has its own lookup key even when this command was run through a legacy alias.
+  const useCanonicalRoot = stateDir === canonicalDir && path.basename(recordedRoot) !== path.basename(canonicalWorkspaceRoot);
   const nextState = {
     version: STATE_VERSION,
-    workspaceRoot: state.workspaceRoot ?? resolveWorkspaceRoot(cwd),
+    workspaceRoot: useCanonicalRoot ? canonicalWorkspaceRoot : recordedRoot,
     config: {
       ...defaultState().config,
       ...(state.config ?? {})
@@ -651,6 +717,31 @@ export function upsertJobWith(cwd, jobId, decide) {
 
 export function listJobs(cwd) {
   return loadState(cwd).jobs;
+}
+
+function findTaskRequestInStateDir(stateDir, prefix) {
+  const { state } = readStateFile(path.join(stateDir, STATE_FILE_NAME));
+  return state.jobs.find((entry) => entry.id.startsWith(prefix))?.id ??
+    readDirectoryIfPresent(path.join(stateDir, JOBS_DIR_NAME))
+      .find(({ name }) => name.startsWith(prefix) && /^task-[a-z0-9-]+\.(log|json|diff|undo)$/.test(name))?.name.split(".")[0];
+}
+
+export function findTaskRequestJobId(cwd, key) {
+  const prefix = `${key}-`;
+  const stateDir = resolveStateDir(cwd);
+  const current = findTaskRequestInStateDir(stateDir, prefix);
+  if (current) {
+    return current;
+  }
+  // Older versions could split one physical workspace across multiple state directories. A
+  // request recorded in any of them was already claimed, even if only an artifact survived.
+  for (const candidate of listAlternateWorkspaceStateDirs(cwd, stateDir)) {
+    const previous = findTaskRequestInStateDir(candidate, prefix);
+    if (previous) {
+      return previous;
+    }
+  }
+  return null;
 }
 
 /**

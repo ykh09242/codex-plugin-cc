@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { promisify } from "node:util";
 
 import { installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, initTaskRepo, isolatedEnv, readFakeState, resolveStateDirFor } from "./runtime-helpers.mjs";
+import { SCRIPT, deadPid, initTaskRepo, isolatedEnv, readFakeState, resolveStateDirFor } from "./runtime-helpers.mjs";
 import { withoutProgressLines } from "../plugins/codex/scripts/lib/command-output.mjs";
 
 function setup() {
@@ -65,6 +66,257 @@ test("a repeated request ID refuses a second write across sessions and preserves
   const another = run(process.execPath, [SCRIPT, ...args], { cwd: initTaskRepo(), env });
   assert.equal(another.status, 0, another.stderr);
   assert.notEqual(JSON.parse(another.stdout).jobId, original.jobId);
+});
+
+function setupAliasedWorkspace() {
+  const cwd = makeTempDir("real-workspace-");
+  const alias = path.join(makeTempDir(), "workspace-alias");
+  fs.symlinkSync(cwd, alias, process.platform === "win32" ? "junction" : "dir");
+  fs.writeFileSync(path.join(cwd, "README.md"), "hello\n");
+  const bin = makeTempDir();
+  installFakeCodex(bin, "mixed-edits");
+  const env = { ...isolatedEnv(bin), CODEX_COMPANION_SESSION_ID: "first" };
+  const runTask = (target, ...args) => run(process.execPath, [
+    SCRIPT, "task", "--cwd", target, "--json", ...args
+  ], { cwd, env });
+  const invoke = (target) => runTask(target, "--write", "--request-id", "attempt-1", "format once");
+  return { cwd, alias, bin, env, invoke, runTask };
+}
+
+function seedLegacyAliasHistory({ cwd, alias, env, invoke }) {
+  // Seed the pre-fix directory name, which combined the alias basename with the real path hash.
+  const stateRoot = path.join(env.CLAUDE_PLUGIN_DATA, "state");
+  const real = fs.realpathSync.native(cwd);
+  const hash = createHash("sha256").update(real).digest("hex").slice(0, 16);
+  const legacyDir = path.join(stateRoot, `workspace-alias-${hash}`);
+  fs.mkdirSync(legacyDir, { recursive: true });
+  const first = invoke(alias);
+  assert.equal(first.status, 0, first.stderr);
+  const original = JSON.parse(first.stdout);
+  assert.ok(fs.existsSync(path.join(legacyDir, "jobs", `${original.jobId}.json`)));
+  const canonicalDir = path.join(stateRoot, `${path.basename(real)}-${hash}`);
+  return { original, legacyDir, canonicalDir };
+}
+
+test("a repeated request ID refuses a second write through a directory alias outside Git", () => {
+  const { cwd, alias, bin, env, invoke } = setupAliasedWorkspace();
+  const first = invoke(cwd);
+  assert.equal(first.status, 0, first.stderr);
+  const { jobId } = JSON.parse(first.stdout);
+  assert.match(jobId, /^task-/);
+
+  env.CODEX_COMPANION_SESSION_ID = "second";
+  const duplicate = invoke(alias);
+  assert.equal(readFakeState(bin).turnStartCount, 1, duplicate.stdout);
+  assert.equal(duplicate.status, 1, duplicate.stderr);
+  assert.deepEqual(JSON.parse(duplicate.stdout), { jobId, duplicate: true });
+  assert.equal(fs.readFileSync(path.join(cwd, "README.md"), "utf8"), "hello\nformatted\n");
+});
+
+for (const hasCanonicalState of [false, true]) {
+  const history = hasCanonicalState ? "alongside state under the real path" : "by itself";
+  test(`a request stored under an old alias ${history} still blocks a repeat from the real path`, () => {
+    const workspace = setupAliasedWorkspace();
+    const { cwd, bin, env, invoke } = workspace;
+    const { original: { jobId }, canonicalDir } = seedLegacyAliasHistory(workspace);
+    if (hasCanonicalState) {
+      fs.mkdirSync(canonicalDir);
+    }
+
+    env.CODEX_COMPANION_SESSION_ID = "second";
+    const duplicate = invoke(cwd);
+    assert.equal(readFakeState(bin).turnStartCount, 1, duplicate.stdout);
+    assert.equal(duplicate.status, 1, duplicate.stderr);
+    assert.deepEqual(JSON.parse(duplicate.stdout), { jobId, duplicate: true });
+    const result = run(process.execPath, [SCRIPT, "result", jobId, "--json"], { cwd, env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).job.id, jobId);
+  });
+}
+
+for (const [action, relation] of [["resume", "resumedFrom"], ["fork", "forkedFrom"]]) {
+  test(`a named ${action} can use an old alias job after state exists under the real path`, () => {
+    const workspace = setupAliasedWorkspace();
+    const { alias, bin, runTask } = workspace;
+    const { original, canonicalDir } = seedLegacyAliasHistory(workspace);
+    fs.mkdirSync(canonicalDir);
+    const args = [`--${action}`, original.jobId, "--request-id", "follow-up", "inspect again"];
+    const response = runTask(alias, ...args);
+    assert.equal(response.status, 0, response.stderr);
+    const { jobId, threadId } = JSON.parse(response.stdout);
+    if (action === "resume") {
+      assert.equal(threadId, original.threadId);
+    } else {
+      assert.notEqual(threadId, original.threadId);
+    }
+    const { jobs } = JSON.parse(fs.readFileSync(path.join(canonicalDir, "state.json"), "utf8"));
+    assert.deepEqual(jobs.find((job) => job.id === jobId)[relation], {
+      jobId: original.jobId, threadId: original.threadId
+    });
+    const elsewhere = runTask(makeTempDir(), ...args);
+    assert.equal(elsewhere.status, 1, elsewhere.stderr);
+    assert.match(elsewhere.stderr, /No rescue job found/);
+    assert.equal(readFakeState(bin).turnStartCount, 2);
+  });
+
+  test(`an implicit ${action} selects the latest same-session job across real and old alias paths`, () => {
+    const workspace = setupAliasedWorkspace();
+    const { cwd, alias, env, runTask } = workspace;
+    const { original, canonicalDir } = seedLegacyAliasHistory(workspace);
+    fs.mkdirSync(canonicalDir);
+    assert.equal(runTask(cwd, "earlier work").status, 0);
+    const stateFile = path.join(canonicalDir, "state.json");
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    state.jobs[0].updatedAt = "2000-01-01T00:00:00.000Z";
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    env.CODEX_COMPANION_SESSION_ID = "other";
+    assert.equal(runTask(cwd, "newer work in another session").status, 0);
+    env.CODEX_COMPANION_SESSION_ID = "first";
+
+    const response = runTask(alias, `--${action}`, "inspect again");
+    assert.equal(response.status, 0, response.stderr);
+    const { jobId } = JSON.parse(response.stdout);
+    const { jobs } = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.deepEqual(jobs.find((job) => job.id === jobId)[relation], {
+      jobId: original.jobId, threadId: original.threadId
+    });
+  });
+}
+
+test("a resume cannot clear another session's kept commands in a legacy runtime", () => {
+  const workspace = setupAliasedWorkspace();
+  const { alias, env, bin, runTask } = workspace;
+  const { original, legacyDir, canonicalDir } = seedLegacyAliasHistory(workspace);
+  fs.mkdirSync(canonicalDir);
+  const stateFile = path.join(legacyDir, "state.json");
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  state.jobs[0].keptProcessThreads = [original.threadId];
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  env.CODEX_COMPANION_SESSION_ID = "other";
+  const response = runTask(alias, "--resume", original.jobId, "inspect again");
+  assert.equal(response.status, 1, response.stderr);
+  assert.match(response.stderr, /another session.*previous runtime/i);
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs[0].keptProcessThreads, [original.threadId]);
+  assert.equal(readFakeState(bin).turnStartCount, 1);
+});
+
+test("an implicit resume waits for a running task in the old alias history", () => {
+  const workspace = setupAliasedWorkspace();
+  const { alias, bin, runTask } = workspace;
+  const { original, legacyDir, canonicalDir } = seedLegacyAliasHistory(workspace);
+  fs.mkdirSync(canonicalDir);
+  const stateFile = path.join(legacyDir, "state.json");
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  Object.assign(state.jobs[0], { status: "running", pid: process.pid, worker: null });
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+
+  const response = runTask(alias, "--resume", "inspect again");
+  assert.equal(response.status, 1, response.stderr);
+  assert.match(response.stderr, new RegExp(`Task ${original.jobId} is still running`));
+  assert.equal(readFakeState(bin).turnStartCount, 1);
+});
+
+for (const [command, checkResult] of [
+  ["task-resume-candidate", (payload, original) => assert.equal(payload.candidate?.id, original.jobId)],
+  ["status", (payload, original) => {
+    assert.equal(payload.latestFinished?.id, original.jobId);
+    assert.equal(payload.elsewhere.otherWorkspaceCount, 0);
+  }],
+  ["result", (payload, original) => assert.deepEqual(payload.storedJob?.result, original)]
+]) {
+  test(`${command} without a job ID finds a same-session job in the old alias history`, () => {
+    const workspace = setupAliasedWorkspace();
+    const { cwd, alias, env, runTask } = workspace;
+    const { original, canonicalDir } = seedLegacyAliasHistory(workspace);
+    fs.mkdirSync(canonicalDir);
+    env.CODEX_COMPANION_SESSION_ID = "other";
+    assert.equal(runTask(cwd, "newer work in another session").status, 0);
+    env.CODEX_COMPANION_SESSION_ID = "first";
+
+    const response = run(process.execPath, [SCRIPT, command, "--cwd", alias, "--json"], { cwd, env });
+    assert.equal(response.status, 0, response.stderr);
+    checkResult(JSON.parse(response.stdout), original);
+  });
+}
+
+function setupInterruptedAliasFinish() {
+  const workspace = setupAliasedWorkspace();
+  const { cwd, runTask } = workspace;
+  const { original, legacyDir, canonicalDir } = seedLegacyAliasHistory(workspace);
+  fs.mkdirSync(canonicalDir);
+  const newer = runTask(cwd, "complete a newer task");
+  assert.equal(newer.status, 0, newer.stderr);
+  const latest = JSON.parse(newer.stdout);
+
+  // The legacy worker wrote its finished result and exited before updating its index.
+  const legacyIndex = path.join(legacyDir, "state.json");
+  const legacy = JSON.parse(fs.readFileSync(legacyIndex, "utf8"));
+  const finished = JSON.parse(fs.readFileSync(path.join(legacyDir, "jobs", `${original.jobId}.json`), "utf8"));
+  Object.assign(legacy.jobs[0], { status: "running", pid: deadPid(), worker: null, completedAt: null });
+  const initialIndex = JSON.stringify(legacy);
+  fs.writeFileSync(legacyIndex, initialIndex);
+  return { ...workspace, original, latest, finished, legacyIndex, initialIndex };
+}
+
+test("reconciling an old alias job preserves its completion order and index", () => {
+  const { cwd, alias, env, runTask, original, latest, finished, legacyIndex, initialIndex } = setupInterruptedAliasFinish();
+  const inspect = (command) => {
+    const response = run(process.execPath, [SCRIPT, command, "--cwd", alias, "--json"], { cwd, env });
+    assert.equal(response.status, 0, response.stderr);
+    return JSON.parse(response.stdout);
+  };
+  const status = inspect("status");
+  assert.equal(status.latestFinished.id, latest.jobId);
+  assert.equal(status.recent.find((job) => job.id === original.jobId).updatedAt, finished.completedAt);
+  assert.equal(inspect("task-resume-candidate").candidate.id, latest.jobId);
+  assert.deepEqual(inspect("result").storedJob.result, latest);
+  const resumed = runTask(alias, "--resume", "continue the latest work");
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(JSON.parse(resumed.stdout).threadId, latest.threadId);
+  assert.equal(fs.readFileSync(legacyIndex, "utf8"), initialIndex);
+});
+
+for (const [view, statusOptions] of [
+  ["all-workspaces status", () => ["--all-workspaces"]],
+  ["status from a different workspace", () => ["--cwd", makeTempDir()]]
+]) {
+  test(`${view} preserves task order when it records a completed alias job`, () => {
+    const { cwd, alias, env, runTask, latest, finished, legacyIndex } = setupInterruptedAliasFinish();
+    const invoke = (...args) => run(process.execPath, [SCRIPT, ...args, "--json"], { cwd, env });
+    const status = invoke("status", ...statusOptions());
+    assert.equal(status.status, 0, status.stderr);
+
+    const candidate = invoke("task-resume-candidate", "--cwd", alias);
+    assert.equal(candidate.status, 0, candidate.stderr);
+    assert.equal(JSON.parse(candidate.stdout).candidate.id, latest.jobId);
+    const { jobs } = JSON.parse(fs.readFileSync(legacyIndex, "utf8"));
+    assert.equal(jobs[0].status, "completed");
+    assert.equal(jobs[0].updatedAt, finished.completedAt);
+    const result = invoke("result", "--cwd", alias);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).storedJob.result, latest);
+    const resumed = runTask(alias, "--resume", "continue the latest work");
+    assert.equal(resumed.status, 0, resumed.stderr);
+    assert.equal(JSON.parse(resumed.stdout).threadId, latest.threadId);
+  });
+}
+
+test("all-workspaces status and named results keep both old alias and real-path histories visible", () => {
+  const workspace = setupAliasedWorkspace();
+  const { cwd, alias, env, runTask } = workspace;
+  const { original, canonicalDir } = seedLegacyAliasHistory(workspace);
+  fs.mkdirSync(canonicalDir);
+  const response = runTask(alias, "--request-id", "different-request", "inspect once");
+  assert.equal(response.status, 0, response.stderr);
+  const { jobId } = JSON.parse(response.stdout);
+  const status = run(process.execPath, [SCRIPT, "status", "--all-workspaces", "--json"], { cwd, env });
+  assert.equal(status.status, 0, status.stderr);
+  assert.deepEqual(JSON.parse(status.stdout).jobs.map((job) => job.id).sort(), [original.jobId, jobId].sort());
+  for (const id of [original.jobId, jobId]) {
+    const result = run(process.execPath, [SCRIPT, "result", id, "--json"], { cwd, env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).storedJob.result.jobId, id);
+  }
 });
 
 test("simultaneous background submissions claim a request only once, even if its index is later lost", async () => {

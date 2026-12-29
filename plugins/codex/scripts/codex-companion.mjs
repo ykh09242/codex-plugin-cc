@@ -55,16 +55,17 @@ import {
 import { binaryAvailable, isProcessAlive, readPidNamespace, terminateJobWorker } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
+  findTaskRequestJobId,
   generateJobId,
   getConfig,
   listJobs,
   resolveConfigRoot,
   resolveJobDiffFile,
-  resolveJobsDir,
   resolveJobUndoDir,
   setConfig,
   updateState,
   upsertJob,
+  withPinnedWorkspaceStateDir,
   withStateLock,
   writeJobFile
 } from "./lib/state.mjs";
@@ -75,6 +76,7 @@ import {
   clearFinishedJobs,
   findJobWorkspace,
   isStopGateJob,
+  listJobsForTaskSource,
   listKnownWorkspaces,
   readStoredJob,
   reconcileStaleJobs,
@@ -851,7 +853,7 @@ function describeForkSource(job) {
 
 async function resolveForkSource(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
+  const jobs = listJobsForTaskSource(workspaceRoot).filter((job) => job.id !== options.excludeJobId);
   const source = filterJobsForCurrentClaudeSession(jobs).find((job) => job.jobClass === "task" && job.threadId && !isStopGateJob(job));
   if (source) {
     return describeForkSource(source);
@@ -910,7 +912,7 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const sessionId = getCurrentClaudeSessionId();
-  const jobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
+  const jobs = listJobsForTaskSource(workspaceRoot).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
   const activeTask = visibleJobs.find(
     (job) => job.jobClass === "task" && !isStopGateJob(job) && (job.status === "queued" || job.status === "running")
@@ -1741,10 +1743,7 @@ async function handleReview(argv) {
 // removes these files together. Keep a fresh suffix even after history is cleared
 // so an old notification can never name the replacement job.
 function checkTaskRequest(root, key, asJson) {
-  const prefix = `${key}-`;
-  const previous = listJobs(root).find((entry) => entry.id.startsWith(prefix))?.id ??
-    fs.readdirSync(resolveJobsDir(root))
-      .find((name) => name.startsWith(prefix) && /^task-[a-z0-9-]+\.(log|json|diff|undo)$/.test(name))?.split(".")[0];
+  const previous = findTaskRequestJobId(root, key);
   if (!previous) {
     return;
   }
@@ -1997,10 +1996,10 @@ async function handleResult(argv) {
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+  const { workspaceRoot, stateDir, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
     resolveResultJob(lookupCwd, reference)
   );
-  const storedJob = readStoredJob(workspaceRoot, job.id);
+  const storedJob = withPinnedWorkspaceStateDir(workspaceRoot, stateDir, () => readStoredJob(workspaceRoot, job.id));
   if (options.diff) {
     const diff = readJobDiff(storedJob);
     const diffSource = diff ? storedJob?.result?.diffSource ?? "workingTree" : null;
@@ -2029,7 +2028,7 @@ function handleTaskResumeCandidate(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentClaudeSessionId();
-  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)));
+  const jobs = filterJobsForCurrentClaudeSession(listJobsForTaskSource(workspaceRoot));
   const candidate = findLatestResumableTaskJob(jobs);
 
   const payload = {

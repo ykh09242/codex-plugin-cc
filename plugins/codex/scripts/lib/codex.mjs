@@ -88,7 +88,10 @@ import { loadBrokerSession, startOwnedBroker } from "./broker-lifecycle.mjs";
 import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
 import { describePermissionMismatch } from "./resume-permissions.mjs";
-import { inspectLock, listRuntimeJobs, releaseKeptThread, resolveStateRoot, tryAcquireLock } from "./state.mjs";
+import {
+  inspectLock, listAlternateWorkspaceStateDirs, listRuntimeJobs, releaseKeptThread, resolveStateRoot,
+  tryAcquireLock, withPinnedWorkspaceStateDir
+} from "./state.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -3804,12 +3807,23 @@ export async function runAppServerTurn(cwd, options = {}) {
       // Codex can only stop all commands on a thread together. Check the owner while holding
       // the run lock, before resuming, clearing queued input or inheriting those commands.
       const heldElsewhere = new Set();
-      for (const job of listRuntimeJobs(cwd)) {
+      // Resume can select a job recorded under an older path alias. Read its
+      // turn ids too. The current broker cannot attest to an older broker's
+      // kept commands, so never clear their ownership from here.
+      const resumeJobs = () => listRuntimeJobs(cwd, undefined, { resumeThreadId: options.resumeThreadId });
+      const currentJobs = resumeJobs();
+      const previousJobs = listAlternateWorkspaceStateDirs(cwd).flatMap((dir) =>
+        withPinnedWorkspaceStateDir(cwd, dir, resumeJobs)
+      );
+      for (const job of [...currentJobs, ...previousJobs]) {
         if ((job.sessionId ?? null) === (options.sessionId ?? null)) {
           continue;
         }
         for (const held of job.keptProcessThreads ?? []) {
           if (job.threadId === options.resumeThreadId || held === options.resumeThreadId) {
+            if (previousJobs.includes(job)) {
+              throw new Error("Another session may still have running commands in a previous runtime. Check that session or use --fork.");
+            }
             heldElsewhere.add(held);
           }
         }

@@ -5,12 +5,14 @@ import { getSessionRuntimeStatus } from "./codex.mjs";
 import { isJobWorkerAlive, isLockHolderGone, isWorkerInAnotherNamespace } from "./process.mjs";
 import {
   getConfig,
+  listAlternateWorkspaceStateDirs,
   listJobs,
   listWorkspaceStates,
   pinWorkspaceStateDir,
   removeWorkspaceState,
   resolveStateDir,
   updateState,
+  withPinnedWorkspaceStateDir,
   writeJobFile
 } from "./state.mjs";
 import { logJobAction, nowIso, pickFinishedJobFields, readStoredJobOrNull as readStoredJob, SESSION_ID_ENV } from "./tracked-jobs.mjs";
@@ -82,7 +84,8 @@ export function reconcileStaleJobs(workspaceRoot, options = {}) {
         continue;
       }
       const stored = readStoredJob(workspaceRoot, job.id);
-      const patch = TERMINAL_STATUSES.has(stored?.status)
+      const finishedInStore = TERMINAL_STATUSES.has(stored?.status);
+      const patch = finishedInStore
         ? pickFinishedJobFields(stored, timestamp)
         : {
             status: "failed",
@@ -91,8 +94,10 @@ export function reconcileStaleJobs(workspaceRoot, options = {}) {
             completedAt: timestamp,
             errorMessage: describeLostJob(job)
           };
-      Object.assign(job, patch, { updatedAt: timestamp });
-      if (!options.dryRun && !TERMINAL_STATUSES.has(stored?.status)) {
+      // A completion recovered from disk keeps its recorded order, even when we repair the index.
+      const recordedTime = finishedInStore ? stored.completedAt ?? stored.updatedAt ?? job.updatedAt : job.updatedAt;
+      Object.assign(job, patch, { updatedAt: finishedInStore || options.dryRun ? recordedTime : timestamp });
+      if (!options.dryRun && !finishedInStore) {
         if (stored) {
           writeJobFile(workspaceRoot, job.id, { ...stored, ...patch });
         }
@@ -338,10 +343,25 @@ function matchJobReference(jobs, reference, predicate = () => true) {
   throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
 }
 
+function workspaceJobHistories(workspaceRoot) {
+  const stateDir = resolveStateDir(workspaceRoot);
+  const current = { stateDir, jobs: reconcileStaleJobs(workspaceRoot) };
+  const alternates = listAlternateWorkspaceStateDirs(workspaceRoot, stateDir).map((alternateDir) => ({
+    stateDir: alternateDir,
+    jobs: withPinnedWorkspaceStateDir(workspaceRoot, alternateDir, () => reconcileStaleJobs(workspaceRoot, { dryRun: true }))
+  }));
+  return [current, ...alternates];
+}
+
+export function listJobsForTaskSource(workspaceRoot) {
+  return sortJobsNewestFirst(workspaceJobHistories(workspaceRoot).flatMap(({ jobs }) => jobs));
+}
+
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(reconcileStaleJobs(workspaceRoot), options));
+  const histories = workspaceJobHistories(workspaceRoot);
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(histories.flatMap((history) => history.jobs), options));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -363,7 +383,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
     running,
     latestFinished,
     recent,
-    ...(options.includeElsewhere ? { elsewhere: buildElsewhereSnapshot(cwd, options) } : {}),
+    ...(options.includeElsewhere ? { elsewhere: buildElsewhereSnapshot(cwd, options, histories) } : {}),
     needsReview: Boolean(config.stopReviewGate)
   };
 }
@@ -373,17 +393,18 @@ export function buildStatusSnapshot(cwd, options = {}) {
  * repositories, and those another Claude session started in this one. Also counts the other
  * repositories' jobs, so the view can point at `--all-workspaces`.
  */
-export function buildElsewhereSnapshot(cwd, options = {}) {
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const currentStateDir = resolveStateDir(workspaceRoot);
+export function buildElsewhereSnapshot(cwd, options = {}, histories = workspaceJobHistories(resolveWorkspaceRoot(cwd))) {
+  const currentJobsByDir = new Map(histories.map(({ stateDir, jobs }) => [stateDir, jobs]));
   const sessionId = getCurrentSessionId(options);
   const active = [];
   let otherWorkspaceCount = 0;
   let otherJobCount = 0;
-  for (const workspace of listKnownWorkspaces()) {
-    const isCurrent = workspace.stateDir === currentStateDir;
-    // This repository's jobs were just reconciled for the main view.
-    const jobs = isCurrent ? listJobs(workspaceRoot) : reconcileStaleJobs(workspace.workspaceRoot);
+  for (const workspace of listWorkspaceStates()) {
+    const currentJobs = currentJobsByDir.get(workspace.stateDir);
+    const isCurrent = currentJobs !== undefined;
+    const jobs = currentJobs ?? withPinnedWorkspaceStateDir(workspace.workspaceRoot, workspace.stateDir, () =>
+      reconcileStaleJobs(workspace.workspaceRoot)
+    );
     if (!isCurrent && jobs.length > 0) {
       otherWorkspaceCount += 1;
       otherJobCount += jobs.length;
@@ -418,15 +439,17 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const allJobs = reconcileStaleJobs(workspaceRoot);
+  const histories = workspaceJobHistories(workspaceRoot);
+  const allJobs = histories.flatMap(({ jobs }) => jobs);
   const isFinished = (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled";
+  const located = (job) => ({ workspaceRoot, stateDir: histories.find(({ jobs }) => jobs.includes(job)).stateDir, job });
 
   if (reference) {
     // A named job is looked up among all of them, so one that has not finished is reported as
     // still running instead of as unknown.
     const named = matchJobReference(sortJobsNewestFirst(allJobs), reference);
     if (isFinished(named)) {
-      return { workspaceRoot, job: named };
+      return located(named);
     }
     throw new Error(
       `Job ${named.id} is still ${named.status}. Check /codex:status ${named.id} and try again once it finishes.`
@@ -436,7 +459,7 @@ export function resolveResultJob(cwd, reference) {
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(allJobs));
   const selected = matchJobReference(jobs, reference, isFinished);
   if (selected) {
-    return { workspaceRoot, job: selected };
+    return located(selected);
   }
 
   const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
@@ -454,7 +477,7 @@ export function resolveResultJob(cwd, reference) {
  */
 export function resolveTaskSourceJob(cwd, reference, { action, excludeJobId = null } = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const allJobs = sortJobsNewestFirst(reconcileStaleJobs(workspaceRoot)).filter((job) => job.id !== excludeJobId);
+  const allJobs = listJobsForTaskSource(workspaceRoot).filter((job) => job.id !== excludeJobId);
   const review = allJobs.find((job) => job.jobClass !== "task" && job.id === reference);
   if (review) {
     throw new Error(`Job ${review.id} is a review; --${action} continues rescue jobs.`);
