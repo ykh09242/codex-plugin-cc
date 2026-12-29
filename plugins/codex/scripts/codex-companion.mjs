@@ -2107,16 +2107,25 @@ async function handleClear(argv) {
   let plans = null;
   if (options["archive-threads"] || options["delete-threads"]) {
     plans = targets.map((target) => clear(target, { dryRun: true }));
-    const keptJobs = plans.flatMap((plan) => plan.remaining);
+    const keptThreads = new Set();
+    const protectThreads = ({ workspaceRoot, stateDir }, remaining) => withPinnedWorkspaceStateDir(workspaceRoot, stateDir, () => {
+      for (const job of remaining ?? reconcileStaleJobs(workspaceRoot, { dryRun: true })) {
+        const active = isActiveJobStatus(job.status);
+        // A worker may have saved its thread only in its own file. A live PID
+        // precludes marking it finished, but its thread still needs protection.
+        const threadId = job.threadId ?? (active ? readStoredJob(workspaceRoot, job.id)?.threadId : null);
+        if (threadId) keptThreads.add(threadId);
+        if (active && job.resumedFrom?.threadId) keptThreads.add(job.resumedFrom.threadId);
+        if (active && job.forkedFrom?.threadId) keptThreads.add(job.forkedFrom.threadId);
+      }
+    });
+    plans.forEach((plan, index) => protectThreads(targets[index], plan.remaining));
     if (reference) {
       const { workspaceRoot, stateDir } = targets[0];
       for (const dir of listAlternateWorkspaceStateDirs(workspaceRoot, stateDir)) {
-        keptJobs.push(...withPinnedWorkspaceStateDir(workspaceRoot, dir, () => reconcileStaleJobs(workspaceRoot, { dryRun: true })));
+        protectThreads({ workspaceRoot, stateDir: dir });
       }
     }
-    const keptThreads = new Set(keptJobs.flatMap((job) =>
-      isActiveJobStatus(job.status) ? [job.threadId, job.resumedFrom?.threadId, job.forkedFrom?.threadId] : [job.threadId]
-    ).filter(Boolean));
     const outcome = { done: [], failed: [], skipped: [] };
     const handled = new Set();
     for (const [index, plan] of plans.entries()) {

@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 
 import { installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, deadPid, initTaskRepo, isolatedEnv, readFakeState, resolveStateDirFor } from "./runtime-helpers.mjs";
+import { SCRIPT, initTaskRepo, isolatedEnv, readFakeState, resolveStateDirFor } from "./runtime-helpers.mjs";
 import { withoutProgressLines } from "../plugins/codex/scripts/lib/command-output.mjs";
 
 function setup() {
@@ -239,6 +239,10 @@ for (const [command, checkResult] of [
   });
 }
 
+// The old worker predates this boot and its PID now belongs to the test runner.
+// A PID from a freshly exited child could be reused by any concurrent command.
+const previousWorker = { status: "running", pid: process.pid, worker: null, startedAt: new Date(0).toISOString() };
+
 function setupInterruptedAliasFinish() {
   const workspace = setupAliasedWorkspace();
   const { cwd, runTask } = workspace;
@@ -252,7 +256,7 @@ function setupInterruptedAliasFinish() {
   const legacyIndex = path.join(legacyDir, "state.json");
   const legacy = JSON.parse(fs.readFileSync(legacyIndex, "utf8"));
   const finished = JSON.parse(fs.readFileSync(path.join(legacyDir, "jobs", `${original.jobId}.json`), "utf8"));
-  Object.assign(legacy.jobs[0], { status: "running", pid: deadPid(), worker: null, completedAt: null });
+  Object.assign(legacy.jobs[0], previousWorker, { completedAt: null });
   const initialIndex = JSON.stringify(legacy);
   fs.writeFileSync(legacyIndex, initialIndex);
   return { ...workspace, original, latest, finished, legacyIndex, initialIndex };
@@ -335,7 +339,7 @@ for (const [flag, outcome, field] of [
       // The index write was interrupted. Only the finished job file knows the thread.
       const file = path.join(legacyDir, "state.json");
       const state = JSON.parse(fs.readFileSync(file));
-      Object.assign(state.jobs[0], { status: "running", pid: deadPid(), worker: null, threadId: null });
+      Object.assign(state.jobs[0], previousWorker, { threadId: null });
       fs.writeFileSync(file, JSON.stringify(state));
     } else {
       // The old alias disappeared before a named clear from another repository.
@@ -346,6 +350,28 @@ for (const [flag, outcome, field] of [
     assert.equal(response.status, 0, response.stderr);
     assert.deepEqual(JSON.parse(response.stdout)[outcome].skipped, [original.threadId]);
     assert.equal(readFakeState(bin)[field], undefined);
+  });
+}
+
+for (const named of [true, false]) {
+  test(`clear ${named ? "by id" : "by workspace"} protects a thread known only to a job file while its PID is live`, () => {
+    const workspace = setupAliasedWorkspace();
+    const { cwd, env, runTask, bin } = workspace;
+    const { original, canonicalDir, legacyDir } = seedLegacyAliasHistory(workspace);
+    fs.mkdirSync(canonicalDir);
+    const resumed = JSON.parse(runTask(cwd, "--resume", original.jobId, "more").stdout);
+    assert.equal(resumed.threadId, original.threadId);
+    const file = path.join(legacyDir, "state.json");
+    const state = JSON.parse(fs.readFileSync(file));
+    // The final file was saved before the index. We cannot tell if the worker is still finishing.
+    Object.assign(state.jobs[0], { status: "running", pid: process.pid, worker: null, threadId: null, completedAt: null });
+    fs.writeFileSync(file, JSON.stringify(state));
+    const args = named ? [resumed.jobId, "--delete-threads"] : ["--archive-threads"];
+    const response = run(process.execPath, [SCRIPT, "clear", ...args, "--json"], { cwd, env });
+    assert.equal(response.status, 0, response.stderr);
+    assert.deepEqual(JSON.parse(response.stdout)[named ? "deletion" : "archive"].skipped, [original.threadId]);
+    assert.equal(readFakeState(bin)[named ? "deletedThreads" : "archivedThreads"], undefined);
+    assert.equal(JSON.parse(fs.readFileSync(file)).jobs[0].status, "running");
   });
 }
 
