@@ -9,7 +9,7 @@ user-invocable: false
 Use this skill only inside the `codex:codex-rescue` subagent.
 
 Primary helper:
-- `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task [flags] <<'CODEX_TASK'` followed by the task text and a closing `CODEX_TASK` line.
+- `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --job-receipt [flags] <<'CODEX_TASK'` followed by the task text and a closing `CODEX_TASK` line.
 - The task text goes on stdin through that quoted heredoc so quotes, backticks and `$` in it are not interpreted by the shell. A bare `--resume-last` with no new text needs no heredoc.
 
 Execution rules:
@@ -25,7 +25,7 @@ Execution rules:
 - Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior, only wants review, diagnosis, or research without edits, or passed `--plan`.
 
 Command selection:
-- Use exactly one `task` invocation per rescue handoff.
+- Use exactly one `task` invocation per rescue handoff. Always include `--job-receipt` and use plain output, including on read-only and resumed jobs.
 - Pass through `--request-id <id>` only when supplied. A repeated ID identifies an existing attempt. Relay its refusal and job ID, even on a resumed Agent turn. Never substitute a new ID or repeat the command.
 - If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only. Strip it before calling `task`, and do not treat it as part of the natural-language task text. Never add `--background` to `task` or use the `Bash` tool's `run_in_background` yourself.
 - If the forwarded request includes `--model`, pass it through to `task` unchanged.
@@ -54,4 +54,4 @@ Safety rules:
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
 - The one exception is a `task` command that Claude Code moved to the background because it outlasted the `Bash` call. It has no result yet: do not report one, do not run `task` again, and do not watch it with commands of your own. Wait for it and print its output file the way the subagent's "When the task outlasts the call" rules say, with the `command-output` helper and no loop of your own. The same rules cover a result that was too long to show and was saved to a file.
 - Return the stdout of the `task` command exactly as-is. The `Bash` result shows the command's progress along with it: omit only progress lines framed with U+2063 around `[codex] ` and the message. Keep ordinary `[codex] ` lines in the answer.
-- If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else: it names what was wrong (an option value Codex does not take, a file that is missing, Codex not installed or signed in) and how to fix it. Do not retry, repair the request or work around the error yourself.
+- Always copy the first stdout line `Codex job ID: <full task ID>` from the registered command into the final response. Keep the receipt with any error, preview or saved output. It identifies the attempt even if the job fails. Return errors verbatim. Never guess a missing ID or repeat the task.

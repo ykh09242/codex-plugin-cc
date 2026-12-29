@@ -34,11 +34,11 @@ export const COMMAND_OPTIONS = {
   },
   task: {
     usage:
-      "task [--background] [--request-id <id>] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--output-schema <file>] [--reasoning-summary <auto|concise|detailed|none>] [--resume-last [job-id]|--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <effort>] [--prompt-file <file>] [--json] [prompt]",
+      "task [--background] [--request-id <id>] [--job-receipt] [--write] [--sandbox <read-only|workspace-write|danger-full-access>|--permissions <profile>] [--network] [--allow-git] [--auto-review] [--goal] [--goal-budget <tokens>] [--speed <fast|standard>] [--plan] [--keep-processes] [--image <file>]... [--output-schema <file>] [--reasoning-summary <auto|concise|detailed|none>] [--resume-last [job-id]|--resume [job-id]|--fresh|--fork [job-id]] [--model <model>] [--effort <effort>] [--prompt-file <file>] [--json] [prompt]",
     valueOptions: ["request-id", "model", "effort", "sandbox", "cwd", "prompt-file", "goal-budget", "speed", "image", "permissions", "output-schema", "reasoning-summary"],
     // Collect request IDs to reject an ambiguous submission instead of keeping the last one.
     repeatableOptions: ["image", "request-id"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "fork", "background", "job-receipt", "network", "allow-git", "auto-review", "goal", "plan", "keep-processes"]
   },
   transfer: {
     usage: "transfer [--source <claude-jsonl>] [--json]",

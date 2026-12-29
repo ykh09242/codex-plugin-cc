@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.0
+
+- The rescue agent now calls `task --job-receipt`. Once a job registers, its full ID appears on the first line above the answer. The line survives progress filtering, including when Claude Code saves the output or moves the command to the background.
+- For a truncated answer, the agent points to `/codex:result <job-id>` using the original ID. If the ID cannot be established, recovery stays on hold. A receipt confirms registration only.
+- Direct companion calls retain their existing output unless you opt in to the receipt. JSON output, detached launches and stored answers keep their existing formats.
+
 ## 1.6.0
 
 - The companion's `task` command accepts an optional `--request-id`. Reusing it in the same workspace returns the original job ID and refuses a second launch while the job or its files are retained. Use a new ID for intentional rework.

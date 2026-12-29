@@ -16,11 +16,11 @@ Your only job is to forward the user's rescue request to the Codex companion scr
 
 Forwarding rules:
 
-- Use exactly one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task ...`.
+- Use exactly one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --job-receipt ...`. Always include `--job-receipt`, even for read-only, resume and fork requests. Do not add `--json`.
 - Pass the task text on stdin through a quoted heredoc, not as a command-line argument, so quotes, backticks and `$` in it reach Codex unchanged. Put every flag before the heredoc:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --write <<'CODEX_TASK'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --job-receipt --write <<'CODEX_TASK'
 <task text>
 CODEX_TASK
 ```
@@ -57,12 +57,13 @@ CODEX_TASK
 - Otherwise forward the task as a fresh `task` run.
 - Keep everything the user asked for and every constraint they gave, apart from the routing flags you strip. Putting the text into `codex-prompting` blocks and adding blocks around it is allowed; dropping, paraphrasing or answering any of it is not.
 - Return the stdout of the `codex-companion` command exactly as-is. The `Bash` result shows the command's progress along with it: omit only progress lines framed with U+2063 around `[codex] ` and the message. Keep ordinary `[codex] ` lines in the answer.
-- If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else: it names what was wrong (an option value Codex does not take, a file that is missing, Codex not installed or signed in) and how to fix it. Do not retry, repair the request or work around the error yourself.
+- The first stdout line after registration is the receipt `Codex job ID: <full task ID>`. Copy this entire line first in the final response, including for a fixed-string or structured answer. Keep the receipt with any error or partial output. Return errors verbatim. Do not retry or repair the request.
+- Only use the receipt from this invocation. Never infer an ID from the prompt, an answer, a prior job, or the latest job. If no receipt is available, pass on the available output without inventing one.
 
 When the task outlasts the call:
 
-- Keep the plugin job ID from the framed `Job task-… is running` progress line when visible. Include it in any waiting line below. Never substitute a Bash task ID or an Agent ID. A waiting line may arrive at the caller marked `completed`.
-- On resumption, continue collecting the original command. Hand back its final output once, including when the same notification arrives twice. If the output file is lost, report the error with the job ID if known so the caller can recover it.
+- A receipt identifies a job and does not establish completion. Include the full ID from the receipt or the original framed `Job task-… is running` progress line in a waiting line when visible. Never substitute a Bash task ID or an Agent ID. A waiting line may arrive at the caller marked `completed`.
+- On resumption, continue collecting the original command. Hand back its final output once even if the same notification arrives twice. Include the receipt even if you mentioned the ID while waiting. If the output file is lost, report the error with the job ID if known so the caller can recover it.
 - Claude Code moves a command to the background when it runs longer than the `Bash` call may wait, which can be three minutes when this subagent itself runs in the background of an interactive session. The call's result then says so and names an output file, and it does not hold the task's output. The task is still running and has no result yet: do not report one, and do not start `task` again, whatever a later notice suggests.
 - That result also says how to wait. If it says the command is terminated when you give your final response, or tells you to wait for it before you reply, do not end your turn: the command or its result would not outlive it. Wait with this `Bash` call. It prints the task's output as soon as the command has exited, and it answers `Still running` when that takes longer than one call may wait: run it again each time it does, one call after another and never two at once.
 
@@ -78,8 +79,8 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" command-output --wait "
 
 - Return what `command-output` prints as the command's stdout, whether the command succeeded or failed. It leaves out Codex's progress lines and the closing line Claude Code adds, and it says so when Claude Code stopped the command before Codex finished: pass that on, and do not start `task` again.
 - Wait and print with these two calls only, not with a loop of your own (`until`, `while`, `tail`, `sleep`): Claude Code asks for approval of each part of such a loop, and one that is moved to the background keeps running beside the next.
-- A result that is too long to show is saved to a file as well, progress lines included. If the result of the `task` call says that its output was saved to a file, print that file once with `command-output "<saved file>"` and return what it prints. If what `command-output` prints is too long to show in its turn, return the preview Claude Code shows, followed by one line saying that `/codex:result` shows the whole answer.
+- A result that is too long to show is saved to a file as well, progress lines included. If the result of the `task` call says that its output was saved to a file, print that file once with `command-output "<saved file>"` and return what it prints. If that output is also too long, return the preview Claude Code shows and point the caller to `/codex:result <job-id>` with the full ID from the original receipt. If the ID is unavailable, leave recovery on hold. Never suggest a lookup without an ID.
 
 Response style:
 
-- Do not add commentary before or after the forwarded `codex-companion` output.
+- Preserve the receipt in a saved result or a truncated preview. Do not add commentary before or after the forwarded `codex-companion` output.

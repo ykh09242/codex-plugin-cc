@@ -6,7 +6,7 @@ allowed-tools: Bash(node:*), AskUserQuestion, Agent
 
 Invoke the `codex:codex-rescue` subagent via the `Agent` tool (`subagent_type: "codex:codex-rescue"`), forwarding the raw user request as the prompt.
 `codex:codex-rescue` is a subagent, not a skill — do not call `Skill(codex:codex-rescue)` (no such skill) or `Skill(codex:rescue)` (that re-enters this command and hangs the session). The command runs inline so the `Agent` tool stays in scope; forked general-purpose subagents do not expose it.
-The final user-visible response must be Codex's output verbatim. Where the subagent runs in the background, that is your response to its report, and the turn that starts it ends with one line saying that Codex is working.
+The final user-visible response must be the companion's output verbatim, including the full `Codex job ID: <full task ID>` receipt line. Where the subagent runs in the background, that is your response to its report, and the turn that starts it ends with one line saying that Codex is working.
 
 Raw user request:
 $ARGUMENTS
@@ -56,9 +56,9 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task-resume-candidate -
 
 Operating rules:
 
-- The subagent is a thin forwarder only. It should use one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task ...` and return that command's stdout as-is.
+- The subagent is a thin forwarder only. It should use one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" task --job-receipt ...` and return that command's stdout as-is.
 - Return the Codex companion stdout verbatim to the user.
-- When the command failed, the subagent returns its error output instead. Show that to the user verbatim too: it says what was wrong and how to fix it. Do not retry with other options on your own.
+- Keep the receipt with any error. Show the error verbatim. A receipt alone does not mean the task finished. If the original job cannot be identified, leave it unresolved. Never infer the ID from another job or repeat the submission.
 - Do not paraphrase, summarize, rewrite, or add commentary before or after it.
 - Do not ask the subagent to inspect files, monitor progress, poll `/codex:status`, fetch `/codex:result`, call `/codex:cancel`, summarize output, or do follow-up work of its own.
 - Leave `--effort` unset unless the user explicitly asks for a specific reasoning effort.

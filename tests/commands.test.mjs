@@ -143,7 +143,7 @@ test("rescue command absorbs continue semantics", () => {
   const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
   const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
 
-  assert.match(rescue, /The final user-visible response must be Codex's output verbatim/i);
+  assert.match(rescue, /The final user-visible response must be the companion's output verbatim, including the full/i);
   assert.match(rescue, /allowed-tools:\s*Bash\(node:\*\),\s*AskUserQuestion,\s*Agent/);
   // Regression for #234: `Skill(codex:rescue)` from the main agent recursed
   // because rescue.md named the routing with ambiguous prose ("Route this
@@ -211,7 +211,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /Keep everything the user asked for and every constraint they gave, apart from the routing flags you strip/);
   assert.doesNotMatch(agent, /Preserve the user's task text as-is/);
   assert.match(agent, /Use exactly one `Bash` call/i);
-  assert.match(agent, /task --write <<'CODEX_TASK'\n<task text>\nCODEX_TASK/);
+  assert.match(agent, /task --job-receipt --write <<'CODEX_TASK'\n<task text>\nCODEX_TASK/);
   assert.match(agent, /Never choose `--sandbox danger-full-access` yourself/i);
   assert.match(agent, /Pass `--network`, `--allow-git` and `--auto-review` through when the request includes them, and never add them yourself/i);
   assert.match(runtimeSkill, /quoted heredoc/i);
@@ -237,11 +237,14 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /omit only progress lines framed with U\+2063.*Keep ordinary `\[codex\] ` lines in the answer/);
   assert.match(runtimeSkill, /omit only progress lines framed with U\+2063.*Keep ordinary `\[codex\] ` lines in the answer/);
   // A failed command's error says what to fix (a bad option value, a missing file), so it is passed on.
-  assert.match(agent, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
-  assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return the command's error output exactly as-is and nothing else/i);
+  for (const source of [agent, runtimeSkill, rescue]) {
+    assert.match(source, /--job-receipt/);
+    assert.match(source, /Codex job ID: /);
+    assert.match(source, /keep the receipt.*error/i);
+  }
   assert.doesNotMatch(agent, /return nothing/i);
   assert.doesNotMatch(runtimeSkill, /return nothing/i);
-  assert.match(rescue, /When the command failed, the subagent returns its error output instead\. Show that to the user verbatim too/);
+  assert.match(rescue, /Show the error verbatim/i);
   assert.match(agent, /codex-prompting/);
   assert.match(agent, /only to shape the user's request into a better-structured Codex prompt before forwarding it: blocks around their words, not a shorter or reworded request/i);
   assert.match(agent, /Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work/i);
@@ -345,7 +348,8 @@ test("rescue forwarder waits for a task that Claude Code moved to the background
   assert.match(agent, /which can be three minutes when this subagent itself runs in the background of an interactive session\./);
   // An answer too long to show comes back as a preview and a file that still has the progress lines.
   assert.match(agent, /print that file once with `command-output "<saved file>"` and return what it prints/);
-  assert.match(agent, /return the preview Claude Code shows, followed by one line saying that `\/codex:result` shows the whole answer/);
+  assert.match(agent, /return the preview Claude Code shows.*`\/codex:result <job-id>`.*full ID from the original receipt/);
+  assert.match(agent, /If the ID is unavailable, leave recovery on hold/);
   // The ban on reading files and polling stays, with this one exception named beside it.
   assert.match(agent, /The one exception is a `task` command that Claude Code moved to the background/);
   assert.match(runtimeSkill, /The one exception is a `task` command that Claude Code moved to the background/);
@@ -425,7 +429,7 @@ test("internal docs use task terminology for rescue runs", () => {
   const promptingSkill = read("skills/codex-prompting/SKILL.md");
   const promptRecipes = read("skills/codex-prompting/references/codex-prompt-recipes.md");
 
-  assert.match(runtimeSkill, /codex-companion\.mjs" task \[flags\] <<'CODEX_TASK'/);
+  assert.match(runtimeSkill, /codex-companion\.mjs" task --job-receipt \[flags\] <<'CODEX_TASK'/);
   assert.match(runtimeSkill, /Use `task` for every rescue request/i);
   assert.match(runtimeSkill, /task --resume-last/i);
   assert.match(promptingSkill, /Use `task` when the task is diagnosis/i);
