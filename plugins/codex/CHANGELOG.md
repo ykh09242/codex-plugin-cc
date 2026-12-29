@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- The companion's `task` command accepts an optional `--request-id`. Reusing it in the same workspace returns the original job ID and refuses a second launch while the job or its files are retained. Use a new ID for intentional rework.
+- Foreground `task --json` results include the job, thread and turn IDs. If Claude Code moves a command to the background or a wait times out, use the job ID with `status --wait` and `result` to collect the outcome.
+- A lost start reply no longer causes a turn to be sent again. When the plugin cannot confirm a queued follow-up, it reports the uncertainty and keeps any earlier answer separate. Check the thread and queue before retrying.
+- Job controls consult histories under older aliases of the same workspace. Cancellation and session cleanup recheck thread ownership. A shared runtime that cannot confirm cleanup keeps its command ownership records. Clearing one job protects threads still referenced by another.
+- Undo rechecks files for concurrent edits and verifies new backups against their checksums. If a directory restore is interrupted, undo reports where it preserved copies that may still receive edits.
+
 ## 1.5.4
 
 - Writable Git rescue jobs ask Codex to use its patch tool for text edits, including new files. The guidance travels separately from the user's request and images.
