@@ -52,6 +52,12 @@ function buildJsonRpcError(code, message, data) {
   return data === undefined ? { code, message } : { code, message, data };
 }
 
+function forwardError(method, error) {
+  // A synthesized RPC error must not look like Codex refused a message.
+  const uncertain = error.rpcCode == null && (method === "turn/steer" || method === "thread/queue/add");
+  return buildJsonRpcError(error.rpcCode ?? -32000, error.message, uncertain ? { deliveryUnknown: true } : error.data?.data);
+}
+
 function send(socket, message) {
   if (socket.destroyed) {
     return;
@@ -704,7 +710,7 @@ async function main() {
           } catch (error) {
             send(socket, {
               id: message.id,
-              error: buildJsonRpcError(error.rpcCode ?? -32000, error.message, error.data?.data)
+              error: forwardError(message.method, error)
             });
           }
           continue;
@@ -755,7 +761,7 @@ async function main() {
         } catch (error) {
           send(socket, {
             id: message.id,
-            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message, error.data?.data)
+            error: forwardError(message.method, error)
           });
         } finally {
           if (pending) {

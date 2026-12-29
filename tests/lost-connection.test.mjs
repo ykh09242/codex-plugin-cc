@@ -35,6 +35,24 @@ test("a run fails with Codex's reason when its own app-server exits mid-turn", (
   assert.match(job.errorMessage, /exited unexpectedly \(exit 3\)/);
 });
 
+test("a foreground JSON task identifies the registered job even if the connection dies", () => {
+  const repo = initTaskRepo();
+  const bin = makeTempDir();
+  installFakeCodex(bin);
+  const env = { ...buildEnv(bin), CLAUDE_PLUGIN_DATA: makeTempDir() };
+  const crash = run("node", [SCRIPT, "task", "--json", "crash the app server"], { cwd: repo, env });
+  assert.equal(crash.status, 1);
+  assert.match(crash.stderr, /exited unexpectedly/);
+  const payload = JSON.parse(crash.stdout);
+  assert.equal(payload.status, 1);
+  assert.match(payload.jobId, /^task-/);
+  const job = readJob(repo, env, payload.jobId);
+  assert.equal(job.status, "failed");
+  assert.equal(payload.threadId, job.threadId ?? null);
+  assert.equal(payload.turnId, job.turnId ?? null);
+  assert.match(payload.errorMessage, /exited unexpectedly/);
+});
+
 test("a run in the shared runtime fails when its Codex exits mid-turn, and the next run gets a new runtime", async () => {
   const repo = initTaskRepo();
   const binDir = makeTempDir();

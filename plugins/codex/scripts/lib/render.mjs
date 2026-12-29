@@ -1361,7 +1361,9 @@ export function renderQueueReport(job, outcome, options = {}) {
     lines.push("Another command sent or removed it first, or Codex had already started it as a turn.", "");
   }
   const changed = options.dropping || options.sending;
-  if (outcome.queued.length === 0) {
+  if (outcome.warning) {
+    lines.push(outcome.warning);
+  } else if (outcome.queued.length === 0) {
     lines.push(`Nothing ${changed ? "else " : ""}is queued for ${job.id}.`);
   } else {
     lines.push(`Queued for ${job.id}, in the order Codex starts them as new turns:`);

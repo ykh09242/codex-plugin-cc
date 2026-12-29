@@ -378,7 +378,15 @@ async function handleSessionEnd(input) {
     const { stopJobsInSharedRuntime } = await import("./lib/codex.mjs");
     await within(
       sessionEndWaitMs(SESSION_END_STAYING_RUNTIME_WAIT_MS, SESSION_END_EXIT_RESERVE_MS),
-      stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs),
+      stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs, (id) => {
+        // Connecting to the runtime may have outlasted the previous owner.
+        // Recheck under the same thread lock a resume takes before loading.
+        const latest = readJobs(cwd, sessionId);
+        return latest && !latest.some((job) => job.sessionId !== sessionId && (
+          keptProcessThreads(job).includes(id) ||
+          (isActiveJob(job) && (job.threadId === id || job.resumedFrom?.threadId === id))
+        ));
+      }),
       null
     );
     return;

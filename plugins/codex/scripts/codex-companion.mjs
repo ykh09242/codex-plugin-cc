@@ -1565,12 +1565,33 @@ async function runForegroundCommand(job, runner, options = {}) {
     logFile: options.logFile,
     stderr: !options.json
   });
+  let registered = false;
   const execution = await runTrackedJob(job, () => {
+    registered = true;
     if (job.kind === "task" && process.env.CLAUDE_PID && !options.json) {
       progress(`Job ${job.id} is running. Check /codex:status ${job.id}.`);
     }
     return runner(progress);
-  }, { logFile });
+  }, { logFile }).catch((error) => {
+    // Even a lost connection can leave edits behind. Identify the registered
+    // attempt for callers without changing stderr or the exit status.
+    if (registered && job.kind === "task" && options.json) {
+      let stored;
+      try {
+        stored = readStoredJob(job.workspaceRoot, job.id);
+      } catch {
+        // A concurrent recording failure must not mask the original error.
+      }
+      outputResult({
+        status: 1,
+        jobId: job.id,
+        threadId: stored?.threadId ?? null,
+        turnId: stored?.turnId ?? null,
+        errorMessage: error instanceof Error ? error.message : String(error)
+      }, true);
+    }
+    throw error;
+  });
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
@@ -1607,10 +1628,13 @@ function enqueueBackgroundTask(cwd, job, request) {
     logFile,
     request
   };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  // Do not put the launcher's pid in the worker slot: a cancel must never
-  // signal the parent. A late child must claim a still-queued job under lock.
-  upsertJob(job.workspaceRoot, { ...queuedRecord, launcher: { pid: process.pid, pidNamespace: readPidNamespace() } });
+  // Recovery discovers jobs from the index. Publish its launcher first so a
+  // crash during either write is recoverable. A cancel cannot split the pair.
+  const launcher = { pid: process.pid, pidNamespace: readPidNamespace() };
+  withStateLock(job.workspaceRoot, () => {
+    upsertJob(job.workspaceRoot, { ...queuedRecord, launcher });
+    writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+  });
 
   const child = spawnDetachedTaskWorker(cwd, job.id);
   if (child.pid) {
@@ -2130,14 +2154,50 @@ async function handleClear(argv) {
   outputCommandResult(report, renderClearReport(report), options.json);
 }
 
+// Runtime connections can outlast a job. Test both records under the thread's
+// queue lock before using a newer turn on behalf of the original job.
+function jobControlOwner(workspaceRoot, job, existing) {
+  return {
+    workerPid: job.pid ?? existing.pid,
+    workerNamespace: (job.worker ?? existing.worker)?.pidNamespace,
+    isCurrent: () => {
+      const indexed = listJobs(workspaceRoot).find((entry) => entry.id === job.id);
+      const stored = readStoredJob(workspaceRoot, job.id);
+      if (!indexed && !["completed", "failed"].includes(stored?.status)) {
+        throw new Error(`Job ${job.id} disappeared. Check its status before retrying.`);
+      }
+      return isActiveJobStatus(indexed?.status) && (!stored || isActiveJobStatus(stored.status));
+    }
+  };
+}
+
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, "cancel");
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
-  const { workspaceRoot, job } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
+  const { workspaceRoot, job: selected } = await withJobWorkspace(cwd, reference, (lookupCwd) =>
     resolveCancelableJob(lookupCwd, reference, { env: process.env })
   );
+  let job = selected;
+  if (job.status === "queued") {
+    // A worker can claim the job after lookup. Either stop the claim under
+    // its lock, or cancel the actual worker with the identity it published.
+    const stopped = withStateLock(workspaceRoot, () => {
+      job = listJobs(workspaceRoot).find((entry) => entry.id === selected.id);
+      if (!job) {
+        throw new Error(`Job ${selected.id} disappeared during cancellation. Check its status before retrying.`);
+      }
+      if (job.status === "running") {
+        return false;
+      }
+      finishCancellation(workspaceRoot, job, readStoredJob(workspaceRoot, job.id) ?? {}, options, {
+        attempted: false, interrupted: false
+      });
+      return true;
+    });
+    if (stopped) return;
+  }
   const existing = readStoredJob(workspaceRoot, job.id) ?? {};
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
@@ -2148,56 +2208,54 @@ async function handleCancel(argv) {
   const pauseGoal = Boolean(job.goal ?? existing.goal ?? existing.request?.goal);
   const interruptSentAt = Date.now();
   const alreadyFinished = ["completed", "failed"].includes(existing.status);
-  const interrupt = alreadyFinished ? { attempted: false, interrupted: false } : await interruptAppServerTurn(interruptCwd, {
-    threadId,
-    turnId,
-    pauseGoal,
-    stopBackground: true,
-    endpoint: jobRuntimeEndpoint(job, existing),
-    workerPid: job.pid ?? existing.pid,
-    workerNamespace: (job.worker ?? existing.worker)?.pidNamespace,
-    isCurrent: () => {
-      // The connect can outlast the job. Recheck both records before touching the thread,
-      // including when the worker managed to write only one of its two final records.
-      const indexed = listJobs(workspaceRoot).find((entry) => entry.id === job.id);
-      const stored = readStoredJob(workspaceRoot, job.id);
-      if (!indexed && !["completed", "failed"].includes(stored?.status)) {
-        throw new Error(`Job ${job.id} disappeared during cancellation. Check its status before retrying.`);
-      }
-      return isActiveJobStatus(indexed?.status) && (!stored || isActiveJobStatus(stored.status));
+  let releaseQueue;
+  try {
+    const interrupt = alreadyFinished ? { attempted: false, interrupted: false } : await interruptAppServerTurn(interruptCwd, {
+      threadId,
+      turnId,
+      pauseGoal,
+      stopBackground: true,
+      endpoint: jobRuntimeEndpoint(job, existing),
+      holdQueue: (release) => { releaseQueue = release; },
+      ...jobControlOwner(workspaceRoot, job, existing)
+    });
+    if (interrupt.attempted) {
+      logJobAction(
+        job.logFile,
+        interrupt.interrupted
+          ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
+          : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
+      );
     }
-  });
-  if (interrupt.attempted) {
-    logJobAction(
-      job.logFile,
-      interrupt.interrupted
-        ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
-        : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
-    );
-  }
-  const droppedFollowUps = interrupt.droppedFollowUps ?? [];
-  for (const text of droppedFollowUps) {
-    logJobAction(job.logFile, `Follow-up removed with the cancel, before Codex started it: ${text}`);
-  }
+    for (const text of interrupt.droppedFollowUps ?? []) {
+      logJobAction(job.logFile, `Follow-up removed with the cancel, before Codex started it: ${text}`);
+    }
 
-  // A worker whose Codex runs in the shared broker may have started that broker, which other
-  // jobs and commands still use: on Windows, end the worker without the processes below it.
-  const sharedRuntime =
-    interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
-  // Only the worker is stopped. It often ends with its turn, while the interrupt above was on
-  // its way, and its process id can be another process's by now.
-  const workerStop = alreadyFinished || interrupt.inactive
-    ? { attempted: false }
-    : terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
-  if (workerStop.attempted) {
-    await waitForProcessExit(job.pid);
+    // A worker whose Codex runs in the shared broker may have started that broker, which other
+    // jobs and commands still use: on Windows, end the worker without the processes below it.
+    const sharedRuntime =
+      interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
+    // Only the worker is stopped. It often ends with its turn, while the interrupt above was on
+    // its way, and its process id can be another process's by now.
+    const workerStop = alreadyFinished || interrupt.inactive
+      ? { attempted: false }
+      : terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
+    if (workerStop.attempted) {
+      await waitForProcessExit(job.pid);
+    }
+    // A worker in another process namespace was not signalled. The job is cancelled all the same:
+    // nothing else clears the record of such a job once its worker is gone. The report says what
+    // was not done. With its turn interrupted the worker ends by itself; otherwise it may still run.
+    // Its own last record leaves the cancel in place when its run then fails, as an interrupted run
+    // does, and replaces it when the run completes after all (see runAsWorker).
+    finishCancellation(workspaceRoot, job, existing, options, interrupt, interruptSentAt, Boolean(workerStop.elsewhere));
+  } finally {
+    releaseQueue?.();
   }
-  // A worker in another process namespace was not signalled. The job is cancelled all the same:
-  // nothing else clears the record of such a job once its worker is gone. The report says what
-  // was not done. With its turn interrupted the worker ends by itself; otherwise it may still run.
-  // Its own last record leaves the cancel in place when its run then fails, as an interrupted run
-  // does, and replaces it when the run completes after all (see runAsWorker).
-  const workerNotSignalled = Boolean(workerStop.elsewhere);
+}
+
+function finishCancellation(workspaceRoot, job, existing, options, interrupt, interruptSentAt = null, workerNotSignalled = false) {
+  const droppedFollowUps = interrupt.droppedFollowUps ?? [];
 
   // The job may have finished while the interrupt was on its way: its worker then recorded the
   // result, which a cancel must not write over. Decide under the state lock, from what is stored
@@ -2357,7 +2415,7 @@ async function handleAsk(argv) {
   if (!answer.answered) {
     throw new Error(`Could not ask ${job.id}: ${answer.detail}`);
   }
-  appendLogLine(job.logFile, `Asked by user (not added to the thread): ${question}`);
+  logJobAction(job.logFile, `Asked by user (not added to the thread): ${question}`);
 
   const payload = { jobId: job.id, threadId, turnId: answer.turnId, running, question, answer: answer.text };
   const elsewhere = workspaceRoot !== resolveWorkspaceRoot(cwd) ? workspaceRoot : null;
@@ -2402,7 +2460,7 @@ async function handleUndo(argv) {
   if (!dryRun && !nothingLeft) {
     outcome = applyUndo(undoFile, manifest, plan);
     if (outcome.restored.length > 0) {
-      appendLogLine(job.logFile, `Undone by user: ${outcome.restored.map((entry) => entry.path).join(", ")}`);
+      logJobAction(job.logFile, `Undone by user: ${outcome.restored.map((entry) => entry.path).join(", ")}`);
       // The job's Codex runs in the broker of the repository that started it.
       const noteCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
       thread = await noteUndoInThread(noteCwd, {
@@ -2486,6 +2544,7 @@ async function handleSteer(argv) {
   // job's own when that broker was taken as it started.
   const steerCwd = workspaceRoot !== resolveWorkspaceRoot(cwd) && fs.existsSync(workspaceRoot) ? workspaceRoot : cwd;
   const endpoint = jobRuntimeEndpoint(job, existing);
+  const owner = jobControlOwner(workspaceRoot, job, existing);
   if (queue && goal) {
     throw new Error(`Job ${job.id} is working toward a goal, which starts its own turns; steer it without --queue.`);
   }
@@ -2493,6 +2552,7 @@ async function handleSteer(argv) {
   if (managesQueue) {
     const outcome = await manageQueuedFollowUps(steerCwd, {
       threadId,
+      owner,
       drop: unqueue,
       edit: editTarget !== null ? { target: editTarget, message } : null,
       sendNow,
@@ -2503,18 +2563,19 @@ async function handleSteer(argv) {
       throw new Error(`Could not ${action} the queued messages of ${job.id}: ${outcome.detail}`);
     }
     for (const entry of outcome.dropped) {
-      appendLogLine(job.logFile, `Follow-up removed by user: ${entry.text}`);
+      logJobAction(job.logFile, `Follow-up removed by user: ${entry.text}`);
     }
     if (outcome.edited) {
-      appendLogLine(job.logFile, `Follow-up edited by user: ${outcome.edited.previous} -> ${outcome.edited.text}`);
+      logJobAction(job.logFile, `Follow-up edited by user: ${outcome.edited.previous} -> ${outcome.edited.text}`);
     }
     for (const entry of outcome.sent) {
-      appendLogLine(job.logFile, `Follow-up sent into the running turn by user: ${entry.text}`);
+      logJobAction(job.logFile, `Follow-up sent into the running turn by user: ${entry.text}`);
     }
     const payload = {
       jobId: job.id,
       threadId,
       queued: outcome.queued,
+      ...(outcome.warning ? { warning: outcome.warning } : {}),
       ...(unqueue !== null ? { dropped: outcome.dropped } : {}),
       ...(editTarget !== null ? { edited: outcome.edited } : {}),
       ...(sendNow !== null ? { sent: outcome.sent } : {}),
@@ -2533,6 +2594,7 @@ async function handleSteer(argv) {
   if (changesSettings) {
     const change = await changeAppServerSettings(steerCwd, {
       threadId,
+      owner,
       model,
       effort,
       speed,
@@ -2558,13 +2620,13 @@ async function handleSteer(argv) {
     // --queue waits for the current turn to end and has Codex start a new one with the message;
     // without it, Codex reads the message at its next step in the turn that is running.
     const steer = queue
-      ? await queueAppServerFollowUp(steerCwd, { threadId, message, endpoint })
-      : await steerAppServerTurn(steerCwd, { threadId, turnId, message, endpoint });
+      ? await queueAppServerFollowUp(steerCwd, { threadId, message, endpoint, owner })
+      : await steerAppServerTurn(steerCwd, { threadId, turnId, message, endpoint, owner });
     if (!steer.sent) {
       const changed = settings ? " The settings change went through." : "";
       throw new Error(`Could not ${queue ? "queue" : "send"} the message to ${job.id}: ${steer.detail}${changed}`);
     }
-    appendLogLine(job.logFile, queue ? `Follow-up queued by user: ${message}` : `Steered by user: ${message}`);
+    logJobAction(job.logFile, queue ? `Follow-up queued by user: ${message}` : `Steered by user: ${message}`);
   }
 
   const payload = {

@@ -365,6 +365,14 @@ function readFileRetrying(filePath, { retryUntil = Infinity, retries = RENAME_RE
 }
 
 function normalizeState(parsed) {
+  const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : [];
+  for (const job of jobs) {
+    // Until a worker claims its record, the child's PID came from the
+    // launcher. An observer in another namespace must never signal it.
+    if (job?.status === "queued" && job.pid && !job.worker && job.launcher?.pidNamespace) {
+      job.worker = { pidNamespace: job.launcher.pidNamespace };
+    }
+  }
   return {
     ...defaultState(),
     ...parsed,
@@ -372,7 +380,7 @@ function normalizeState(parsed) {
       ...defaultState().config,
       ...(parsed.config ?? {})
     },
-    jobs: Array.isArray(parsed.jobs) ? parsed.jobs : []
+    jobs
   };
 }
 

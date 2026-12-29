@@ -203,6 +203,9 @@ export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_
         return lines.slice(-maxLines);
       }
     }
+  } catch {
+    // A log may become unreadable after open. It is only a preview.
+    return [];
   } finally {
     fs.closeSync(fd);
   }

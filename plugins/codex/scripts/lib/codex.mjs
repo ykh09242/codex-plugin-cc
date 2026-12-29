@@ -2658,6 +2658,22 @@ function claimThreadLock(threadId, scope) {
   return release;
 }
 
+// Call under the queue lock, which also guards a resume. A previous worker
+// can release the run lock before it finishes saving its result.
+function verifyThreadOwner(threadId, owner) {
+  if (!owner) return;
+  if (owner.isCurrent && !owner.isCurrent()) {
+    throw new Error("The original job is no longer active. Check its status.");
+  }
+  const runPath = threadLockPath(threadId, "run");
+  const run = inspectLock(runPath);
+  const otherNamespace = owner.workerNamespace && run.pidNamespace && owner.workerNamespace !== run.pidNamespace;
+  const otherOwner = run.holder && !run.stale && (run.owner !== owner.workerPid || otherNamespace);
+  if (otherOwner || (!run.holder && fs.existsSync(runPath))) {
+    throw new Error(`Cannot confirm which job owns thread ${threadId}. Check its status and try again.`);
+  }
+}
+
 // Cancellation and session teardown make a best effort. Before resuming, an unchecked queue
 // could launch an unrelated turn, so require an idle thread and verify every removal.
 async function dropQueuedFollowUps(client, threadId, { beforeResume = false, queueLocked = beforeResume, timeoutMs = BROKER_BUSY_RETRY_MS } = {}) {
@@ -2729,7 +2745,7 @@ export function describeDroppedFollowUps(texts) {
 // The session-end hook has a few seconds in all.
 const SESSION_END_RETRY = { timeoutMs: 1000 };
 
-export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
+export async function stopJobsInSharedRuntime(cwd, endpoint, jobs, canStop = (_threadId) => true) {
   const targets = (jobs ?? []).filter((job) => job?.threadId || job?.keptProcessThreads?.length > 0);
   if (!endpoint || targets.length === 0) {
     return;
@@ -2737,23 +2753,43 @@ export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
   let client = null;
   try {
     client = await CodexAppServerClient.connect(cwd, { brokerEndpoint: endpoint });
+    // A short queue operation can outlive the session's worker. Share one
+    // retry budget across all threads so a busy one cannot stall the hook.
+    const retryUntil = Date.now() + 250;
     for (const job of targets) {
       const threadId = job.threadId ?? null;
       const active = job.status === "queued" || job.status === "running";
-      if (threadId && active) {
-        if (job.goal) {
-          await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
-        }
-        const turnId = (await readRunningTurnId(client, threadId)) ?? job.turnId ?? null;
-        if (turnId) {
-          await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId }, SESSION_END_RETRY).catch(() => {});
-        }
-        // Messages queued for the job would otherwise start as turns of their own on a later resume.
-        await dropQueuedFollowUps(client, threadId, SESSION_END_RETRY);
-      }
-      // Its own thread, and the threads (its subagents' too) a finished --keep-processes job left commands running in.
       for (const id of new Set([...(active && threadId ? [threadId] : []), ...(job.keptProcessThreads ?? [])])) {
-        await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId: id }, SESSION_END_RETRY).catch(() => {});
+        let release;
+        try {
+          const queue = threadLockPath(id, "queue");
+          release = tryAcquireLock(queue);
+          while (!release && Date.now() < retryUntil) {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            release = tryAcquireLock(queue);
+          }
+          if (!release) {
+            process.stderr.write(`[codex] Could not confirm cleanup of thread ${id}. Its queue is still busy.\n`);
+            continue;
+          }
+          if (!canStop(id)) continue;
+          verifyThreadOwner(id, { workerPid: job.pid, workerNamespace: job.worker?.pidNamespace });
+          if (active && id === threadId) {
+            if (job.goal) {
+              await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
+            }
+            const turnId = (await readRunningTurnId(client, threadId)) ?? job.turnId ?? null;
+            if (turnId) {
+              await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId }, SESSION_END_RETRY).catch(() => {});
+            }
+            await dropQueuedFollowUps(client, id, { ...SESSION_END_RETRY, queueLocked: true });
+          }
+          await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId: id }, SESSION_END_RETRY);
+        } catch {
+          // A busy or transferred thread must not prevent cleanup of the rest.
+        } finally {
+          release?.();
+        }
       }
     }
   } catch {
@@ -2765,7 +2801,7 @@ export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
 
 export async function interruptAppServerTurn(cwd, {
   threadId, turnId, pauseGoal = false, stopBackground = false, endpoint = null, isCurrent = () => true,
-  workerPid = null, workerNamespace = null
+  workerPid = null, workerNamespace = null, holdQueue = null
 }) {
   if (!threadId || !turnId) {
     return {
@@ -2793,18 +2829,15 @@ export async function interruptAppServerTurn(cwd, {
     // A resume takes this lock before loading the thread. Keep it from the ownership
     // check through cleanup, including while looking up a goal's or follow-up's newer turn.
     releaseQueue = claimThreadLock(threadId, "queue");
+    if (holdQueue) {
+      // The CLI releases this only after it has published the terminal state.
+      holdQueue(releaseQueue);
+      releaseQueue = null;
+    }
     if (!isCurrent()) {
       return { attempted: false, interrupted: false, inactive: true, transport: client?.transport ?? null, detail: "job no longer active" };
     }
-    // A worker releases its run lock before saving its result. Another workspace can
-    // already have taken the thread even while our index still says "running".
-    const runPath = threadLockPath(threadId, "run");
-    const run = inspectLock(runPath);
-    const otherNamespace = workerNamespace && run.pidNamespace && workerNamespace !== run.pidNamespace;
-    const otherOwner = run.holder && !run.stale && (run.owner !== workerPid || otherNamespace);
-    if (otherOwner || (!run.holder && fs.existsSync(runPath))) {
-      throw new Error(`Cannot confirm which job owns thread ${threadId}. Check its status and try again.`);
-    }
+    verifyThreadOwner(threadId, { workerPid, workerNamespace });
     if (!client) {
       return { attempted: availability.available, interrupted: false, transport: null, detail: unavailable };
     }
@@ -2865,7 +2898,7 @@ export async function interruptAppServerTurn(cwd, {
  * Queues a message on a running job's thread (`thread/queue/add`): Codex starts a new turn with it
  * once the current turn ends, and the job, told by the shared broker, waits for that turn too.
  */
-export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint = null }) {
+export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint = null, owner = null }) {
   if (!threadId) {
     return { sent: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
@@ -2876,8 +2909,9 @@ export async function queueAppServerFollowUp(cwd, { threadId, message, endpoint 
   let client = null;
   let release;
   try {
-    release = claimThreadLock(threadId, "queue");
     client = await connectToJobRuntime(cwd, endpoint);
+    release = claimThreadLock(threadId, "queue");
+    verifyThreadOwner(threadId, owner);
     const response = await client.request("thread/queue/add", {
       threadId,
       clientUserMessageId: crypto.randomUUID(),
@@ -2907,6 +2941,10 @@ function queuedSubmissionText(submission) {
     .trim();
 }
 
+function deliveryUnknown(error) {
+  return error?.rpcCode == null || error.data?.data?.deliveryUnknown;
+}
+
 /**
  * The follow-up messages queued on a running job's thread (`thread/queue/list`), in the order Codex
  * starts them. Before listing, it can act on some of them, named as "all", a 1-based position in
@@ -2920,7 +2958,7 @@ function queuedSubmissionText(submission) {
  *   naming the same message, Codex lets one delete it, and the other reports it as `gone`.
  * Returns `{ ok, detail, queued: [{ id, text }], dropped, edited, sent, gone }`.
  */
-export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit = null, sendNow = null, endpoint = null }) {
+export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit = null, sendNow = null, endpoint = null, owner = null }) {
   if (!threadId) {
     return { ok: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
@@ -2935,6 +2973,7 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
       release = claimThreadLock(threadId, "queue");
     }
     client = await connectToJobRuntime(cwd, endpoint);
+    verifyThreadOwner(threadId, owner);
     const inputs = new Map();
     const list = async () =>
       (await listAllPages(client, "thread/queue/list", { threadId })).map((submission) => {
@@ -2992,25 +3031,33 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
             await client.request("turn/steer", { threadId, expectedTurnId: runningTurnId, input });
             sent.push(entry);
           } catch (error) {
+            // Only a definite refusal makes replay safe. A broken connection
+            // can hide an accepted steer, even if the turn is still running.
+            if (deliveryUnknown(error)) {
+              return {
+                ok: false,
+                detail: `Could not confirm delivery of "${entry.text}". Check the turn before retrying. ${readableCodexErrorMessage(error)}`,
+                queued: queued.filter((item) => item.id !== entry.id && !sent.includes(item)),
+                dropped, edited, sent, gone
+              };
+            }
             // It left the queue only to be sent. While the turn still runs it can go back, at
             // the end of the queue; once the turn has ended, queueing it would start a turn no
             // job follows, so the command hands it back to the user instead.
-            let restored = false;
+            let detail = `"${entry.text}" was not sent and is no longer queued; send it again`;
             if (await readRunningTurnId(client, threadId)) {
-              restored = await client
-                .request("thread/queue/add", { threadId, clientUserMessageId: crypto.randomUUID(), input })
-                .then(
-                  () => true,
-                  () => false
-                );
+              try {
+                await client.request("thread/queue/add", { threadId, clientUserMessageId: crypto.randomUUID(), input });
+                detail = `"${entry.text}" is back in the queue, as its last message`;
+              } catch (restoreError) {
+                if (deliveryUnknown(restoreError)) {
+                  detail = `Could not confirm whether "${entry.text}" went back in the queue. Check the queue and turn before retrying.`;
+                }
+              }
             }
             return {
               ok: false,
-              detail: `${readableCodexErrorMessage(error)}. ${
-                restored
-                  ? `"${entry.text}" is back in the queue, as its last message`
-                  : `"${entry.text}" was not sent and is no longer queued; send it again`
-              }`,
+              detail: `${readableCodexErrorMessage(error)}. ${detail}`,
               queued: await list().catch(() => queued),
               dropped,
               edited,
@@ -3029,7 +3076,17 @@ export async function manageQueuedFollowUps(cwd, { threadId, drop = null, edit =
           }
         }
       }
-      queued = await list();
+      try {
+        queued = await list();
+      } catch (error) {
+        // Do not turn a receipt for an accepted mutation into a retry of the
+        // same position. That position may already name another message.
+        const removed = new Set([...sent, ...gone, ...dropped].map((entry) => entry.id));
+        queued = queued.filter((entry) => !removed.has(entry.id)).map((entry) =>
+          entry.id === edited?.id ? { id: entry.id, text: edited.text } : entry);
+        const warning = `Could not refresh the queue. This list is an estimate. Check --queued before making changes. ${readableCodexErrorMessage(error)}`;
+        return { ok: true, detail: null, warning, queued, dropped, edited, sent, gone };
+      }
     }
     return { ok: true, detail: null, queued, dropped, edited, sent, gone };
   } catch (error) {
@@ -3188,7 +3245,7 @@ export async function askAppServerThread(cwd, { threadId, question, running, end
   }
 }
 
-export async function steerAppServerTurn(cwd, { threadId, turnId, message, endpoint = null }) {
+export async function steerAppServerTurn(cwd, { threadId, turnId, message, endpoint = null, owner = null }) {
   if (!threadId || !turnId) {
     return { sent: false, detail: "the job has not started its Codex turn yet; try again in a moment" };
   }
@@ -3197,8 +3254,11 @@ export async function steerAppServerTurn(cwd, { threadId, turnId, message, endpo
   }
 
   let client = null;
+  let release;
   try {
     client = await connectToJobRuntime(cwd, endpoint);
+    release = claimThreadLock(threadId, "queue");
+    verifyThreadOwner(threadId, owner);
     const runningTurnId = (await readRunningTurnId(client, threadId)) ?? turnId;
     await client.request("turn/steer", { threadId, expectedTurnId: runningTurnId, input: buildTurnInput(message) });
     return { sent: true, detail: null };
@@ -3212,6 +3272,7 @@ export async function steerAppServerTurn(cwd, { threadId, turnId, message, endpo
     }
     return { sent: false, detail: readableCodexErrorMessage(error) };
   } finally {
+    release?.();
     await client?.close().catch(() => {});
   }
 }
@@ -3237,7 +3298,7 @@ function describeTurnSettingsRefusal(error) {
  * fail on their own, so each is reported; `changed` is false only when neither took. Returns
  * `{ changed, detail, speed, warnings, runningTurn: { applied, detail }, nextTurns: { applied, detail } }`.
  */
-export async function changeAppServerSettings(cwd, { threadId, model = null, effort = null, speed = null, currentModel = null, endpoint = null }) {
+export async function changeAppServerSettings(cwd, { threadId, model = null, effort = null, speed = null, currentModel = null, endpoint = null, owner = null }) {
   if (!threadId) {
     return { changed: false, detail: "the job has not started its Codex thread yet; try again in a moment" };
   }
@@ -3246,8 +3307,11 @@ export async function changeAppServerSettings(cwd, { threadId, model = null, eff
   }
 
   let client = null;
+  let release;
   try {
     client = await connectToJobRuntime(cwd, endpoint);
+    release = claimThreadLock(threadId, "queue");
+    verifyThreadOwner(threadId, owner);
     let check;
     try {
       check = await checkModelRequestWithClient(client, cwd, { model, effort, speed, fallbackModel: model ?? currentModel });
@@ -3309,6 +3373,7 @@ export async function changeAppServerSettings(cwd, { threadId, model = null, eff
     }
     return { changed: false, detail: readableCodexErrorMessage(error) };
   } finally {
+    release?.();
     await client?.close().catch(() => {});
   }
 }

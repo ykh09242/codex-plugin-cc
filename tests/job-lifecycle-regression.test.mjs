@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, SESSION_HOOK, deadPid, initTaskRepo, readFakeState, startStandInWorker, writeStateWithJobs } from "./runtime-helpers.mjs";
+import { SCRIPT, SESSION_HOOK, deadPid, initTaskRepo, readFakeState, startStandInWorker, waitFor, writeStateWithJobs } from "./runtime-helpers.mjs";
 import {
   clearFinishedJobs,
   readStoredJob,
@@ -98,6 +98,84 @@ test("an unavailable log cannot prevent cancellation or hide a recovered job", (
   assert.equal(readStoredJob(repo, queued.id).status, "cancelled");
 });
 
+const failActionLog = asImport(`
+  import fs from "node:fs";
+  const append = fs.appendFileSync;
+  fs.appendFileSync = (file, ...rest) => {
+    if (String(file).endsWith(".log")) throw new Error("cannot append");
+    return append(file, ...rest);
+  };
+`);
+
+test("a log failure cannot turn an accepted queue change into a retry", () => {
+  const repo = initTaskRepo();
+  const bin = makeTempDir();
+  const requests = path.join(bin, "requests");
+  const job = task("task-steered", "running", {
+    threadId: "owner", turnId: "active", runtimeEndpoint: "fixture", logFile: path.join(bin, "test.log")
+  });
+  writeStateWithJobs(repo, [job], { [job.id]: job });
+  const preload = asImport(`
+    import fs from "node:fs";
+    import { CodexAppServerClient } from "${new URL("../plugins/codex/scripts/lib/app-server.mjs", import.meta.url)}";
+    CodexAppServerClient.connect = async () => ({
+      async close() {},
+      async request(method) {
+        fs.appendFileSync(${JSON.stringify(requests)}, method + "\\n");
+        return { queuedSubmission: { id: "q1" } };
+      }
+    });
+  `);
+  const result = run("node", ["--import", failActionLog, "--import", preload, SCRIPT, "steer", job.id, "--queue", "--json", "do once"], { cwd: repo });
+  assert.equal(fs.readFileSync(requests, "utf8"), "thread/queue/add\n");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).queued, true);
+  assert.match(result.stderr, /cannot append/);
+});
+
+test("a log failure after undo still reports the restored job and notifies its thread", () => {
+  const repo = initTaskRepo();
+  run("git", ["config", "core.autocrlf", "false"], { cwd: repo });
+  const bin = makeTempDir();
+  installFakeCodex(bin, "mixed-edits");
+  const env = buildEnv(bin);
+  const task = run("node", [SCRIPT, "task", "--write", "--json", "format once"], { cwd: repo, env });
+  assert.equal(task.status, 0, task.stderr);
+  const result = run("node", ["--import", failActionLog, SCRIPT, "undo", "--json"], { cwd: repo, env });
+  assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "hello\n");
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.jobId, JSON.parse(task.stdout).jobId);
+  assert.equal(report.threadNoted, true);
+  assert.match(result.stderr, /cannot append/);
+});
+
+test("an unreadable progress tail cannot hide the job's final state", () => {
+  const repo = makeTempDir();
+  const logFile = path.join(repo, "job.log");
+  fs.writeFileSync(logFile, "final line\n");
+  const job = task("task-stopped", "failed", { logFile });
+  writeStateWithJobs(repo, [job], { [job.id]: job });
+  const preload = asImport(`
+    import fs from "node:fs";
+    const open = fs.openSync;
+    const read = fs.readSync;
+    let bad;
+    fs.openSync = (file, ...args) => {
+      const fd = open(file, ...args);
+      if (file === ${JSON.stringify(logFile)}) bad = fd;
+      return fd;
+    };
+    fs.readSync = (fd, ...args) => {
+      if (bad === fd) throw new Error("log read error");
+      return read(fd, ...args);
+    };
+  `);
+  const result = run("node", ["--import", preload, SCRIPT, "status", job.id, "--json"], { cwd: repo });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).job.status, "failed");
+});
+
 test("a launcher lost before registering the worker leaves a recoverable job, never a second launch", () => {
   const repo = initTaskRepo();
   const bin = makeTempDir();
@@ -128,6 +206,82 @@ test("a launcher lost before registering the worker leaves a recoverable job, ne
   assert.equal(fs.existsSync(path.join(bin, "fake-codex-state.json")), false);
 });
 
+test("a queued child PID stays in its launcher's namespace before the first worker update", () => {
+  const repo = makeTempDir();
+  const queued = task("task-elsewhere", "queued", { pid: 7654321, launcher: { pid: 123, pidNamespace: "other" } });
+  writeStateWithJobs(repo, [queued], { [queued.id]: queued });
+  let checkedLocally = false;
+  const [job] = reconcileStaleJobs(repo, {
+    isElsewhere: (worker) => worker?.pidNamespace === "other",
+    isAlive: () => { checkedLocally = true; return false; }
+  });
+  assert.equal(checkedLocally, false);
+  assert.equal(job.status, "queued");
+  assert.equal(job.worker.pidNamespace, "other");
+});
+
+test("a launcher lost as the queued request file is published leaves a discoverable failed job", () => {
+  const repo = initTaskRepo();
+  const bin = makeTempDir();
+  installFakeCodex(bin);
+  const env = buildEnv(bin);
+  const abort = asImport(`
+    import fs from "node:fs";
+    import path from "node:path";
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (path.basename(to).startsWith("task-") && to.endsWith(".json")) process.exit(73);
+    };
+  `);
+  const args = [SCRIPT, "task", "--background", "--request-id", "cut-off", "--write", "--json", "edit files"];
+  const launch = run("node", ["--import", abort, ...args], { cwd: repo, env });
+  assert.equal(launch.status, 73, launch.stderr);
+  const retry = run("node", args, { cwd: repo, env });
+  assert.equal(retry.status, 1, retry.stderr);
+  const { jobId, duplicate } = JSON.parse(retry.stdout);
+  assert.equal(duplicate, true);
+  const result = run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).job.status, "failed");
+  assert.equal(readStoredJob(repo, jobId).status, "failed");
+  assert.equal(fs.existsSync(path.join(bin, "fake-codex-state.json")), false);
+});
+
+test("cancel follows the worker that claimed a queued job after the initial lookup", async () => {
+  const repo = initTaskRepo();
+  const queued = task("task-claimed", "queued", { pid: null });
+  writeStateWithJobs(repo, [queued], { [queued.id]: queued });
+  const { child, pid, worker } = await startStandInWorker(queued.id);
+  try {
+    // Let the child claim the job immediately after cancel selects a queued entry.
+    const running = { ...queued, status: "running", pid, worker, startedAt: new Date().toISOString() };
+    const preload = asImport(`
+      import fs from "node:fs";
+      const read = fs.readFileSync;
+      fs.readFileSync = (file, ...args) => {
+        const text = read(file, ...args);
+        if (file === ${JSON.stringify(path.join(resolveStateDir(repo), "state.json"))}) {
+          fs.readFileSync = read;
+          const state = JSON.parse(text);
+          state.jobs[0] = ${JSON.stringify(running)};
+          fs.writeFileSync(${JSON.stringify(resolveJobFile(repo, queued.id))}, JSON.stringify(state.jobs[0]));
+          fs.writeFileSync(file, JSON.stringify(state));
+        }
+        return text;
+      };
+    `);
+    const cancel = run("node", ["--import", preload, SCRIPT, "cancel", queued.id, "--json"], { cwd: repo });
+    assert.equal(cancel.status, 0, cancel.stderr);
+    assert.equal(JSON.parse(cancel.stdout).cancelled, true);
+    assert.equal(loadState(repo).jobs[0].status, "cancelled");
+    // The parent must return to the event loop to reap its child on Unix.
+    await waitFor(() => child.exitCode !== null || child.signalCode !== null);
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
 test("a cancel that finds a completed job keeps the ownership recorded only in its result file", () => {
   const repo = makeTempDir();
   const stored = incompleteIndex(repo);
@@ -140,31 +294,52 @@ test("a cancel that finds a completed job keeps the ownership recorded only in i
   assert.deepEqual(loadState(repo).jobs[0].keptProcessThreads, keptProcessThreads);
 });
 
-function delayedCancel({ finished = false, lock = null, disconnected = false, pid = null, worker = null } = {}) {
+function delayedControl({
+  finished = false, lock = null, disconnected = false, pid = null, worker = null, command = "cancel", args = [],
+  keeper = null, queueOnClose = false, kept = false, brieflyBusy = false
+} = {}) {
   const repo = initTaskRepo();
   const bin = makeTempDir();
   installFakeCodex(bin);
-  const original = task("task-before", "running", { pid, worker, threadId: "shared", turnId: "first", goal: { status: "active" } });
-  writeStateWithJobs(repo, [original], { [original.id]: original });
+  const original = task("task-before", kept ? "completed" : "running", {
+    pid, worker, threadId: "shared", turnId: "first", goal: command === "steer" || queueOnClose ? null : { status: "active" },
+    ...(kept ? { keptProcessThreads: ["shared"] } : {})
+  });
+  writeStateWithJobs(repo, keeper ? [original, keeper] : [original], { [original.id]: original });
   const requests = path.join(bin, "requests");
+  const locks = path.join(resolveStateRoot(), "thread-locks");
+  fs.mkdirSync(locks, { recursive: true });
+  const key = createHash("sha256").update(original.threadId).digest("hex");
   const lib = new URL("../plugins/codex/scripts/lib/", import.meta.url);
   const preload = asImport(`
     import fs from "node:fs";
     import { CodexAppServerClient } from "${lib}app-server.mjs";
-    import { upsertJob, writeJobFile } from "${lib}state.mjs";
+    import { upsertJob, writeJobFile, tryAcquireLock } from "${lib}state.mjs";
+    import { queueAppServerFollowUp } from "${lib}codex.mjs";
+    let racing = false;
     CodexAppServerClient.connect = async (cwd) => {
       if (${finished}) {
         // The old job finished and its replacement started during the handshake.
         const ended = { ...${JSON.stringify(original)}, status: "completed", result: { rawOutput: "done" } };
         writeJobFile(cwd, ended.id, ended);
         upsertJob(cwd, ended);
-        upsertJob(cwd, { id: "task-after", threadId: ended.threadId, turnId: "second", status: "running" });
+        upsertJob(cwd, { id: "task-after", sessionId: "session-b", threadId: ended.threadId, turnId: "second", status: "running" });
       }
-      fs.writeFileSync(${JSON.stringify(requests)}, "");
+      if (!racing) fs.writeFileSync(${JSON.stringify(requests)}, "");
+      if (${brieflyBusy}) {
+        const release = tryAcquireLock(${JSON.stringify(path.join(locks, key + ".queue.lock"))});
+        setTimeout(release, 60);
+      }
       if (${disconnected}) throw new Error("Lost connection");
       return {
         transport: "broker",
-        async close() {},
+        async close() {
+          if (${queueOnClose} && !racing) {
+            racing = true;
+            const queued = await queueAppServerFollowUp(cwd, { threadId: "shared", message: "late", endpoint: "fixture" });
+            fs.appendFileSync(${JSON.stringify(requests)}, queued.sent ? "accepted" : queued.detail);
+          }
+        },
         async request(method, params) {
           fs.appendFileSync(${JSON.stringify(requests)}, method + " " + (params.turnId || "") + "\\n");
           return { data: method === "thread/turns/list" ? [{ id: "second", status: "inProgress" }] : [] };
@@ -172,21 +347,46 @@ function delayedCancel({ finished = false, lock = null, disconnected = false, pi
       };
     };
   `);
-  const locks = path.join(resolveStateRoot(), "thread-locks");
-  fs.mkdirSync(locks, { recursive: true });
-  const key = createHash("sha256").update(original.threadId).digest("hex");
   const release = lock && tryAcquireLock(path.join(locks, `${key}.${lock}.lock`));
   if (lock) assert.ok(release);
   try {
-    const cancel = run("node", ["--import", preload, SCRIPT, "cancel", original.id, "--json"], { cwd: repo, env: buildEnv(bin) });
-    return { cancel, requests: fs.readFileSync(requests, "utf8"), jobs: loadState(repo).jobs };
+    const env = { ...buildEnv(bin), CODEX_COMPANION_APP_SERVER_ENDPOINT: "fixture" };
+    const result = command === "SessionEnd"
+      ? endSession(repo, original.sessionId, env, ["--import", preload])
+      : run("node", ["--import", preload, SCRIPT, command, original.id, "--json", ...args], { cwd: repo, env });
+    return { result, requests: fs.readFileSync(requests, "utf8"), jobs: loadState(repo).jobs };
   } finally {
     release?.();
   }
 }
 
+test("cancel keeps the queue closed until the cancellation is recorded", () => {
+  const { result, requests, jobs } = delayedControl({ queueOnClose: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(jobs[0].status, "cancelled");
+  assert.match(requests, /turn\/interrupt/);
+  assert.doesNotMatch(requests, /queue\/add|accepted/);
+  assert.match(requests, /another command is changing the queue/i);
+});
+
+test("SessionEnd retries a briefly busy kept thread and reports an unresolved lock", async () => {
+  const { child, pid, worker } = await startStandInWorker("task-keeper");
+  try {
+    const keeper = task("task-keeper", "running", { sessionId: "session-b", threadId: "other", pid, worker });
+    const options = { command: "SessionEnd", keeper, kept: true };
+    const retried = delayedControl({ ...options, brieflyBusy: true });
+    assert.equal(retried.result.status, 0, retried.result.stderr);
+    assert.match(retried.requests, /thread\/backgroundTerminals\/clean/);
+    const busy = delayedControl({ ...options, lock: "queue" });
+    assert.equal(busy.requests, "");
+    assert.match(busy.result.stderr, /could not confirm cleanup.*shared/i);
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
 test("a delayed cancel cannot interrupt a new job that resumed the same thread", () => {
-  const { cancel, requests, jobs } = delayedCancel({ finished: true });
+  const { result: cancel, requests, jobs } = delayedControl({ finished: true });
   assert.equal(cancel.status, 0, cancel.stderr);
   const report = JSON.parse(cancel.stdout);
   assert.equal(report.status, "completed");
@@ -198,7 +398,7 @@ test("a delayed cancel cannot interrupt a new job that resumed the same thread",
 
 test("cancel refuses a busy queue or another worker's run lock while the old job is still finalizing", () => {
   for (const lock of ["queue", "run"]) {
-    const { cancel, requests, jobs } = delayedCancel({ lock });
+    const { result: cancel, requests, jobs } = delayedControl({ lock });
     assert.equal(cancel.status, 1, cancel.stderr);
     assert.equal(requests, "");
     assert.equal(jobs[0].status, "running");
@@ -206,7 +406,7 @@ test("cancel refuses a busy queue or another worker's run lock while the old job
 });
 
 test("cancel still interrupts the goal's next turn while the same job owns the thread", () => {
-  const { cancel, requests } = delayedCancel();
+  const { result: cancel, requests } = delayedControl();
   assert.equal(cancel.status, 0, cancel.stderr);
   assert.equal(JSON.parse(cancel.stdout).turnInterrupted, true);
   assert.match(requests, /turn\/interrupt second/);
@@ -216,12 +416,35 @@ test("a failed connection cannot bypass the cancel ownership check or disable an
   const { child, pid, worker } = await startStandInWorker("task-before");
   try {
     for (const lock of ["queue", "run", null]) {
-      const { cancel, requests, jobs } = delayedCancel({ lock, disconnected: true, pid, worker });
+      const { result: cancel, requests, jobs } = delayedControl({ lock, disconnected: true, pid, worker });
       assert.equal(cancel.status, lock ? 1 : 0, cancel.stderr);
       assert.equal(requests, "");
       assert.equal(jobs[0].status, lock ? "running" : "cancelled");
       if (lock) assert.equal(process.kill(pid, 0), true);
     }
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
+for (const args of [["redirect"], ["--queue", "do once"], ["--unqueue", "all"], ["--model", "gpt-6.2-sol"]]) {
+  test(`a delayed steer ${args[0]} cannot change a successor on the same thread`, () => {
+    const { result, requests, jobs } = delayedControl({ command: "steer", args, finished: true });
+    assert.equal(requests, "");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /no longer active/);
+    assert.equal(jobs.find((entry) => entry.id === "task-after").status, "running");
+  });
+}
+
+test("SessionEnd rechecks ownership if a new session resumes while connecting to the shared runtime", async () => {
+  const { child, pid, worker } = await startStandInWorker("task-keeper");
+  try {
+    const keeper = task("task-keeper", "running", { sessionId: "session-b", threadId: "other", pid, worker });
+    const { result, requests, jobs } = delayedControl({ command: "SessionEnd", finished: true, keeper });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(requests, "");
+    assert.equal(jobs.find((entry) => entry.id === "task-after").status, "running");
   } finally {
     child.kill("SIGKILL");
   }

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { manageQueuedFollowUps } from "../plugins/codex/scripts/lib/codex.mjs";
@@ -230,6 +230,106 @@ test("steer --edit and --send-now check what they are given", async () => {
   assert.match(withMessage.stderr, /only manage queued messages/);
 
   run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+});
+
+test("--send-now preserves the delivery receipt if refreshing the queue fails", async () => {
+  const { repo, env, jobId, readFakeState } = await startQueueJob({ FAKE_CODEX_QUEUE_LIST_FAILS: "after-delete" });
+  const steer = (...args) => run("node", [SCRIPT, "steer", jobId, ...args], { cwd: repo, env });
+  try {
+    for (const message of ["first", "second"]) {
+      assert.equal(steer("--queue", message).status, 0);
+    }
+    const sent = steer("--send-now", "1", "--json");
+    assert.deepEqual(readFakeState().steers.map((entry) => entry.text), ["first"]);
+    assert.equal(sent.status, 0, sent.stderr);
+    const report = JSON.parse(sent.stdout);
+    assert.deepEqual(report.sent.map((entry) => entry.text), ["first"]);
+    assert.deepEqual(report.queued.map((entry) => entry.text), ["second"]);
+    assert.match(report.warning, /could not refresh/i);
+  } finally {
+    run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+  }
+});
+
+test("the broker preserves uncertainty if a refused steer was requeued but lost its reply", async () => {
+  const preload = path.join(makeTempDir(), "lose-requeue.mjs");
+  fs.writeFileSync(preload, `
+    import { CodexAppServerClient } from "${new URL("../plugins/codex/scripts/lib/app-server.mjs", import.meta.url)}";
+    if (process.argv[1]?.endsWith("app-server-broker.mjs")) {
+      const connect = CodexAppServerClient.connect.bind(CodexAppServerClient);
+      CodexAppServerClient.connect = async (...args) => {
+        const client = await connect(...args);
+        const request = client.request.bind(client);
+        let adds = 0;
+        client.request = async (method, params, ...args) => {
+          if (method === "thread/queue/add" && ++adds === 2) {
+            await request(method, params);
+            throw new Error("Lost restore response");
+          }
+          return request(method, params, ...args);
+        };
+        return client;
+      };
+    }
+  `);
+  const { repo, env, jobId, readFakeState, running } = await startQueueJob({
+    NODE_OPTIONS: `--import=${pathToFileURL(preload)}`, FAKE_CODEX_STEER_FAILS: "1"
+  });
+  try {
+    assert.equal(run("node", [SCRIPT, "steer", jobId, "--queue", "once"], { cwd: repo, env }).status, 0);
+    const result = run("node", [SCRIPT, "steer", jobId, "--send-now", "1"], { cwd: repo, env });
+    assert.deepEqual(readFakeState().threads.find((thread) => thread.id === running.threadId).queued, ["once"]);
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stderr, /send it again/i);
+    assert.match(result.stderr, /could not confirm/i);
+  } finally {
+    run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
+  }
+});
+
+test("--send-now does not suggest a retry when restoring a refused steer loses its reply", async (t) => {
+  const entry = { id: "item", input: [{ type: "text", text: "only once" }] };
+  const queue = [entry];
+  t.mock.method(CodexAppServerClient, "connect", async () => ({
+    close: async () => {},
+    async request(method) {
+      if (method === "thread/turns/list") return { data: [{ id: "turn", status: "inProgress" }] };
+      if (method === "thread/queue/list") return { data: [...queue] };
+      if (method === "thread/queue/delete") return { deleted: Boolean(queue.pop()) };
+      if (method === "turn/steer") throw Object.assign(new Error("refused"), { rpcCode: -32602 });
+      if (method === "thread/queue/add") {
+        queue.push({ ...entry, id: "restored" });
+        throw Object.assign(new Error("reply lost"), { code: "ETIMEDOUT" });
+      }
+      throw new Error(method);
+    }
+  }));
+  const result = await manageQueuedFollowUps(makeTempDir(), { threadId: "lost-requeue", endpoint: "mock", sendNow: "1" });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.queued, [{ id: "restored", text: "only once" }]);
+  assert.doesNotMatch(result.detail, /send it again/i);
+  assert.match(result.detail, /could not confirm/i);
+});
+
+test("--send-now never requeues a steer whose acknowledgement was lost", async (t) => {
+  const queued = [{ id: "item", input: [{ type: "text", text: "apply once" }] }];
+  const writes = [];
+  t.mock.method(CodexAppServerClient, "connect", async () => ({
+    close: async () => {},
+    async request(method) {
+      if (method === "thread/turns/list") return { data: [{ id: "turn", status: "inProgress" }] };
+      if (method === "thread/queue/list") return { data: [...queued] };
+      writes.push(method);
+      if (method === "thread/queue/delete") return { deleted: Boolean(queued.pop()) };
+      if (method === "turn/steer") throw Object.assign(new Error("reply lost"), { code: "ETIMEDOUT" });
+      return {};
+    }
+  }));
+  const result = await manageQueuedFollowUps(makeTempDir(), { threadId: "lost-reply", endpoint: "mock", sendNow: "1" });
+  assert.deepEqual(writes, ["thread/queue/delete", "turn/steer"]);
+  assert.equal(result.ok, false);
+  assert.match(result.detail, /could not confirm/i);
+  assert.doesNotMatch(result.detail, /send it again/i);
 });
 
 test("an edit cannot succeed after --send-now has already read the previous text", async (t) => {
