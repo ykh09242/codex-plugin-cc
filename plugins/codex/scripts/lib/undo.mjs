@@ -234,25 +234,32 @@ export function planUndo(manifest, options = {}) {
       }
     }
   }
-  // A source already restored on a prior attempt might have changed again since then.
-  const writes = new Set(plan.restore.filter((entry) => entry.before && !entry.after).map((entry) => entry.path));
-  const blocked = possible.find((source) => source.unsafeReason ||
-    (!writes.has(source.path) && !sameState(currentFiles.get(source.path), source.before)));
-  plan.restore = plan.restore.filter((entry) => {
-    if (blocked && unreportedAddition(entry)) {
-      plan.notRestorable.push({ ...entry, reason: moveBlocked(blocked.path) });
+  // A held parent can block a child, which can in turn block other move
+  // destinations. Only a file still on disk can prevent recreating its folder.
+  const selected = new Set(plan.restore.map((entry) => entry.path));
+  const available = (source) => source && !source.unsafeReason &&
+    ((source.after === null && selected.has(source.path)) || sameState(currentFiles.get(source.path), source.before));
+  let previous;
+  do {
+    previous = selected.size;
+    const blocked = possible.find((source) => !available(source));
+    plan.restore = plan.restore.filter((entry) => {
+      let reason;
+      if (blocked && unreportedAddition(entry)) {
+        reason = moveBlocked(blocked.path);
+      } else if (entry.movedFrom && !available(sources.get(entry.movedFrom))) {
+        reason = moveBlocked(entry.movedFrom);
+      } else if (entry.before && !entry.after) {
+        const parent = parentPaths(entry.path).find((name) =>
+          !selected.has(name) && lstatOrNull(path.join(manifest.root, name))?.isDirectory() === false);
+        if (parent) reason = `the parent file ${parent} must stay in place`;
+      }
+      if (!reason) return true;
+      selected.delete(entry.path);
+      plan.notRestorable.push({ ...entry, reason });
       return false;
-    }
-    if (!entry.movedFrom) {
-      return true;
-    }
-    const source = sources.get(entry.movedFrom);
-    if (source && !source.unsafeReason && (writes.has(source.path) || sameState(currentFiles.get(source.path), source.before))) {
-      return true;
-    }
-    plan.notRestorable.push({ ...entry, reason: moveBlocked(entry.movedFrom) });
-    return false;
-  });
+    });
+  } while (selected.size < previous);
   return plan;
 }
 
@@ -306,6 +313,119 @@ function parentPaths(filePath) {
   return parents;
 }
 
+function unrestoredSource(sources, current, done) {
+  return sources.find((source) => !current || (source.after === null && !source.restored && !done.has(source.path))
+    || !sameState(current.get(source.path), source.before));
+}
+
+function checkParentFolders(root, target) {
+  const relative = path.relative(root, target).split(path.sep).join("/");
+  if (parentPaths(relative).some((parent) => !lstatOrNull(path.join(root, parent))?.isDirectory())) {
+    throw new Error(`the parent path of ${relative} changed during undo`);
+  }
+}
+
+// Prepare every child before vacating any parent. A failed copy must leave the
+// original checkout and the manifest in agreement so the next undo can retry.
+function installDirectories(root, savedDir, groups, possible, done) {
+  const children = new Set();
+  for (const group of groups.values()) {
+    const { entry } = group;
+    group.target = path.join(root, entry.path);
+    checkParentFolders(root, group.target);
+    group.digest = savedDigest(group.target);
+    group.temp = fs.mkdtempSync(path.join(path.dirname(group.target), ".codex-undo-"));
+    group.folder = path.join(group.temp, "folder");
+    group.copies = new Map();
+    for (const child of group.children) {
+      const copy = path.join(group.folder, child.path.slice(entry.path.length + 1));
+      group.copies.set(copy, null);
+      writeSavedFile(path.join(savedDir, child.path), copy, child);
+      group.copies.set(copy, child.savedDigest ?? savedDigest(copy));
+      children.add(child.path);
+    }
+  }
+
+  // Check outside sources after their writes, and parents at their original paths
+  // so Git still applies the right checkout filters. A rename can race an edit.
+  const outside = possible.filter((source) => !children.has(source.path));
+  const current = readWorkingTreeFileStates(root, [...groups.keys(), ...outside.map((source) => source.path)]);
+  const blocked = unrestoredSource(outside, current, done);
+  if (blocked) throw new Error(moveBlocked(blocked.path));
+  for (const group of groups.values()) {
+    const { entry, target, temp, digest } = group;
+    if (!current || !sameState(current.get(entry.path), entry.after)) {
+      throw new Error(`the parent path ${entry.path} changed during undo`);
+    }
+    const staged = path.join(temp, "file");
+    fs.renameSync(target, staged);
+    group.staged = staged;
+    if (savedDigest(staged) !== digest) {
+      throw new Error(`the parent path ${entry.path} changed during undo`);
+    }
+  }
+  for (const group of groups.values()) {
+    fs.renameSync(group.folder, group.target);
+    group.installed = true;
+  }
+}
+
+function cancelDirectory(group, root, undoDir, reason) {
+  if (!group.temp) return reason;
+  const preserved = () => `${reason}; the file was preserved at ${group.staged}`;
+  let recovery;
+  try {
+    // An editor can replace a checked file before unlink. Move the directory
+    // back first so cleanup never deletes by a published path.
+    checkParentFolders(root, group.folder);
+    if (group.installed) {
+      if (lstatOrNull(group.folder) || !lstatOrNull(group.target)?.isDirectory()) return preserved();
+      fs.renameSync(group.target, group.folder);
+    }
+    for (const [copy, digest] of group.copies) {
+      if (!lstatOrNull(path.dirname(copy))) continue;
+      checkParentFolders(root, copy);
+      if (!digest) {
+        removeEmptyFolders(path.dirname(copy), group.temp);
+        continue;
+      }
+      if (savedDigest(copy) !== digest) continue;
+      if (group.installed) {
+        // Moving the directory does not invalidate an editor's open file
+        // handle. Keep the actual inode on this volume, even after rollback.
+        if (!recovery) {
+          const base = fs.statSync(undoDir).dev === fs.statSync(group.temp).dev ? undoDir : group.temp;
+          recovery = fs.mkdtempSync(path.join(base, "recovered-"));
+          reason += `; published copies remain at ${recovery}`;
+        }
+        const target = path.join(recovery, path.relative(group.folder, copy));
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.renameSync(copy, target);
+      } else {
+        fs.unlinkSync(copy);
+      }
+      removeEmptyFolders(path.dirname(copy), group.temp);
+    }
+  } catch { /* Preserve unverified copies. */ }
+  try {
+    if (group.staged) {
+      checkParentFolders(root, group.staged);
+      if (group.installed && lstatOrNull(group.folder) && !lstatOrNull(group.target)) {
+        fs.renameSync(group.folder, group.target);
+        return preserved();
+      }
+      // Restore the exact file we moved, without overwriting a new arrival.
+      fs.linkSync(group.staged, group.target);
+      fs.unlinkSync(group.staged);
+    }
+  } catch {
+    reason = preserved();
+  }
+  if (lstatOrNull(group.folder)) reason += `; temporary copies remain at ${group.folder}`;
+  removeEmptyFolders(group.temp, root);
+  return reason;
+}
+
 /**
  * Removes independent additions, restores saved files, then handles move destinations. Marks each
  * file it put back, and each one already back by hand, in the manifest. Returns
@@ -317,14 +437,29 @@ export function applyUndo(manifestFile, manifest, plan) {
   const restored = [];
   const failed = [];
   const done = new Set(plan.unchanged.map((entry) => entry.path));
-  const aside = new Map();
+  const possible = possibleMoveSources(manifest, plan.restore);
+  const deferred = (entry) => entry.movedFrom || (possible.length && unreportedAddition(entry));
+  const parents = new Set(possible.flatMap((source) => parentPaths(source.path)));
+  const groups = new Map();
+  for (const entry of plan.restore) {
+    if (unreportedAddition(entry) && parents.has(entry.path)) {
+      groups.set(entry.path, { entry, children: [] });
+    }
+  }
 
   const restore = (entry) => {
-    const target = aside.get(entry) ?? path.join(root, entry.path);
+    const group = groups.get(entry.path);
+    const target = group?.staged ?? path.join(root, entry.path);
     try {
       if (entry.before) {
         writeSavedFile(path.join(savedDir, entry.path), target, entry);
       } else {
+        if (group) {
+          checkParentFolders(root, target);
+          if (savedDigest(target) !== group.digest) {
+            throw new Error(`the file changed during undo and was preserved at ${target}`);
+          }
+        }
         fs.rmSync(target, { force: true });
         removeEmptyFolders(path.dirname(target), root);
       }
@@ -334,123 +469,63 @@ export function applyUndo(manifestFile, manifest, plan) {
       failed.push({ ...entry, reason: error.message });
     }
   };
+
   // A later edit can invalidate even a --all plan. Recheck the selected paths
   // before removing additions or replacing files, just as for moves below.
-  const possible = possibleMoveSources(manifest, plan.restore);
-  const deferred = (entry) => entry.movedFrom || (possible.length && unreportedAddition(entry));
-  // If a file replaced a directory, its former children cannot be written
-  // until the file moves out of the way. Keep it until those writes succeed.
-  const parents = new Set(possible.flatMap((source) => parentPaths(source.path)));
-  const mustVacate = (entry) => unreportedAddition(entry) && parents.has(entry.path);
-  const selected = plan.restore.filter((entry) => !deferred(entry) || mustVacate(entry));
-  const replacements = new Set(selected.filter(mustVacate).map((entry) => entry.path));
-  const paths = selected.map((entry) => entry.path);
-  const currentFiles = readWorkingTreeFileStates(root, replacements.size
-    ? paths.concat(possible.map((source) => source.path)) : paths);
-
-  // Once even one child is written the directory prevents rolling its parent
-  // back. Check all dependencies before moving the parent, including sources
-  // outside that directory which could still prevent removing the staged file.
-  const children = new Set();
-  let unavailable = null;
-  if (replacements.size && currentFiles) {
-    const dependencies = new Map(possible.map((source) => [source.path, source]));
-    const removals = new Map();
-    for (const entry of selected) {
-      if (!entry.before) {
-        removals.set(entry.path, entry);
-      } else if (parentPaths(entry.path).some((parent) => replacements.has(parent))) {
-        children.add(entry.path);
-        dependencies.set(entry.path, entry);
-      }
-    }
-    // Git sees a child as absent even if a newly created or edited file
-    // stands in the way of recreating its parent directory.
-    for (const parent of parents) {
-      const removal = removals.get(parent);
-      const blocked = removal
-        ? !sameState(currentFiles.get(parent), removal.after)
-        : lstatOrNull(path.join(root, parent))?.isDirectory() === false;
-      if (blocked) {
-        unavailable = { path: parent, reason: `the parent path ${parent} changed during undo` };
-        break;
-      }
-    }
-    for (const source of dependencies.values()) {
-      if (unavailable) {
-        break;
-      }
-      const pending = source.after === null && !source.restored && !done.has(source.path);
-      const now = currentFiles.get(source.path);
-      const reason = !sameState(now, pending ? source.after : source.before)
-        ? "the file changed during undo"
-        : pending && savedVersionProblem(path.join(savedDir, source.path), source);
-      if (reason) {
-        unavailable = { path: source.path, reason };
-        break;
-      }
-    }
-  }
+  const selected = plan.restore.filter((entry) => !deferred(entry) || groups.has(entry.path));
+  const currentFiles = readWorkingTreeFileStates(root, selected.map((entry) => entry.path));
+  let problem = null;
   const independent = selected.filter((entry) => {
-    if (unavailable && (mustVacate(entry) || children.has(entry.path) || entry.path.startsWith(unavailable.path + "/"))) {
-      const reason = parents.has(unavailable.path) || entry.path === unavailable.path
-        ? unavailable.reason : moveBlocked(unavailable.path);
-      failed.push({ ...entry, reason });
+    const parent = groups.size && entry.before && parentPaths(entry.path).find((name) => groups.has(name));
+    const changed = !currentFiles || !sameState(currentFiles.get(entry.path), entry.after);
+    if (parent || groups.has(entry.path)) {
+      if (parent) groups.get(parent).children.push(entry);
+      if (changed) problem = `the path ${entry.path} changed during undo`;
       return false;
     }
-    if (currentFiles && sameState(currentFiles.get(entry.path), entry.after)) {
-      return true;
-    }
+    if (!changed) return true;
     failed.push({ ...entry, reason: currentFiles ? "the file changed during undo" : "Git could not read the working tree" });
     return false;
   });
-  for (const entry of independent.filter((entry) => !entry.before)) {
-    if (!mustVacate(entry)) {
-      restore(entry);
-      continue;
-    }
-    const target = path.join(root, entry.path);
-    let temp;
+  independent.filter((entry) => !entry.before).forEach(restore);
+  independent.filter((entry) => entry.before).forEach(restore);
+
+  if (groups.size && !problem) {
     try {
-      temp = fs.mkdtempSync(path.join(path.dirname(target), ".codex-undo-"));
-      const staged = path.join(temp, "file");
-      fs.renameSync(target, staged);
-      aside.set(entry, staged);
+      installDirectories(root, savedDir, groups, possible, done);
     } catch (error) {
-      if (temp) removeEmptyFolders(temp, root);
-      failed.push({ ...entry, reason: error.message });
+      problem = error.message;
     }
   }
-  independent.filter((entry) => entry.before).forEach(restore);
+  for (const group of groups.values()) {
+    if (!problem) {
+      for (const child of group.children) {
+        restored.push(child);
+        done.add(child.path);
+      }
+      continue;
+    }
+    failed.push({ ...group.entry, reason: cancelDirectory(group, root, path.dirname(manifestFile), problem) });
+    for (const child of group.children) failed.push({ ...child, reason: problem });
+  }
 
   // Never delete the only copy of a move. Verify the write succeeded and both paths still
   // match, even on retry or when a file appeared between planning and applying.
-  const destinations = plan.restore.filter((entry) => deferred(entry) && (!mustVacate(entry) || aside.has(entry)));
+  const destinations = plan.restore.filter((entry) => deferred(entry) && !(problem && groups.has(entry.path)));
   if (destinations.length) {
     const sources = new Map(manifest.files.map((entry) => [entry.path, entry]));
     const paths = destinations.flatMap((entry) => entry.movedFrom ? [entry.movedFrom, entry.path] : [entry.path]);
     const current = readWorkingTreeFileStates(root, paths.concat(possible.map((entry) => entry.path)));
-    const blocked = possible.find((source) => !current || (source.after === null && !source.restored && !done.has(source.path))
-      || !sameState(current.get(source.path), source.before));
+    const blocked = unrestoredSource(possible, current, done);
     for (const entry of destinations) {
       const source = sources.get(entry.movedFrom);
+      const group = groups.get(entry.path);
       if (!entry.movedFrom && blocked) {
-        let reason = moveBlocked(blocked.path);
-        if (aside.has(entry)) {
-          const staged = aside.get(entry);
-          try {
-            // Do not replace a file or folder created in the meantime.
-            fs.linkSync(staged, path.join(root, entry.path));
-            fs.unlinkSync(staged);
-            removeEmptyFolders(path.dirname(staged), root);
-          } catch {
-            reason += `; the file was preserved at ${staged}`;
-          }
-        }
+        const reason = moveBlocked(blocked.path) + (group ? `; the file was preserved at ${group.staged}` : "");
         failed.push({ ...entry, reason });
       } else if (entry.movedFrom && (!current || !source?.before || (!done.has(source.path) && !source.restored) || !sameState(current.get(source.path), source.before))) {
         failed.push({ ...entry, reason: moveBlocked(entry.movedFrom) });
-      } else if (!aside.has(entry) && !sameState(current.get(entry.path), entry.after)) {
+      } else if (!group && !sameState(current.get(entry.path), entry.after)) {
         failed.push({ ...entry, reason: "the move destination changed during undo" });
       } else {
         restore(entry);

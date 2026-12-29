@@ -336,8 +336,11 @@ test("undo --all can still remove an unrelated reported addition and restore ord
   assert.equal(fs.existsSync(file("unreported.txt")), true);
 });
 
-for (const [source, problem] of [["data/b", "missing"], ["data/b", "corrupt"], ["other", "missing"]]) {
-  test(`undo --all keeps a directory replacement intact when the backup of ${source} is ${problem} after planning`, () => {
+for (const [source, problem] of [
+  ["data/b", "missing backup"], ["data/b", "corrupt backup"], ["other", "missing backup"],
+  ["data/b", "copy failure"], ["data", "edit during rename"], ["data/b", "already missing backup"]
+]) {
+  test(`undo --all keeps a directory replacement intact after ${problem} at ${source}`, (t) => {
     const { file, write, read, record } = setup();
     fs.mkdirSync(file("data"));
     write("data/a", "first\n");
@@ -347,7 +350,7 @@ for (const [source, problem] of [["data/b", "missing"], ["data/b", "corrupt"], [
       write("other", "separate\n");
     }
     const originalPaths = fs.readdirSync(file(".")).sort();
-    const { apply, plan, backup } = record(() => {
+    const { apply, plan, backup, manifest } = record(() => {
       fs.unlinkSync(file("data/a"));
       fs.unlinkSync(file("data/b"));
       fs.rmdirSync(file("data"));
@@ -358,25 +361,57 @@ for (const [source, problem] of [["data/b", "missing"], ["data/b", "corrupt"], [
       }
     }, { reportedPaths: [] });
     const paths = fs.readdirSync(file(".")).sort();
-    const steps = plan(true);
     const last = backup(source);
-    if (problem === "missing") {
+    if (problem === "already missing backup") {
       fs.unlinkSync(last);
-    } else {
+    }
+    const steps = plan(true);
+    if (problem === "missing backup") {
+      fs.unlinkSync(last);
+    } else if (problem === "corrupt backup") {
       fs.truncateSync(last);
+    } else if (problem === "copy failure") {
+      const copy = fs.copyFileSync;
+      t.mock.method(fs, "copyFileSync", (from, ...args) => {
+        if (from === last) {
+          fs.copyFileSync.mock.restore();
+          throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+        }
+        return copy(from, ...args);
+      });
+    } else if (problem === "edit during rename") {
+      const rename = fs.renameSync;
+      t.mock.method(fs, "renameSync", (from, to) => {
+        if (from === path.join(manifest.root, source)) {
+          write(source, "user\n");
+        }
+        return rename(from, to);
+      });
     }
     const result = apply(steps);
+    t.mock.restoreAll();
     assert.deepEqual(fs.readdirSync(file(".")).sort(), paths);
-    assert.equal(read("data"), "after\n");
+    assert.equal(read("data"), problem === "edit during rename" ? "user\n" : "after\n");
     assert.equal(read("edit"), "original\n");
     assert.deepEqual(result.restored.map((entry) => entry.path), ["edit"]);
     const held = ["data", "data/a", "data/b"];
     if (source === "other") {
       held.push("other");
     }
-    assert.deepEqual(result.failed.map((entry) => entry.path).sort(), held);
-    fs.writeFileSync(last, source === "other" ? "separate\n" : "second\n");
+    if (problem === "already missing backup") {
+      assert.deepEqual(result.failed, []);
+      assert.deepEqual(steps.notRestorable.map((entry) => entry.path).sort(), held);
+    } else {
+      assert.deepEqual(result.failed.map((entry) => entry.path).sort(), held);
+    }
+    if (problem === "edit during rename") {
+      assert.deepEqual(plan(true).changedSince.map((entry) => entry.path), ["data"]);
+      write("data", "after\n");
+    } else if (problem.endsWith("backup")) {
+      fs.writeFileSync(last, source === "other" ? "separate\n" : "second\n");
+    }
     assert.deepEqual(apply(plan(true)).failed, []);
+    assert.ok(manifest.files.every((entry) => entry.restored));
     assert.equal(read("data/a"), "first\n");
     assert.equal(read("data/b"), "second\n");
     if (source === "other") {
@@ -386,23 +421,152 @@ for (const [source, problem] of [["data/b", "missing"], ["data/b", "corrupt"], [
   });
 }
 
+test("undo --all restores a missing child when the directory has been partially restored by hand", () => {
+  const { file, write, read, record } = setup();
+  fs.mkdirSync(file("data"));
+  write("data/a", "first\n");
+  write("data/b", "second\n");
+  const { plan, apply } = record(() => {
+    fs.unlinkSync(file("data/a"));
+    fs.unlinkSync(file("data/b"));
+    fs.rmdirSync(file("data"));
+    write("data", "replacement\n");
+  }, { reportedPaths: [] });
+  fs.unlinkSync(file("data"));
+  fs.mkdirSync(file("data"));
+  write("data/a", "first\n");
+  write("data/new", "user\n");
+  const steps = plan(true);
+  assert.deepEqual(steps.restore.map((entry) => entry.path), ["data/b"]);
+  assert.deepEqual(apply(steps).failed, []);
+  assert.equal(read("data/a"), "first\n");
+  assert.equal(read("data/b"), "second\n");
+  assert.equal(read("data/new"), "user\n");
+});
+
+function directoryReplacements(replaced = true) {
+  const { file, write, read, record } = setup();
+  fs.mkdirSync(file("data"));
+  fs.mkdirSync(file("other"));
+  write("data/a", "first\n");
+  write("other/b", "second\n");
+  const undo = record(() => {
+    fs.unlinkSync(file("data/a"));
+    fs.unlinkSync(file("other/b"));
+    fs.rmdirSync(file("data"));
+    fs.rmdirSync(file("other"));
+    write("data", "replacement\n");
+    if (replaced) write("other", "another\n");
+  }, { reportedPaths: [] });
+  return { file, write, read, ...undo };
+}
+
+test("undo --all holds dependent directory replacements when a parent was edited before preview", () => {
+  const { read, write, plan, apply } = directoryReplacements();
+  write("data", "user\n");
+  const steps = plan(true);
+  assert.deepEqual(steps.restore, []);
+  assert.deepEqual(steps.notRestorable.map((entry) => entry.path).sort(), ["data/a", "other", "other/b"]);
+  assert.deepEqual(apply(steps).failed, []);
+  assert.equal(read("data"), "user\n");
+  assert.equal(read("other"), "another\n");
+});
+
+test("undo --all can recover a legacy child after its replacement file was manually removed", () => {
+  const { file, read, plan, apply, manifest } = directoryReplacements();
+  manifest.version = 2;
+  fs.unlinkSync(file("data"));
+  const steps = plan(true);
+  assert.deepEqual(steps.restore.map((entry) => entry.path), ["data/a"]);
+  assert.deepEqual(apply(steps).failed, []);
+  assert.equal(read("data/a"), "first\n");
+  assert.equal(read("other"), "another\n");
+});
+
+test("undo rollback keeps a published file reachable for a writer with an open handle", (t) => {
+  const { file, read, plan, apply, manifest } = directoryReplacements();
+  const rename = fs.renameSync;
+  let fd;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === path.join(manifest.root, "other") && fs.lstatSync(from).isDirectory()) {
+      throw Object.assign(new Error("disk error"), { code: "EIO" });
+    }
+    const moved = rename(from, to);
+    // Windows can block a directory rename while a child is open. Open the
+    // moved inode here to model the handle that survives a POSIX rename.
+    if (from === path.join(manifest.root, "data") && fs.lstatSync(to).isDirectory()) {
+      fd = fs.openSync(path.join(to, "a"), "a");
+    }
+    return moved;
+  });
+  let result;
+  try {
+    result = apply(plan(true));
+    assert.notEqual(fd, undefined);
+    fs.writeSync(fd, "user\n");
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  const failure = result.failed.find((entry) => entry.path === "data");
+  const location = failure.reason.match(/published copies remain at ([^;]+)/)?.[1];
+  // Windows may also prevent renaming the directory while a file is open.
+  const contents = location ? fs.readFileSync(path.join(location, "a"), "utf8") : read("data/a");
+  assert.equal(contents, "first\nuser\n");
+});
+
+for (const edit of ["none", "concurrent edits", "atomic save"]) {
+  test(`undo --all handles a second directory install failure ${edit === "none" ? "and can retry" : "without losing " + edit}`, (t) => {
+    const { file, write, read, plan, apply, manifest } = directoryReplacements();
+    const paths = fs.readdirSync(file(".")).sort();
+    const steps = plan(true);
+    const rename = fs.renameSync;
+    const unlink = fs.unlinkSync;
+    let rollingBack = false;
+    const save = (target) => {
+      if (rollingBack && edit === "atomic save" &&
+          [path.join(manifest.root, "data"), path.join(manifest.root, "data/a")].includes(target)) {
+        write("pending", "edited\n");
+        rename(file("pending"), file("data/a"));
+        rollingBack = false;
+      }
+    };
+    t.mock.method(fs, "unlinkSync", (target) => {
+      save(target);
+      return unlink(target);
+    });
+    t.mock.method(fs, "renameSync", (from, to) => {
+      save(from);
+      if (to === path.join(manifest.root, "other") && fs.lstatSync(from).isDirectory()) {
+        rollingBack = true;
+        if (edit === "concurrent edits") {
+          write("data/a", "edited\n");
+          write("data/new", "user\n");
+        }
+        throw Object.assign(new Error("disk error"), { code: "EIO" });
+      }
+      return rename(from, to);
+    });
+    const result = apply(steps);
+    t.mock.restoreAll();
+    assert.equal(read("other"), "another\n");
+    if (edit !== "none") {
+      assert.equal(read("data/a"), "edited\n");
+      if (edit === "concurrent edits") assert.equal(read("data/new"), "user\n");
+      return;
+    }
+    assert.deepEqual(result.restored, []);
+    assert.equal(read("data"), "replacement\n");
+    assert.deepEqual(apply(plan(true)).failed, []);
+    assert.equal(read("data/a"), "first\n");
+    assert.equal(read("other/b"), "second\n");
+    assert.deepEqual(fs.readdirSync(file(".")).sort(), paths);
+    assert.ok(manifest.files.every((entry) => entry.restored));
+  });
+}
+
 for (const replaced of [true, false]) {
   test(`undo --all keeps directory replacements retryable when another parent is ${replaced ? "edited" : "created"} after planning`, () => {
-    const { file, write, read, record } = setup();
-    fs.mkdirSync(file("data"));
-    fs.mkdirSync(file("other"));
-    write("data/a", "first\n");
-    write("other/b", "second\n");
-    const { plan, apply } = record(() => {
-      fs.unlinkSync(file("data/a"));
-      fs.unlinkSync(file("other/b"));
-      fs.rmdirSync(file("data"));
-      fs.rmdirSync(file("other"));
-      write("data", "replacement\n");
-      if (replaced) {
-        write("other", "another\n");
-      }
-    }, { reportedPaths: [] });
+    const { file, write, read, plan, apply } = directoryReplacements(replaced);
     const steps = plan(true);
     write("other", "user\n");
     const paths = fs.readdirSync(file(".")).sort();

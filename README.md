@@ -320,6 +320,8 @@ Even with `--all`, undo skips files when patch verification fails, Git index fla
 
 New backups include a checksum of each saved file. Undo skips a missing or damaged backup and reports the affected path. Older backups have no checksum. Git may describe a rewritten move as a deletion and an addition. When the original cannot be restored, `--all` can leave unreported additions in place to preserve the only remaining copy. Check the reported paths before retrying.
 
+If undo has to roll back a directory it already restored, an editor may still have those files open. The failure report gives the location of any preserved copies. Check them for later edits before clearing the job, which can remove copies in its undo backup.
+
 Undo also adds a note to the job's Codex thread that the changes were undone, without starting a turn, so a later `/codex:rescue --resume` does not build on edits that are gone. Without a job id it undoes this session's latest finished rescue job that has changes left to undo. `--dry-run` shows what it would put back and leave alone, and changes nothing.
 
 Examples:
