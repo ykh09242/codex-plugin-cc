@@ -83,6 +83,51 @@ function incompleteIndex(repo, fields = {}) {
   return stored;
 }
 
+test("an unavailable log cannot prevent cancellation or hide a recovered job", () => {
+  const repo = makeTempDir();
+  const logFile = path.join(repo, "missing", "job.log");
+  const queued = task("task-waiting", "queued", { pid: null, logFile });
+  const lost = task("task-lost", "running", { pid: deadPid(), logFile });
+  writeStateWithJobs(repo, [queued, lost], { [queued.id]: queued, [lost.id]: lost });
+  const status = run("node", [SCRIPT, "status", lost.id, "--json"], { cwd: repo });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).job.status, "failed");
+  const cancel = run("node", [SCRIPT, "cancel", queued.id, "--json"], { cwd: repo });
+  assert.equal(cancel.status, 0, cancel.stderr);
+  assert.equal(JSON.parse(cancel.stdout).cancelled, true);
+  assert.equal(readStoredJob(repo, queued.id).status, "cancelled");
+});
+
+test("a launcher lost before registering the worker leaves a recoverable job, never a second launch", () => {
+  const repo = initTaskRepo();
+  const bin = makeTempDir();
+  installFakeCodex(bin);
+  const env = buildEnv(bin);
+  const abort = asImport(`
+    import child from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const spawn = child.spawn;
+    child.spawn = (command, args, options) => {
+      if (args?.[1] === "task-worker") process.exit(73);
+      return spawn(command, args, options);
+    };
+    syncBuiltinESMExports();
+  `);
+  const launch = run("node", ["--import", abort, SCRIPT, "task", "--background", "--write", "edit files"], { cwd: repo, env });
+  assert.equal(launch.status, 73, launch.stderr);
+  const [job] = loadState(repo).jobs;
+  assert.equal(job.status, "queued");
+  assert.equal(job.pid, null);
+  assert.equal(reconcileStaleJobs(repo, { isAlive: () => true })[0].status, "queued");
+  const status = run("node", [SCRIPT, "status", job.id, "--json"], { cwd: repo, env });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).job.status, "failed");
+  assert.match(readStoredJob(repo, job.id).errorMessage, /launcher/i);
+  const late = run("node", [SCRIPT, "task-worker", "--job-id", job.id], { cwd: repo, env });
+  assert.notEqual(late.status, 0);
+  assert.equal(fs.existsSync(path.join(bin, "fake-codex-state.json")), false);
+});
+
 test("a cancel that finds a completed job keeps the ownership recorded only in its result file", () => {
   const repo = makeTempDir();
   const stored = incompleteIndex(repo);

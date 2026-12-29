@@ -2,7 +2,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { isJobWorkerAlive, isWorkerInAnotherNamespace } from "./process.mjs";
+import { isJobWorkerAlive, isLockHolderGone, isWorkerInAnotherNamespace } from "./process.mjs";
 import {
   getConfig,
   listJobs,
@@ -13,7 +13,7 @@ import {
   updateState,
   writeJobFile
 } from "./state.mjs";
-import { appendLogLine, nowIso, pickFinishedJobFields, readStoredJobOrNull as readStoredJob, SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { logJobAction, nowIso, pickFinishedJobFields, readStoredJobOrNull as readStoredJob, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { pendingUndoFiles, readUndoManifest } from "./undo.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -37,6 +37,9 @@ export function isStopGateJob(job) {
 export { readStoredJob };
 
 function describeLostJob(job) {
+  if (!job.pid) {
+    return "The background launcher exited before registering a worker. Check the job and working tree before retrying.";
+  }
   return `The Codex job process (pid ${job.pid}) exited before the job recorded a result, for example after a timeout, a crash, or a restart.`;
 }
 
@@ -56,14 +59,15 @@ export function reconcileStaleJobs(workspaceRoot, options = {}) {
   // A job with this process's own number is the one this process runs, but only within its
   // process namespace: the same number recorded in another one is some other process's.
   const isElsewhere = options.isElsewhere ?? isWorkerInAnotherNamespace;
-  const lost = jobs.filter(
-    (job) =>
-      isActiveStatus(job.status) &&
-      Number.isInteger(job.pid) &&
-      job.pid > 0 &&
-      (job.pid !== process.pid || isElsewhere(job.worker)) &&
-      !isJobWorkerAlive(job, options)
-  );
+  const lost = jobs.filter((job) => {
+    // Until the launcher registers the child or the worker claims its job, neither
+    // a slow launch nor an older record without an owner is proof of failure.
+    if (job.status === "queued" && !job.pid) {
+      return isLockHolderGone(job.launcher?.pid, job.launcher?.pidNamespace, options);
+    }
+    return isActiveStatus(job.status) && Number.isInteger(job.pid) && job.pid > 0 &&
+      (job.pid !== process.pid || isElsewhere(job.worker)) && !isJobWorkerAlive(job, options);
+  });
   if (lost.length === 0) {
     return jobs;
   }
@@ -102,7 +106,7 @@ export function reconcileStaleJobs(workspaceRoot, options = {}) {
   }
   const updated = updateState(workspaceRoot, reconcile);
   for (const { logFile, message } of lostLogs) {
-    appendLogLine(logFile, message);
+    logJobAction(logFile, message);
   }
   return updated.jobs;
 }

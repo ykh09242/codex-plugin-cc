@@ -71,6 +71,16 @@ export function appendLogLine(logFile, message) {
   fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
 }
 
+// Once a command changes a job, failure to append a diagnostic must not interrupt
+// the change or make the caller think it needs to send the command again.
+export function logJobAction(logFile, message) {
+  try {
+    appendLogLine(logFile, message);
+  } catch (error) {
+    process.stderr.write(`Warning: could not append to the job log: ${error.message}\n`);
+  }
+}
+
 export function appendLogBlock(logFile, title, body) {
   if (!logFile || !body) {
     return;

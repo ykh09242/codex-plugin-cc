@@ -51,7 +51,7 @@ import {
   snapshotPatch,
   snapshotWorkingTree
 } from "./lib/git.mjs";
-import { binaryAvailable, isProcessAlive, terminateJobWorker } from "./lib/process.mjs";
+import { binaryAvailable, isProcessAlive, readPidNamespace, terminateJobWorker } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -89,6 +89,7 @@ import {
   createJobProgressUpdater,
   createJobRecord,
   createProgressReporter,
+  logJobAction,
   nowIso,
   pickFinishedJobFields,
   runTrackedJob,
@@ -1596,7 +1597,9 @@ function enqueueBackgroundTask(cwd, job, request) {
     request
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
+  // Do not put the launcher's pid in the worker slot: a cancel must never
+  // signal the parent. A late child must claim a still-queued job under lock.
+  upsertJob(job.workspaceRoot, { ...queuedRecord, launcher: { pid: process.pid, pidNamespace: readPidNamespace() } });
 
   const child = spawnDetachedTaskWorker(cwd, job.id);
   if (child.pid) {
@@ -2099,7 +2102,7 @@ async function handleCancel(argv) {
     endpoint: jobRuntimeEndpoint(job, existing)
   });
   if (interrupt.attempted) {
-    appendLogLine(
+    logJobAction(
       job.logFile,
       interrupt.interrupted
         ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
@@ -2108,7 +2111,7 @@ async function handleCancel(argv) {
   }
   const droppedFollowUps = interrupt.droppedFollowUps ?? [];
   for (const text of droppedFollowUps) {
-    appendLogLine(job.logFile, `Follow-up removed with the cancel, before Codex started it: ${text}`);
+    logJobAction(job.logFile, `Follow-up removed with the cancel, before Codex started it: ${text}`);
   }
 
   // A worker whose Codex runs in the shared broker may have started that broker, which other
@@ -2186,7 +2189,7 @@ async function handleCancel(argv) {
   });
 
   if (finished) {
-    appendLogLine(job.logFile, `A cancel arrived as the job finished (${finished.status}); its result is kept.`);
+    logJobAction(job.logFile, `A cancel arrived as the job finished (${finished.status}); its result is kept.`);
     const payload = {
       jobId: job.id,
       status: finished.status,
@@ -2205,7 +2208,7 @@ async function handleCancel(argv) {
     return;
   }
 
-  appendLogLine(job.logFile, "Cancelled by user.");
+  logJobAction(job.logFile, "Cancelled by user.");
   const payload = {
     jobId: job.id,
     status: "cancelled",
@@ -2218,10 +2221,10 @@ async function handleCancel(argv) {
     ...(workerNotSignalled ? { workerSignalled: false } : {})
   };
   if (interrupt.backgroundStopped) {
-    appendLogLine(job.logFile, "Stopped the background processes the job started.");
+    logJobAction(job.logFile, "Stopped the background processes the job started.");
   }
   if (workerNotSignalled) {
-    appendLogLine(job.logFile, "The job's worker runs in another process namespace and was not signalled.");
+    logJobAction(job.logFile, "The job's worker runs in another process namespace and was not signalled.");
   }
 
   outputCommandResult(
