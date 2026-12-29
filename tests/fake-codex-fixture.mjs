@@ -717,6 +717,10 @@ rl.on("line", (line) => {
     state.overloads = (state.overloads || 0) + 1;
     saveState(state);
     send({ id: message.id, error: { code: -32001, message: "Server overloaded; retry later." } });
+    if (message.method === "thread/queue/add" && process.env.FAKE_CODEX_TURNS_ON_OVERLOAD) {
+      const thread = ensureThread(state, message.params.threadId);
+      runTurnScript(thread.id, thread.lastTurnId, JSON.parse(process.env.FAKE_CODEX_TURNS_ON_OVERLOAD));
+    }
     return;
   }
 
@@ -956,6 +960,9 @@ rl.on("line", (line) => {
       }
 
       case "thread/queue/add": {
+        if (process.env.FAKE_CODEX_QUEUE_ADD_FAILS) {
+          throw new Error("queue addition refused");
+        }
         if (!state.capabilities || state.capabilities.experimentalApi !== true) {
           throw new Error("thread/queue/add requires experimentalApi capability");
         }
@@ -968,6 +975,9 @@ rl.on("line", (line) => {
         saveState(state);
         send({ id: message.id, result: { queuedSubmission: { id: queuedId, clientUserMessageId: message.params.clientUserMessageId, input: message.params.input, responsesapiClientMetadata: null } } });
         send({ method: "thread/queue/changed", params: { threadId: thread.id } });
+        if (process.env.FAKE_CODEX_TURNS_ON_QUEUE) {
+          runTurnScript(thread.id, thread.lastTurnId, JSON.parse(process.env.FAKE_CODEX_TURNS_ON_QUEUE));
+        }
         break;
       }
 

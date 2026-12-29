@@ -282,6 +282,16 @@ test("the broker preserves uncertainty if a refused steer was requeued but lost 
     assert.equal(result.status, 1);
     assert.doesNotMatch(result.stderr, /send it again/i);
     assert.match(result.stderr, /could not confirm/i);
+    fs.writeFileSync(env.FAKE_CODEX_TURN_RELEASE, "");
+    const finished = await waitFor(() => {
+      const job = readJob(repo, env, jobId);
+      return job.status === "running" ? null : job;
+    });
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.turnId, "turn_2");
+    const answer = run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
+    assert.equal(JSON.parse(answer.stdout).storedJob.result.rawOutput, "Follow-up handled: once");
+    assert.equal(readFakeState().turnStartCount, 1);
   } finally {
     run("node", [SCRIPT, "cancel", jobId], { cwd: repo, env });
   }

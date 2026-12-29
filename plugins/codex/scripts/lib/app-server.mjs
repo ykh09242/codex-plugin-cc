@@ -119,6 +119,7 @@ export const CODEX_QUESTIONS_NOTIFICATION = "codexCompanion/questionsAsked";
  * `/codex:steer --queue`) belongs to, so it waits for the turn Codex starts with it.
  */
 export const FOLLOW_UP_QUEUED_NOTIFICATION = "codexCompanion/followUpQueued";
+export const FOLLOW_UP_PENDING_NOTIFICATION = "codexCompanion/followUpPending";
 
 /**
  * The broker tells the same client that a queued follow-up message was taken off the queue
@@ -155,6 +156,9 @@ export const CLAUDE_PROCESS_NOTIFICATION = "codexCompanion/claudeProcess";
  * stopped never says it, and a runtime that does not know the notification passes over it.
  */
 export const RUN_SETTLED_NOTIFICATION = "codexCompanion/runSettled";
+// The worker has stopped collecting turns but still owns cleanup until runSettled.
+export const CAPTURE_ENDED_NOTIFICATION = "codexCompanion/captureEnded";
+export const RESUMED_TURNS_NOTIFICATION = "codexCompanion/resumedTurns";
 
 // Codex's own guidance for request_user_input puts the recommended option first; this answer lets
 // it go on with that choice and keep it visible, instead of leaving the question blank.
@@ -315,12 +319,14 @@ class AppServerClientBase {
    * @template {AppServerMethod} M
    * @param {M} method
    * @param {import("./app-server-protocol").AppServerRequestParams<M>} params
+   * @param {(result: import("./app-server-protocol").AppServerResponse<M>) => void} [onResult] Observes success before the next protocol line.
+   * @param {() => void} [beforeRetry] Rechecks ownership after an overload delay.
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
-  async request(method, params) {
+  async request(method, params, onResult, beforeRetry) {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        const result = await this.requestOnce(method, params);
+        const result = await this.requestOnce(method, params, onResult);
         if (TURN_STARTING_METHODS.has(method)) {
           this.turnAccepted = true;
         }
@@ -332,11 +338,12 @@ class AppServerClientBase {
           throw error;
         }
         await new Promise((resolve) => setTimeout(resolve, OVERLOAD_RETRY_DELAYS_MS[attempt]));
+        beforeRetry?.();
       }
     }
   }
 
-  requestOnce(method, params) {
+  requestOnce(method, params, onResult) {
     if (this.closed) {
       throw new Error("codex app-server client is closed.");
     }
@@ -349,7 +356,7 @@ class AppServerClientBase {
     this.nextId += 1;
 
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
+      this.pending.set(id, { resolve, reject, method, onResult });
       this.sendMessage({ id, method, params });
       if (TURN_STARTING_METHODS.has(method)) {
         this.turnStartSent = true;
@@ -404,7 +411,16 @@ class AppServerClientBase {
         const text = this.explainRequestError(message.error.message ?? `codex app-server ${pending.method} failed.`);
         pending.reject(createProtocolError(text, message.error));
       } else {
-        pending.resolve(message.result ?? {});
+        const result = message.result ?? {};
+        pending.resolve(result);
+        // Resolving schedules the caller after this whole chunk. A broker tracking
+        // a queue change must see it before the very next line in that chunk.
+        try {
+          pending.onResult?.(result);
+        } catch {
+          // The request already succeeded. Never retry it or lose later lines.
+          process.stderr.write(`Failed to observe the response to ${pending.method}.\n`);
+        }
       }
       return;
     }

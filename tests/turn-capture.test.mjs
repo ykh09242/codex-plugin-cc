@@ -4,10 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, initCommittedRepo, waitFor } from "./runtime-helpers.mjs";
+import { SCRIPT, deadPid, initCommittedRepo, waitFor } from "./runtime-helpers.mjs";
+import { createJobProgressUpdater, pickFinishedJobFields, readStoredJobOrNull, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { loadBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { resolveStateFile } from "../plugins/codex/scripts/lib/state.mjs";
 
 const PROMPT = "follow the script";
 
@@ -192,6 +196,265 @@ test("a delayed start and completion cannot use another queued message", async (
   assert.equal(JSON.parse(result.stdout).storedJob.result.rawOutput, "Third answer.");
 });
 
+const replayFirstTurn = [
+  { notify: { method: "turn/started", params: { threadId: "$thread", turn: { id: "turn_1", status: "inProgress" } } } },
+  { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "turn_1", status: "completed" } } } }
+];
+
+test("a replay between queued turns cannot close the stream before the final failed turn", async () => {
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
+  const { repo, env, readFakeState } = setUp([
+    { started: true },
+    { waitFor: turnMayEnd },
+    { message: "First answer." },
+    { end: "completed" },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "completed" },
+    { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "$turn", status: "completed" } } } },
+    ...replayFirstTurn,
+    { nextTurn: true },
+    { message: "Third answer." },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const { finished, jobId } = await queueAndFinish(repo, env, turnMayEnd, ["second turn", "third turn"]);
+  assert.equal(finished.status, "failed");
+  assert.equal(finished.turnId, "turn_3");
+  assert.equal(finished.errorMessage, STREAM_ERROR.message);
+  const result = run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
+  assert.equal(JSON.parse(result.stdout).storedJob.result.rawOutput, "Third answer.");
+  assert.equal(readFakeState().turnStartCount, 1);
+});
+
+test("a queue reply and follow-up sent in one write keep the follow-up's result", async () => {
+  const { repo, env, readFakeState } = setUp([{ started: true }]);
+  env.FAKE_CODEX_ONE_WRITE = "1";
+  env.FAKE_CODEX_TURNS_ON_QUEUE = JSON.stringify([
+    { message: "First answer." },
+    { end: "completed" },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const { finished } = await queueAndFinish(repo, env, null, ["second turn"]);
+  assert.equal(finished.status, "failed");
+  assert.equal(finished.turnId, "turn_2");
+  assert.equal(finished.errorMessage, STREAM_ERROR.message);
+  assert.equal(readFakeState().turnStartCount, 1);
+});
+
+test("a job finalizing after a confirmed silent completion refuses another queue submission", () => refuseLateQueue("cleanup"));
+test("the queue closes before the worker reports a confirmed silent completion", () => refuseLateQueue("lookup"));
+
+async function refuseLateQueue(pauseAt) {
+  const dir = makeTempDir();
+  const cleanup = path.join(dir, "cleanup");
+  const release = path.join(dir, "release");
+  const preload = path.join(dir, "hold-cleanup.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import { CodexAppServerClient } from "${new URL("../plugins/codex/scripts/lib/app-server.mjs", import.meta.url)}";
+    if (process.argv[2] === "task-worker") {
+      const connect = CodexAppServerClient.connect.bind(CodexAppServerClient);
+      CodexAppServerClient.connect = async (...args) => {
+        const client = await connect(...args);
+        const hold = () => {
+          fs.writeFileSync(${JSON.stringify(cleanup)}, "");
+          const until = Date.now() + 20000;
+          const cell = new Int32Array(new SharedArrayBuffer(4));
+          while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() < until) {
+            Atomics.wait(cell, 0, 0, 20);
+          }
+        };
+        const request = client.request.bind(client);
+        client.request = (method, ...args) => {
+          if (${pauseAt === "cleanup"} && method === "thread/backgroundTerminals/list") hold();
+          return request(method, ...args);
+        };
+        const notify = client.notify.bind(client);
+        client.notify = (method, ...args) => {
+          if (${pauseAt === "lookup"} && method === "codexCompanion/captureEnded") hold();
+          return notify(method, ...args);
+        };
+        return client;
+      };
+    }
+  `);
+  const { repo, env, readFakeState } = setUp([
+    { started: true },
+    { message: "First answer." },
+    { end: "completed", silent: true }
+  ]);
+  env.NODE_OPTIONS = `--import=${pathToFileURL(preload)}`;
+  env.FAKE_CODEX_TURNS_ON_QUEUE = JSON.stringify([{ nextTurn: true }, { end: "failed", error: STREAM_ERROR }]);
+  // Have the fake record a background command so cleanup has observable work.
+  const jobId = await startQueueableTask(repo, env, ["start the dev server"]);
+  let queued;
+  try {
+    await waitFor(() => fs.existsSync(cleanup), { timeoutMs: 20000 });
+    queued = run("node", [SCRIPT, "steer", jobId, "--queue", "too late"], { cwd: repo, env });
+  } finally {
+    fs.writeFileSync(release, "");
+  }
+  const finished = await waitFor(() => {
+    const job = readJob(repo, env, jobId);
+    return job.status === "running" ? null : job;
+  }, { timeoutMs: 20000 });
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.turnId, "turn_1");
+  assert.equal(queued.status, 1, queued.stdout);
+  assert.match(queued.stderr, /no longer following|no longer active/);
+  assert.equal(readFakeState().queueAdds?.length ?? 0, 0);
+  assert.deepEqual(readFakeState().backgroundCleaned, [finished.threadId]);
+}
+
+test("a turn ending during a queue retry still waits for the accepted follow-up", async () => {
+  const { repo, env, readFakeState } = setUp([{ started: true }]);
+  env.FAKE_CODEX_OVERLOAD_ONCE = "thread/queue/add";
+  env.FAKE_CODEX_TURNS_ON_OVERLOAD = JSON.stringify([{ message: "First answer." }, { end: "completed" }]);
+  env.FAKE_CODEX_TURNS_ON_QUEUE = JSON.stringify([
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const { finished } = await queueAndFinish(repo, env, null, ["second turn"]);
+  assert.equal(finished.status, "failed");
+  assert.equal(finished.turnId, "turn_2");
+  assert.equal(finished.errorMessage, STREAM_ERROR.message);
+  assert.equal(readFakeState().queueAdds.length, 1);
+  assert.equal(readFakeState().turnStartCount, 1);
+});
+
+for (const interrupted of [false, true]) {
+  test(interrupted ? "an interruption stops a pending queue retry" : "a refused queue retry releases the failed turn", async () => {
+    const { repo, env, readFakeState } = setUp([{ started: true }]);
+    env.FAKE_CODEX_OVERLOAD_ONCE = "thread/queue/add";
+    env.FAKE_CODEX_TURNS_ON_OVERLOAD = JSON.stringify([
+      { message: "First answer." },
+      interrupted ? { end: "interrupted" } : { end: "failed", error: STREAM_ERROR }
+    ]);
+    if (!interrupted) {
+      env.FAKE_CODEX_QUEUE_ADD_FAILS = "1";
+    }
+    const jobId = await startQueueableTask(repo, env);
+    const queued = run("node", [SCRIPT, "steer", jobId, "--queue", "do not start"], { cwd: repo, env });
+    assert.equal(queued.status, 1, queued.stdout);
+    assert.match(queued.stderr, interrupted ? /ended|interrupted|no longer/i : /queue addition refused/);
+    const finished = await waitFor(() => {
+      const job = readJob(repo, env, jobId);
+      return job.status === "running" ? null : job;
+    }, { timeoutMs: 10000 });
+    assert.equal(finished.status, "failed");
+    assert.equal(finished.turnId, "turn_1");
+    assert.match(finished.errorMessage, interrupted ? /interrupted/ : /stream disconnected before completion/);
+    assert.equal(readFakeState().queueAdds?.length ?? 0, 0);
+  });
+}
+
+test("a resumed task cannot spend a queued message on a replay from its previous job", () => resumeOnReplay(false));
+test("a resumed task also filters replays from an older alias history", () => resumeOnReplay(true));
+test("resume filters the turn in a finished alias record even when the index write was lost", () => resumeOnReplay(true, true));
+
+async function resumeOnReplay(splitHistory, missedIndex = false) {
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
+  const { repo, env, readFakeState } = setUp([{ started: true }, { message: "First answer." }, { end: "completed" }]);
+  const initial = run("node", [SCRIPT, "task", "--json", PROMPT], { cwd: repo, env });
+  assert.equal(initial.status, 0, initial.stderr);
+  let legacyIndex;
+  let originalIndex;
+  if (splitHistory) {
+    // Simulate the old alias directory name while keeping the active broker
+    // in place. Only the legacy history now knows the previous turn id.
+    const file = resolveStateFile(repo);
+    const state = JSON.parse(fs.readFileSync(file, "utf8"));
+    const legacy = path.join(path.dirname(path.dirname(file)), "old-alias-" + path.basename(path.dirname(file)).slice(-16));
+    fs.mkdirSync(legacy);
+    if (missedIndex) {
+      const job = state.jobs[0];
+      fs.mkdirSync(path.join(legacy, "jobs"));
+      const name = job.id + ".json";
+      fs.copyFileSync(path.join(path.dirname(file), "jobs", name), path.join(legacy, "jobs", name));
+      Object.assign(job, { status: "running", pid: deadPid(), turnId: null });
+    }
+    legacyIndex = path.join(legacy, "state.json");
+    originalIndex = JSON.stringify(state);
+    fs.writeFileSync(legacyIndex, originalIndex);
+    fs.writeFileSync(file, JSON.stringify({ ...state, jobs: [] }));
+  }
+  fs.writeFileSync(env.FAKE_CODEX_TURN_SCRIPT, JSON.stringify([
+    { started: true },
+    { waitFor: turnMayEnd },
+    ...replayFirstTurn,
+    { message: "Second answer." },
+    { end: "completed" },
+    { nextTurn: true },
+    { message: "Third answer." },
+    { end: "failed", error: STREAM_ERROR }
+  ]));
+  const { finished } = await queueAndFinish(repo, env, turnMayEnd, ["third turn"], ["--resume", JSON.parse(initial.stdout).jobId]);
+  assert.equal(finished.status, "failed");
+  assert.equal(finished.turnId, "turn_3");
+  assert.equal(finished.errorMessage, STREAM_ERROR.message);
+  assert.equal(readFakeState().turnStartCount, 2);
+  if (legacyIndex) assert.equal(fs.readFileSync(legacyIndex, "utf8"), originalIndex);
+}
+
+test("a resumed task remembers nonfinal turns of its previous job without recording them again", async () => {
+  const firstMayEnd = path.join(makeTempDir(), "first-may-end");
+  const { repo, env, readFakeState } = setUp([
+    { started: true },
+    { waitFor: firstMayEnd },
+    { end: "completed" },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "completed" }
+  ]);
+  const first = await queueAndFinish(repo, env, firstMayEnd, ["second turn"]);
+  assert.equal(first.finished.status, "completed");
+  assert.equal(first.finished.turnId, "turn_2");
+
+  const thirdMayEnd = path.join(makeTempDir(), "third-may-end");
+  fs.writeFileSync(env.FAKE_CODEX_TURN_SCRIPT, JSON.stringify([
+    { started: true },
+    { waitFor: thirdMayEnd },
+    ...replayFirstTurn,
+    { message: "Third answer." },
+    { end: "completed" },
+    { nextTurn: true },
+    { message: "Fourth answer." },
+    { end: "failed", error: STREAM_ERROR }
+  ]));
+  const resumed = await queueAndFinish(repo, env, thirdMayEnd, ["fourth turn"], ["--resume", first.jobId]);
+  assert.equal(resumed.finished.status, "failed");
+  assert.equal(resumed.finished.turnId, "turn_4");
+  assert.equal(resumed.finished.errorMessage, STREAM_ERROR.message);
+  assert.equal(readFakeState().turnStartCount, 2);
+  for (const [job, previous] of [[first, "turn_1"], [resumed, "turn_3"]]) {
+    assert.deepEqual(job.finished.earlierTurnIds, [previous]);
+    const result = run("node", [SCRIPT, "result", job.jobId, "--json"], { cwd: repo, env });
+    assert.deepEqual(JSON.parse(result.stdout).storedJob.earlierTurnIds, [previous]);
+  }
+});
+
+test("turn history follows the current root thread and survives rebuilding a finished job", async () => {
+  const repo = makeTempDir();
+  const job = { id: "task-turn-history", workspaceRoot: repo, jobClass: "task" };
+  const update = createJobProgressUpdater(repo, job.id);
+  await runTrackedJob(job, async () => {
+    update({ threadId: "old", turnId: "a" });
+    update({ threadId: "old", turnId: "b" });
+    assert.deepEqual(readStoredJobOrNull(repo, job.id).earlierTurnIds, ["a"]);
+    update({ threadId: "new" });
+    assert.equal(readStoredJobOrNull(repo, job.id).turnId, null);
+    update({ threadId: "new", turnId: "c" });
+    update({ threadId: "new", turnId: "c" });
+    update({ threadId: "new", turnId: "d" });
+    return { exitStatus: 0, threadId: "new", turnId: "d", payload: { rawOutput: "ok" }, rendered: "ok", summary: "ok" };
+  });
+  const stored = readStoredJobOrNull(repo, job.id);
+  assert.deepEqual(pickFinishedJobFields(stored).earlierTurnIds, ["c"]);
+});
+
 test("replayed messages between queued turns cannot replace the last answer", async () => {
   const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
   const { repo, env } = setUp([
@@ -261,8 +524,8 @@ test("a follow-up queued after the final answer still runs as part of the job", 
   assert.match(result.stdout, /^Second answer\.\n/);
 });
 
-async function queueAndFinish(repo, env, turnMayEnd, messages) {
-  const launched = run("node", [SCRIPT, "task", "--background", "--json", PROMPT], { cwd: repo, env });
+async function startQueueableTask(repo, env, options = []) {
+  const launched = run("node", [SCRIPT, "task", "--background", "--json", ...options, PROMPT], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
   const { jobId } = JSON.parse(launched.stdout);
   await waitFor(
@@ -272,18 +535,25 @@ async function queueAndFinish(repo, env, turnMayEnd, messages) {
     },
     { timeoutMs: 20000 }
   );
+  return jobId;
+}
+
+async function queueAndFinish(repo, env, turnMayEnd, messages, options = []) {
+  const jobId = await startQueueableTask(repo, env, options);
   for (const message of messages) {
     const queued = run("node", [SCRIPT, "steer", jobId, "--queue", message], { cwd: repo, env });
     assert.equal(queued.status, 0, queued.stderr);
   }
-  fs.writeFileSync(turnMayEnd, "");
+  if (turnMayEnd) {
+    fs.writeFileSync(turnMayEnd, "");
+  }
 
   const finished = await waitFor(
     () => {
       const job = readJob(repo, env, jobId);
       return job.status === "running" || job.status === "queued" ? null : job;
     },
-    { timeoutMs: 30000 }
+    { timeoutMs: 40000 }
   );
   return { finished, jobId };
 }
@@ -361,6 +631,63 @@ test("an earlier turn's delayed completion does not end the last turn of a goal"
   const result = run("node", [SCRIPT, "task", "--goal", PROMPT], { cwd: repo, env, timeout: 15000 });
   assert.equal(result.status, 1, result.stdout);
   assert.match(result.stdout, /stream disconnected before completion[\s\S]*Final result\./);
+});
+
+function checkReplayedGoalTurn(firstEndsEarly) {
+  const { repo, env, readFakeState } = setUp([
+    { started: true },
+    ...(!firstEndsEarly ? [{ wait: 300 }] : []),
+    { message: "First answer." },
+    { end: "completed" },
+    ...(firstEndsEarly ? [{ wait: 300 }] : []),
+    { nextTurn: true },
+    { message: "Final answer." },
+    { notify: { method: "thread/goal/updated", params: { threadId: "$thread", turnId: "$turn", goal: { objective: PROMPT, status: "complete" } } } },
+    ...replayFirstTurn,
+    { notify: { method: "item/completed", params: {
+      threadId: "$thread", turnId: "turn_1",
+      item: { type: "agentMessage", id: "msg_1_turn_1", text: "First answer.", phase: "final_answer" }
+    } } },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  env.FAKE_CODEX_ONE_WRITE = "1";
+  const result = run("node", [SCRIPT, "task", "--goal", "--json", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.ok(loadBrokerSession(repo)?.endpoint);
+  assert.equal(result.status, 1, result.stderr || result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.turnId, "turn_2");
+  assert.equal(payload.goalTurns, 2);
+  assert.equal(payload.rawOutput, "Final answer.");
+  assert.equal(readJob(repo, env, payload.jobId).errorMessage, STREAM_ERROR.message);
+  assert.equal(readFakeState().turnStartCount, 1);
+}
+
+test("a replay during a goal turn cannot replace its answer or hide its failure", () => checkReplayedGoalTurn(false));
+test("a replay after the first turn ended before goal setup cannot close the new stream", () => checkReplayedGoalTurn(true));
+
+test("a stale goal update after a lost completion cannot end the next turn's stream", () => {
+  const complete = (turnId) => ({
+    notify: { method: "thread/goal/updated", params: { threadId: "$thread", turnId, goal: { objective: PROMPT, status: "complete" } } }
+  });
+  const { repo, env } = setUp([
+    { started: true },
+    { wait: 300 },
+    { message: "First answer." },
+    { end: "completed", silent: true },
+    { nextTurn: true },
+    complete("turn_1"),
+    { message: "Second answer." },
+    { end: "completed" },
+    { nextTurn: true },
+    { message: "Final answer." },
+    complete("$turn"),
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const result = run("node", [SCRIPT, "task", "--goal", "--json", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.equal(result.status, 1, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.goalTurns, 3);
+  assert.equal(payload.rawOutput, "Final answer.");
 });
 
 test("the parts of an answer Codex sends before its final message are kept, in order", () => {

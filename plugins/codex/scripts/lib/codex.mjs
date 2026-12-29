@@ -77,8 +77,11 @@ import {
   BROKER_ENDPOINT_ENV,
   CODEX_QUESTIONS_NOTIFICATION,
   CodexAppServerClient,
+  CAPTURE_ENDED_NOTIFICATION,
   FOLLOW_UP_DROPPED_NOTIFICATION,
+  FOLLOW_UP_PENDING_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
+  RESUMED_TURNS_NOTIFICATION,
   RUN_SETTLED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION,
   isBrokerBusyError,
@@ -608,6 +611,9 @@ function composeTurnAnswer(state) {
  * that ends without an answer.
  */
 function beginLaterTurn(state, turnId) {
+  if (state.turnId) {
+    state.earlierTurnIds.add(state.turnId);
+  }
   const answer = [composeTurnAnswer(state).trim(), state.proposedPlan ?? ""].filter(Boolean).join("\n\n");
   if (answer) {
     state.earlierAnswer = answer;
@@ -674,7 +680,7 @@ function startGoalTurn(state, turnId) {
     clearTimeout(state.goalIdleTimer);
     state.goalIdleTimer = null;
   }
-  if (!state.goalTurnActive) {
+  if (!state.goalTurnActive || (state.turnId && turnId !== state.turnId)) {
     state.goalTurnActive = true;
     state.goalTurnCount += 1;
     beginLaterTurn(state, turnId);
@@ -724,9 +730,6 @@ function finishTaskTurn(state, turn, options = {}) {
 }
 
 function startFollowUpTurn(state, turnId) {
-  if (state.turnId) {
-    state.earlierTurnIds.add(state.turnId);
-  }
   state.pendingFollowUps -= 1;
   if (state.followUpTimer) {
     clearTimeout(state.followUpTimer);
@@ -954,26 +957,31 @@ function belongsToTurn(state, message) {
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
   }
+  const messageTurnId = extractTurnId(message);
+  if (messageThreadId === state.threadId && state.earlierTurnIds.has(messageTurnId)) {
+    return false;
+  }
+  const betweenTurns = state.awaitingFollowUp || (state.goalMode && !state.goalTurnActive);
   // Goal and follow-up runs take a new turn/started, but a delayed or repeated completion
   // must never finish a different turn or the gap between turns.
   if (messageThreadId === state.threadId && message.method === "turn/completed") {
-    return !state.awaitingFollowUp && (!state.goalMode || state.goalTurnActive)
-      && (!state.turnId || extractTurnId(message) === state.turnId);
+    return !betweenTurns && (!state.turnId || messageTurnId === state.turnId);
   }
   // A queued turn may start before we hear the previous turn ended. A replay must
   // never spend a queued message or switch the run back to an earlier turn.
-  if (messageThreadId === state.threadId && message.method === "turn/started" && !state.goalMode
-      && state.pendingFollowUps > 0) {
+  if (messageThreadId === state.threadId && message.method === "turn/started"
+      && (state.goalMode || state.pendingFollowUps > 0)) {
     const id = message.params.turn?.id;
-    return typeof id === "string" && id.length > 0 && !state.earlierTurnIds.has(id)
-      && (!state.awaitingFollowUp || id !== state.turnId);
+    return typeof id === "string" && id.length > 0 && (!betweenTurns || id !== state.turnId);
   }
-  if (messageThreadId === state.threadId && (state.goalMode || state.awaitingFollowUp)) {
-    // Between turns only thread-wide events and the next start belong to this run.
-    return state.goalMode || !extractTurnId(message);
+  if (messageThreadId === state.threadId && betweenTurns) {
+    // A goal can settle just after its turn ended. No late item may change that turn's answer.
+    if (state.goalMode && (message.method === "thread/goal/updated" || message.method === "thread/goal/cleared")) {
+      return !messageTurnId || messageTurnId === state.turnId;
+    }
+    return !messageTurnId;
   }
   const trackedTurnId = state.threadTurnIds.get(messageThreadId) ?? null;
-  const messageTurnId = extractTurnId(message);
   return trackedTurnId === null || messageTurnId === null || messageTurnId === trackedTurnId;
 }
 
@@ -1310,10 +1318,17 @@ function applyTurnNotification(state, message) {
         }
       }
       break;
+    case FOLLOW_UP_PENDING_NOTIFICATION:
+      if (!state.goalMode && message.params.threadId === state.threadId) {
+        state.pendingFollowUps += 1;
+      }
+      break;
     case FOLLOW_UP_DROPPED_NOTIFICATION:
       if (!state.goalMode && (message.params.threadId ?? null) === state.threadId && state.pendingFollowUps > 0) {
         state.pendingFollowUps -= 1;
-        emitProgress(state.onProgress, "A queued follow-up message was removed; Codex will not start a turn for it.");
+        if (!message.params.rejected) {
+          emitProgress(state.onProgress, "A queued follow-up message was removed; Codex will not start a turn for it.");
+        }
         if (state.awaitingFollowUp && state.pendingFollowUps === 0) {
           state.awaitingFollowUp = false;
           completeTurn(state, state.lastTurn);
@@ -1322,8 +1337,13 @@ function applyTurnNotification(state, message) {
       break;
     case FOLLOW_UP_QUEUED_NOTIFICATION:
       if (!state.goalMode && (message.params.threadId ?? null) === state.threadId) {
-        state.pendingFollowUps += 1;
-        emitProgress(state.onProgress, "A follow-up message is queued; Codex starts it when this turn ends.");
+        // An older broker only announces accepted submissions.
+        if (!message.params.reserved) {
+          state.pendingFollowUps += 1;
+        }
+        emitProgress(state.onProgress, message.params.deliveryUnknown
+          ? "Codex did not confirm the queued message. Waiting for a possible follow-up turn."
+          : "A follow-up message is queued; Codex starts it when this turn ends.");
       }
       break;
     case "thread/goal/updated":
@@ -1398,6 +1418,15 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 
     return await state.completion;
   } finally {
+    if (state.completed && client.transport === "broker") {
+      // A lookup can confirm the last turn without a completion notification.
+      // Close the queue before releasing the capture, while retaining cleanup ownership.
+      try {
+        client.notify(CAPTURE_ENDED_NOTIFICATION, {});
+      } catch {
+        // A disconnected broker cannot accept more messages for this run.
+      }
+    }
     clearCompletionTimer(state);
     if (state.goalIdleTimer) {
       clearTimeout(state.goalIdleTimer);
@@ -3785,6 +3814,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       emitProgress(options.onProgress, `Warning: ${warning}`);
     }
     let threadResponse;
+    const resumedTurnIds = new Set();
     const permissions = options.permissions ? await resolvePermissionProfile(client, cwd, options.permissions) : null;
     // Auto-review lets Codex ask to go past its sandbox (network, .git, outside the workspace); a
     // reviewer agent approves or denies each request, since nobody can answer one mid-run here.
@@ -3816,6 +3846,14 @@ export async function runAppServerTurn(cwd, options = {}) {
         withPinnedWorkspaceStateDir(cwd, dir, resumeJobs)
       );
       for (const job of [...currentJobs, ...previousJobs]) {
+        if (job.threadId === options.resumeThreadId) {
+          const earlier = Array.isArray(job.earlierTurnIds) ? job.earlierTurnIds : [];
+          for (const id of [...earlier, job.turnId]) {
+            if (typeof id === "string" && id) {
+              resumedTurnIds.add(id);
+            }
+          }
+        }
         if ((job.sessionId ?? null) === (options.sessionId ?? null)) {
           continue;
         }
@@ -3938,6 +3976,14 @@ export async function runAppServerTurn(cwd, options = {}) {
       client,
       threadId,
       async (state) => {
+        // Resume excludes turn history. Use the ids the jobs already recorded, even
+        // if this runtime was started after those jobs finished.
+        if (resumedTurnIds.size) {
+          state.earlierTurnIds = resumedTurnIds;
+          if (client.transport === "broker") {
+            client.notify(RESUMED_TURNS_NOTIFICATION, { threadId, turnIds: [...resumedTurnIds] });
+          }
+        }
         // The first turn carries the run's overrides (model, effort, sandbox), which later turns
         // keep. A goal set while that turn runs takes it over, and Codex keeps starting turns
         // until it marks the goal complete or blocked, or the token budget runs out.
@@ -3955,6 +4001,10 @@ export async function runAppServerTurn(cwd, options = {}) {
           outputSchema: options.outputSchema ?? null
         });
         requestedTurnId = response.turn?.id ?? null;
+        if (requestedTurnId) {
+          // The response can be the only record of the first turn if its start notice was lost.
+          state.onProgress?.({ message: "", phase: null, threadId, turnId: requestedTurnId });
+        }
         if (goal) {
           let goalSet;
           try {

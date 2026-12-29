@@ -11,8 +11,11 @@ import {
   BROKER_ERROR_SOURCE,
   CLAUDE_PROCESS_NOTIFICATION,
   CodexAppServerClient,
+  CAPTURE_ENDED_NOTIFICATION,
   FOLLOW_UP_DROPPED_NOTIFICATION,
+  FOLLOW_UP_PENDING_NOTIFICATION,
   FOLLOW_UP_QUEUED_NOTIFICATION,
+  RESUMED_TURNS_NOTIFICATION,
   RUNTIME_STOPPED_NOTIFICATION,
   RUN_SETTLED_NOTIFICATION,
   SETTINGS_CHANGED_NOTIFICATION,
@@ -134,11 +137,16 @@ async function main() {
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
   let activeRequestSocket = null;
   let activeStreamSocket = null;
+  let captureEnded = false;
   let activeStreamThreadIds = null;
   let activeTurnId = null;
   // A goal or queued follow-up keeps the stream between turns. The previous id remains
   // known in that gap, even though no completion can be accepted until the next start.
   let turnRunning = false;
+  let earlierTurnIds = new Set();
+  // A short first turn can end before this client sets its goal. Only that
+  // connection's goal on the same thread can continue the finished turn.
+  const finishedBeforeGoal = new WeakMap();
   const pendingStarts = new Set();
   // The threads of the subagents the stream's turn works with: see noteStreamSubagentThreads.
   let activeStreamSubagentThreadIds = new Set();
@@ -198,6 +206,7 @@ async function main() {
   const streamsBegun = new Map();
   let streamNumber = 0;
   function noteStreamBegun(threadIds) {
+    captureEnded = false;
     streamNumber += 1;
     for (const threadId of threadIds) {
       streamsBegun.set(threadId, streamNumber);
@@ -386,7 +395,7 @@ async function main() {
       return { method, threadId, turnId: params?.turn?.id, status: params?.turn?.status };
     }
     if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
-      return { method, threadId, status: params?.goal?.status };
+      return { method, threadId, turnId: params?.turnId, status: params?.goal?.status };
     }
     return null;
   }
@@ -430,6 +439,7 @@ async function main() {
   }
 
   function endStream() {
+    earlierTurnIds = new Set();
     activeStreamSocket = null;
     activeStreamThreadIds = null;
     activeTurnId = null;
@@ -448,14 +458,25 @@ async function main() {
       return;
     }
     const { method, threadId, turnId, status } = event;
-    if (!activeStreamThreadIds.has(threadId) || (activeGoal && threadId !== activeGoal.threadId)) {
+    if (!activeStreamThreadIds.has(threadId) || (activeGoal && threadId !== activeGoal.threadId) || earlierTurnIds.has(turnId)) {
       return;
     }
     if (method === "turn/started") {
-      if (!turnRunning && turnId && turnId === activeTurnId) {
+      if (typeof turnId !== "string" || !turnId || turnId === activeTurnId) {
         return;
       }
-      activeTurnId = turnRunning ? activeTurnId ?? turnId : turnId;
+      // Spend a queued message only when its distinct turn starts. A missing
+      // completion must not keep the previous turn in charge of the stream.
+      if (!activeGoal && (!turnRunning || activeTurnId)) {
+        if (!queuedFollowUps) {
+          return;
+        }
+        queuedFollowUps -= 1;
+      }
+      if (activeTurnId) {
+        earlierTurnIds.add(activeTurnId);
+      }
+      activeTurnId = turnId;
       turnRunning = true;
     } else if (method === "turn/completed") {
       // A notification for a previous turn on this thread cannot release the current one.
@@ -464,14 +485,11 @@ async function main() {
       }
       activeTurnId = turnId;
       turnRunning = false;
-      if (!activeGoal) {
-        if (queuedFollowUps > 0 && status !== "interrupted") {
-          queuedFollowUps -= 1;
-        } else {
-          endStream();
-        }
+      if (!activeGoal && (!queuedFollowUps || status === "interrupted")) {
+        finishedBeforeGoal.set(activeStreamSocket, { threadId, turnId, earlierTurnIds });
+        endStream();
       }
-    } else if (activeGoal) {
+    } else if (activeGoal && (!turnId || !activeTurnId || turnId === activeTurnId)) {
       activeGoal.settled = method === "thread/goal/cleared" || status !== "active";
     }
     if (activeGoal?.settled && !turnRunning) {
@@ -567,6 +585,7 @@ async function main() {
     lastConnectionAt = Date.now();
     socket.setEncoding("utf8");
     let buffer = "";
+    let resumedTurns = null;
 
     socket.on("data", async (chunk) => {
       spoken.add(socket);
@@ -626,6 +645,19 @@ async function main() {
           continue;
         }
 
+        if (message.method === RESUMED_TURNS_NOTIFICATION && message.id === undefined) {
+          // Only the next stream on this connection can claim these previous job ids.
+          resumedTurns = message.params;
+          continue;
+        }
+
+        if (message.method === CAPTURE_ENDED_NOTIFICATION && message.id === undefined) {
+          if (activeStreamSocket === socket) {
+            captureEnded = true;
+          }
+          continue;
+        }
+
         if (message.method === RUN_SETTLED_NOTIFICATION && message.id === undefined) {
           // Said of the stream the client has: a run whose turn's end Codex reported has none left.
           if (activeStreamSocket === socket) {
@@ -677,25 +709,54 @@ async function main() {
           continue;
         }
 
+        // The job can still say "running" while its worker saves the result.
+        // Without a stream there is nobody to collect another turn's outcome.
+        if (message.method === "thread/queue/add" &&
+            (!allowTurnControlDuringActiveStream || captureEnded || activeGoal || !activeStreamThreadIds?.has(message.params?.threadId))) {
+          send(socket, {
+            id: message.id,
+            error: buildJsonRpcError(-32000, "The job is no longer following this thread. Check its status.")
+          });
+          continue;
+        }
+
         if (allowTurnControlDuringActiveStream) {
+          const threadId = message.params?.threadId ?? null;
+          const owner = streamNumber;
+          const ownsStream = () => owner === streamNumber && activeStreamSocket && !captureEnded && !activeGoal && activeStreamThreadIds?.has(threadId);
+          // A turn can finish while Codex considers the add or asks for a retry.
+          // Hold its stream and the client's wait, but report success only on acceptance.
+          let pendingAdd = message.method === "thread/queue/add" && ownsStream();
+          if (pendingAdd) {
+            queuedFollowUps += 1;
+            send(activeStreamSocket, { method: FOLLOW_UP_PENDING_NOTIFICATION, params: { threadId } });
+          }
+          const beforeRetry = () => {
+            if (pendingAdd && !ownsStream()) {
+              throw new Error("The job ended before Codex could accept the queued message.");
+            }
+          };
+          const dropFollowUp = (rejected) => {
+            queuedFollowUps = Math.max(0, queuedFollowUps - 1);
+            send(activeStreamSocket, { method: FOLLOW_UP_DROPPED_NOTIFICATION, params: { threadId, rejected } });
+            if (!turnRunning && !queuedFollowUps) {
+              endStream();
+            }
+          };
+          const observeQueueChange = (result) => {
+            if (!ownsStream()) {
+              return;
+            }
+            if (pendingAdd) {
+              pendingAdd = false;
+              send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId, reserved: true } });
+            } else if (message.method === "thread/queue/delete" && result?.deleted) {
+              dropFollowUp(false);
+            }
+          };
           try {
-            const result = await appClient.request(message.method, message.params ?? {});
+            const result = await appClient.request(message.method, message.params ?? {}, observeQueueChange, beforeRetry);
             send(socket, { id: message.id, result });
-            const threadId = message.params?.threadId ?? null;
-            if (message.method === "thread/queue/add" && activeStreamSocket && !activeGoal && activeStreamThreadIds?.has(threadId)) {
-              queuedFollowUps += 1;
-              send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId } });
-            }
-            if (
-              message.method === "thread/queue/delete" &&
-              result?.deleted &&
-              activeStreamSocket &&
-              !activeGoal &&
-              activeStreamThreadIds?.has(threadId)
-            ) {
-              queuedFollowUps = Math.max(0, queuedFollowUps - 1);
-              send(activeStreamSocket, { method: FOLLOW_UP_DROPPED_NOTIFICATION, params: { threadId } });
-            }
             // The running job reports the model, effort and speed it runs with. The two requests
             // take or fail on their own: one changes the turn that is running, the other the turns
             // Codex starts next, and the job is told which.
@@ -708,9 +769,19 @@ async function main() {
               send(activeStreamSocket, { method: SETTINGS_CHANGED_NOTIFICATION, params: { threadId, scope: settingsScope, ...changed } });
             }
           } catch (error) {
+            const forwarded = forwardError(message.method, error);
+            if (pendingAdd && ownsStream()) {
+              if (forwarded.data?.deliveryUnknown) {
+                // Codex may still start this turn. Keep the reservation until its
+                // start, a confirmed removal, or the client's usual follow-up timeout.
+                send(activeStreamSocket, { method: FOLLOW_UP_QUEUED_NOTIFICATION, params: { threadId, reserved: true, deliveryUnknown: true } });
+              } else {
+                dropFollowUp(true);
+              }
+            }
             send(socket, {
               id: message.id,
-              error: forwardError(message.method, error)
+              error: forwarded
             });
           }
           continue;
@@ -733,10 +804,27 @@ async function main() {
             abandonStartedTurn(message, result, pending);
             continue;
           }
+          // A worker can finish from this reply alone. Close admission before
+          // releasing the request slot, even if the worker stalls saving its
+          // result. A previously reserved follow-up still belongs to the job.
+          if (message.method === "thread/turns/list" && activeStreamSocket === socket &&
+              !activeGoal && activeTurnId && activeStreamThreadIds?.has(message.params?.threadId)) {
+            const latest = result?.data?.[0];
+            if (latest?.id === activeTurnId && ["completed", "failed", "interrupted"].includes(latest.status)) {
+              turnRunning = false;
+              if (!queuedFollowUps || latest.status === "interrupted") {
+                captureEnded = true;
+              }
+            }
+          }
           send(socket, { id: message.id, result });
           if (isStreaming) {
+            finishedBeforeGoal.delete(socket);
             activeStreamSocket = socket;
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+            earlierTurnIds = new Set(resumedTurns?.threadId === message.params?.threadId && Array.isArray(resumedTurns?.turnIds)
+              ? resumedTurns.turnIds : []);
+            resumedTurns = null;
             activeTurnId = result?.turn?.id ?? null;
             turnRunning = true;
             activeStreamSubagentThreadIds = new Set();
@@ -751,6 +839,12 @@ async function main() {
             activeStreamThreadIds.add(message.params.threadId);
             activeGoal = { threadId: message.params.threadId, settled: false };
             if (!hadStream) {
+              const previous = finishedBeforeGoal.get(socket);
+              if (previous?.threadId === message.params.threadId) {
+                activeTurnId = previous.turnId;
+                earlierTurnIds = previous.earlierTurnIds;
+              }
+              finishedBeforeGoal.delete(socket);
               noteStreamBegun([message.params.threadId]);
               settledClients.delete(socket);
             }

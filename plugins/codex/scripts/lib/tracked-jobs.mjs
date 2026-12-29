@@ -145,6 +145,7 @@ export function pickFinishedJobFields(stored, timestamp = nowIso()) {
     ...(stored.errorMessage ? { errorMessage: stored.errorMessage } : {}),
     ...(typeof stored.threadId === "string" && stored.threadId ? { threadId: stored.threadId } : {}),
     ...(typeof stored.turnId === "string" && stored.turnId ? { turnId: stored.turnId } : {}),
+    ...(Array.isArray(stored.earlierTurnIds) ? { earlierTurnIds: stored.earlierTurnIds } : {}),
     ...pickFinishedRunFields(stored)
   };
 }
@@ -182,6 +183,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
 
     if (normalized.threadId && normalized.threadId !== lastThreadId) {
       lastThreadId = normalized.threadId;
+      lastTurnId = null;
       patch.threadId = normalized.threadId;
       changed = true;
     }
@@ -248,6 +250,16 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       const stored = readStoredJobOrNull(workspaceRoot, jobId);
       if (stored && stored.status !== "running") {
         return;
+      }
+      // Only the job's own root turns replace its turnId. Never copy the history
+      // it inherited on resume, or carry it to a different thread after fallback.
+      const current = stored ?? indexed;
+      if (patch.threadId && current.threadId && patch.threadId !== current.threadId) {
+        patch.turnId ??= null;
+        patch.earlierTurnIds = undefined;
+      } else if (patch.turnId && current.turnId && current.turnId !== patch.turnId) {
+        const earlier = Array.isArray(current.earlierTurnIds) ? current.earlierTurnIds : [];
+        patch.earlierTurnIds = [...new Set([...earlier, current.turnId])];
       }
       if (stored) {
         writeJobFile(workspaceRoot, jobId, { ...stored, ...patch });
@@ -476,6 +488,9 @@ async function runAsWorker(job, runner, options, worker) {
       // A cancel and SessionEnd decide from the two records under this lock. Neither
       // can overwrite the result between their last read and their write.
       const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+      if (stored?.threadId === fields.threadId && Array.isArray(stored?.earlierTurnIds)) {
+        fields.earlierTurnIds = stored.earlierTurnIds;
+      }
       const completed = { status: "completed", phase: "done", pid: null, completedAt };
       if (completionStatus === "completed") {
         // Success stands even after a stop. Save it before reading the index: if

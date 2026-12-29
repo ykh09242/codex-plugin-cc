@@ -222,6 +222,26 @@ test("a client that left before Codex answered its turn start does not take the 
   }
 });
 
+test("the broker refuses a late queue add when no job follows that thread anymore", async () => {
+  const releaseFile = path.join(makeTempDir(), "release");
+  const broker = await startBroker("queue-task", { FAKE_CODEX_TURN_RELEASE: releaseFile });
+  try {
+    const owner = await openClient(broker.endpoint);
+    const threadId = await owner.startThread(broker.repo);
+    const started = await owner.request("turn/start", { threadId, input: text("finish before queueing") });
+    assert.ok(started.result?.turn?.id);
+    fs.writeFileSync(releaseFile, "");
+    await owner.turnCompleted(threadId);
+    // The worker may still be saving the end of this run. Its job can look active.
+    const other = await openClient(broker.endpoint);
+    const late = await other.request("thread/queue/add", { threadId, clientUserMessageId: "late", input: text("do not start") });
+    assert.deepEqual(readFakeState(broker.binDir).queueAdds ?? [], []);
+    assert.match(late.error?.message ?? "", /no longer following/i);
+  } finally {
+    await broker.stop();
+  }
+});
+
 test("a turn whose client went away while it ran is stopped, and what was queued behind it is dropped", async () => {
   const releaseFile = path.join(makeTempDir(), "release");
   const broker = await startBroker("queue-task", { FAKE_CODEX_TURN_RELEASE: releaseFile });
