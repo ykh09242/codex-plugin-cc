@@ -96,6 +96,125 @@ test("a turn whose completion never arrives takes the outcome Codex reports for 
   assert.match(result.stdout, /^stream disconnected before completion\. What Codex had written by then:\n\nHalf an answer\.\n/);
 });
 
+const queuedFollowUp = { notify: { method: "codexCompanion/followUpQueued", params: { threadId: "$thread" } } };
+
+test("a confirmed interruption ends the run even with a follow-up queued", () => {
+  const { repo, env } = setUp([
+    { started: true },
+    queuedFollowUp,
+    { message: "Partial work." },
+    { end: "interrupted", silent: true }
+  ]);
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /interrupted[\s\S]*Partial work\./);
+});
+
+test("removing the last follow-up before confirmation preserves a failed turn", () => {
+  const { repo, env } = setUp([
+    { started: true },
+    queuedFollowUp,
+    { message: "First answer." },
+    { notify: { method: "codexCompanion/followUpDropped", params: { threadId: "$thread" } } },
+    { end: "failed", error: STREAM_ERROR, silent: true }
+  ]);
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /stream disconnected before completion[\s\S]*First answer\./);
+});
+
+test("removing the last follow-up after confirmation ends the wait for its start", () => {
+  const { repo, env } = setUp([
+    { started: true },
+    queuedFollowUp,
+    { message: "First answer." },
+    { end: "completed", silent: true },
+    { wait: 700 },
+    { notify: { method: "codexCompanion/followUpDropped", params: { threadId: "$thread" } } }
+  ]);
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "First answer.\n");
+});
+
+test("a queued turn can start even if the previous completion was lost", () => {
+  const { repo, env } = setUp([
+    { started: true },
+    queuedFollowUp,
+    { message: "First answer." },
+    { started: true },
+    { end: "completed", silent: true },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "completed" }
+  ]);
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "Second answer.\n");
+});
+
+test("confirming a completed turn still waits for its queued turn", () => {
+  const { repo, env } = setUp([
+    { started: true },
+    queuedFollowUp,
+    { message: "First answer." },
+    { end: "completed", silent: true },
+    { wait: 700 },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const result = run("node", [SCRIPT, "task", PROMPT], { cwd: repo, env, timeoutMs: 15000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /stream disconnected before completion[\s\S]*Second answer\./);
+});
+
+test("a delayed start and completion cannot use another queued message", async () => {
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
+  const { repo, env } = setUp([
+    { started: true },
+    { waitFor: turnMayEnd },
+    { message: "First answer." },
+    { end: "completed", silent: true },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { notify: { method: "turn/started", params: { threadId: "$thread", turn: { id: "turn_1", status: "inProgress" } } } },
+    { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "turn_1", status: "completed" } } } },
+    { end: "completed", silent: true },
+    { nextTurn: true },
+    { message: "Third answer." },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const { finished, jobId } = await queueAndFinish(repo, env, turnMayEnd, ["second turn", "third turn"]);
+  assert.equal(finished.status, "failed");
+  assert.equal(finished.errorMessage, "stream disconnected before completion");
+  const result = run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
+  assert.equal(JSON.parse(result.stdout).storedJob.result.rawOutput, "Third answer.");
+});
+
+test("replayed messages between queued turns cannot replace the last answer", async () => {
+  const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
+  const { repo, env } = setUp([
+    { started: true },
+    { waitFor: turnMayEnd },
+    { message: "First answer." },
+    { end: "completed" },
+    { nextTurn: true },
+    { message: "Second answer." },
+    { end: "completed" },
+    { notify: { method: "item/completed", params: {
+      threadId: "$thread", turnId: "turn_1",
+      item: { type: "agentMessage", id: "msg_1_turn_1", text: "First answer.", phase: "final_answer" }
+    } } },
+    { nextTurn: true },
+    { end: "failed", error: STREAM_ERROR }
+  ]);
+  const { finished, jobId } = await queueAndFinish(repo, env, turnMayEnd, ["second turn", "third turn"]);
+  assert.equal(finished.status, "failed");
+  const result = run("node", [SCRIPT, "result", jobId, "--json"], { cwd: repo, env });
+  assert.equal(JSON.parse(result.stdout).storedJob.result.earlierOutput, "Second answer.");
+});
+
 test("a follow-up queued after the final answer still runs as part of the job", async () => {
   // The turn goes on after its final answer until this file exists: the follow-up is queued while
   // the turn still runs, however long the commands before it take on a busy machine.
@@ -105,7 +224,8 @@ test("a follow-up queued after the final answer still runs as part of the job", 
     { message: "First answer." },
     { waitFor: turnMayEnd },
     { end: "completed" },
-    // A replay of the first turn's completion cannot end the job while it awaits the second.
+    // A replay of the first turn cannot consume the follow-up while the job awaits the second.
+    { started: true },
     { notify: { method: "turn/completed", params: { threadId: "$thread", turn: { id: "$turn", status: "completed" } } } },
     { wait: 300 },
     { nextTurn: true },
@@ -141,6 +261,33 @@ test("a follow-up queued after the final answer still runs as part of the job", 
   assert.match(result.stdout, /^Second answer\.\n/);
 });
 
+async function queueAndFinish(repo, env, turnMayEnd, messages) {
+  const launched = run("node", [SCRIPT, "task", "--background", "--json", PROMPT], { cwd: repo, env });
+  assert.equal(launched.status, 0, launched.stderr);
+  const { jobId } = JSON.parse(launched.stdout);
+  await waitFor(
+    () => {
+      const job = readJob(repo, env, jobId);
+      return job.status === "running" && job.turnId ? job : null;
+    },
+    { timeoutMs: 20000 }
+  );
+  for (const message of messages) {
+    const queued = run("node", [SCRIPT, "steer", jobId, "--queue", message], { cwd: repo, env });
+    assert.equal(queued.status, 0, queued.stderr);
+  }
+  fs.writeFileSync(turnMayEnd, "");
+
+  const finished = await waitFor(
+    () => {
+      const job = readJob(repo, env, jobId);
+      return job.status === "running" || job.status === "queued" ? null : job;
+    },
+    { timeoutMs: 30000 }
+  );
+  return { finished, jobId };
+}
+
 test("a follow-up turn that fails without an answer says so, with the earlier turn's answer", async () => {
   // The first turn answers and ends once this file exists: the follow-up is queued while it runs.
   const turnMayEnd = path.join(makeTempDir(), "turn-may-end");
@@ -154,27 +301,7 @@ test("a follow-up turn that fails without an answer says so, with the earlier tu
     { wait: 100 },
     { end: "failed", error: STREAM_ERROR }
   ]);
-  const launched = run("node", [SCRIPT, "task", "--background", "--json", PROMPT], { cwd: repo, env });
-  assert.equal(launched.status, 0, launched.stderr);
-  const { jobId } = JSON.parse(launched.stdout);
-  await waitFor(
-    () => {
-      const job = readJob(repo, env, jobId);
-      return job.status === "running" && job.turnId ? job : null;
-    },
-    { timeoutMs: 20000 }
-  );
-  const queued = run("node", [SCRIPT, "steer", jobId, "--queue", "also update the docs"], { cwd: repo, env });
-  assert.equal(queued.status, 0, queued.stderr);
-  fs.writeFileSync(turnMayEnd, "");
-
-  const finished = await waitFor(
-    () => {
-      const job = readJob(repo, env, jobId);
-      return job.status === "running" || job.status === "queued" ? null : job;
-    },
-    { timeoutMs: 30000 }
-  );
+  const { finished, jobId } = await queueAndFinish(repo, env, turnMayEnd, ["also update the docs"]);
   assert.equal(finished.status, "failed");
   assert.equal(finished.errorMessage, "stream disconnected before completion");
   const result = run("node", [SCRIPT, "result", jobId], { cwd: repo, env });

@@ -50,6 +50,7 @@
  *   questions: Array<{ header: string | null, question: string, options: string[], assumed: boolean }>,
  *   proposedPlan: string | null,
  *   pendingFollowUps: number,
+ *   earlierTurnIds: Set<string>,
  *   awaitingFollowUp: boolean,
  *   followUpTimer: ReturnType<typeof setTimeout> | null,
  *   followUpTurns: number,
@@ -561,6 +562,7 @@ function createTurnCaptureState(threadId, options = {}) {
     questions: [],
     proposedPlan: null,
     pendingFollowUps: 0,
+    earlierTurnIds: new Set(),
     awaitingFollowUp: false,
     followUpTimer: null,
     followUpTurns: 0,
@@ -699,8 +701,13 @@ function finishGoalTurn(state, turn) {
 // without one (the message was removed, or Codex did not take it), the run stops waiting.
 const FOLLOW_UP_START_TIMEOUT_MS = 30_000;
 
-function awaitFollowUpTurn(state, turn) {
-  state.pendingFollowUps -= 1;
+function finishTaskTurn(state, turn, options = {}) {
+  if (state.pendingFollowUps === 0 || turn.status === "interrupted") {
+    completeTurn(state, turn, options);
+    return;
+  }
+  // A queued message can still be removed until its turn actually starts.
+  state.turnId ??= turn.id ?? null;
   state.awaitingFollowUp = true;
   state.lastTurn = turn ?? null;
   state.followUpTimer = setTimeout(() => {
@@ -714,6 +721,10 @@ function awaitFollowUpTurn(state, turn) {
 }
 
 function startFollowUpTurn(state, turnId) {
+  if (state.turnId) {
+    state.earlierTurnIds.add(state.turnId);
+  }
+  state.pendingFollowUps -= 1;
   if (state.followUpTimer) {
     clearTimeout(state.followUpTimer);
     state.followUpTimer = null;
@@ -879,7 +890,7 @@ function inferredCompletionBlocked(state) {
   if (state.goalMode || state.completed || state.finalTurn || !state.finalAnswerSeen) {
     return true;
   }
-  if (state.pendingFollowUps > 0 || state.awaitingFollowUp) {
+  if (state.awaitingFollowUp) {
     return true;
   }
   return state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0;
@@ -932,7 +943,7 @@ async function confirmInferredCompletion(state, lastDelayMs) {
   if (latest.error && !state.error) {
     state.error = latest.error;
   }
-  completeTurn(state, { id: latest.id, status: latest.status, error: latest.error ?? null }, { inferred: true });
+  finishTaskTurn(state, { id: latest.id, status: latest.status, error: latest.error ?? null }, { inferred: true });
 }
 
 function belongsToTurn(state, message) {
@@ -946,10 +957,17 @@ function belongsToTurn(state, message) {
     return !state.awaitingFollowUp && (!state.goalMode || state.goalTurnActive)
       && (!state.turnId || extractTurnId(message) === state.turnId);
   }
-  // A goal run is every turn Codex starts on the thread until the goal stops; a run with a queued
-  // follow-up also takes the turn Codex starts for it.
-  if ((state.goalMode || state.awaitingFollowUp) && messageThreadId === state.threadId) {
-    return true;
+  // A queued turn may start before we hear the previous turn ended. A replay must
+  // never spend a queued message or switch the run back to an earlier turn.
+  if (messageThreadId === state.threadId && message.method === "turn/started" && !state.goalMode
+      && state.pendingFollowUps > 0) {
+    const id = message.params.turn?.id;
+    return typeof id === "string" && id.length > 0 && !state.earlierTurnIds.has(id)
+      && (!state.awaitingFollowUp || id !== state.turnId);
+  }
+  if (messageThreadId === state.threadId && (state.goalMode || state.awaitingFollowUp)) {
+    // Between turns only thread-wide events and the next start belong to this run.
+    return state.goalMode || !extractTurnId(message);
   }
   const trackedTurnId = state.threadTurnIds.get(messageThreadId) ?? null;
   const messageTurnId = extractTurnId(message);
@@ -1156,8 +1174,9 @@ function applyTurnNotification(state, message) {
       state.threadTurnIds.set(message.params.threadId, message.params.turn.id);
       if (state.goalMode && (message.params.threadId ?? null) === state.threadId) {
         startGoalTurn(state, message.params.turn?.id ?? null);
-      } else if (state.awaitingFollowUp && (message.params.threadId ?? null) === state.threadId) {
-        startFollowUpTurn(state, message.params.turn?.id ?? null);
+      } else if (message.params.threadId === state.threadId && state.pendingFollowUps > 0
+          && (state.awaitingFollowUp || (state.turnId && state.turnId !== message.params.turn.id))) {
+        startFollowUpTurn(state, message.params.turn.id);
       } else if (message.params.threadId === state.threadId) {
         state.turnId ??= message.params.turn?.id ?? null;
       }
@@ -1272,11 +1291,7 @@ function applyTurnNotification(state, message) {
         finishGoalTurn(state, message.params.turn);
         break;
       }
-      if (state.pendingFollowUps > 0 && message.params.turn?.status !== "interrupted") {
-        awaitFollowUpTurn(state, message.params.turn);
-        break;
-      }
-      completeTurn(state, message.params.turn);
+      finishTaskTurn(state, message.params.turn);
       break;
     case SETTINGS_CHANGED_NOTIFICATION:
       if ((message.params.threadId ?? null) === state.threadId) {
@@ -1296,6 +1311,10 @@ function applyTurnNotification(state, message) {
       if (!state.goalMode && (message.params.threadId ?? null) === state.threadId && state.pendingFollowUps > 0) {
         state.pendingFollowUps -= 1;
         emitProgress(state.onProgress, "A queued follow-up message was removed; Codex will not start a turn for it.");
+        if (state.awaitingFollowUp && state.pendingFollowUps === 0) {
+          state.awaitingFollowUp = false;
+          completeTurn(state, state.lastTurn);
+        }
       }
       break;
     case FOLLOW_UP_QUEUED_NOTIFICATION:
