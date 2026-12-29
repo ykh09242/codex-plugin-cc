@@ -88,7 +88,7 @@ import { loadBrokerSession, startOwnedBroker } from "./broker-lifecycle.mjs";
 import { binaryAvailable, isProcessAlive } from "./process.mjs";
 import { formatPlanStep, summarizePlan } from "./render.mjs";
 import { describePermissionMismatch } from "./resume-permissions.mjs";
-import { listRuntimeJobs, releaseKeptThread, resolveStateRoot, tryAcquireLock } from "./state.mjs";
+import { inspectLock, listRuntimeJobs, releaseKeptThread, resolveStateRoot, tryAcquireLock } from "./state.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -2641,11 +2641,15 @@ async function requestWhenBrokerFree(client, method, params, { timeoutMs = BROKE
 // The same thread can be reached by an older job id, another workspace or a dedicated runtime.
 // Hold the run lock across the whole run. The separate queue lock is short-lived so the running
 // job can still be steered. Never hold the workspace state lock while awaiting a Codex request.
-function claimThreadLock(threadId, scope) {
+function threadLockPath(threadId, scope) {
   const dir = path.join(resolveStateRoot(), "thread-locks");
   fs.mkdirSync(dir, { recursive: true });
   const key = crypto.createHash("sha256").update(threadId).digest("hex");
-  const release = tryAcquireLock(path.join(dir, `${key}.${scope}.lock`));
+  return path.join(dir, `${key}.${scope}.lock`);
+}
+
+function claimThreadLock(threadId, scope) {
+  const release = tryAcquireLock(threadLockPath(threadId, scope));
   if (!release) {
     throw new Error(scope === "run"
       ? `Another job is already using thread ${threadId}. Wait for it to finish or use --fork.`
@@ -2656,15 +2660,15 @@ function claimThreadLock(threadId, scope) {
 
 // Cancellation and session teardown make a best effort. Before resuming, an unchecked queue
 // could launch an unrelated turn, so require an idle thread and verify every removal.
-async function dropQueuedFollowUps(client, threadId, { beforeResume = false, timeoutMs = BROKER_BUSY_RETRY_MS } = {}) {
+async function dropQueuedFollowUps(client, threadId, { beforeResume = false, queueLocked = beforeResume, timeoutMs = BROKER_BUSY_RETRY_MS } = {}) {
   if (!threadId) {
     return [];
   }
   const dropped = [];
   let releaseQueue;
   try {
-    // A resume already holds this lock until Codex has loaded the thread.
-    if (!beforeResume) {
+    // A resume or cancel already holds this lock across the whole operation.
+    if (!queueLocked) {
       releaseQueue = claimThreadLock(threadId, "queue");
     }
     // The job's own worker can hold the shared runtime for a moment as its turn ends.
@@ -2759,7 +2763,10 @@ export async function stopJobsInSharedRuntime(cwd, endpoint, jobs) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal = false, stopBackground = false, endpoint = null }) {
+export async function interruptAppServerTurn(cwd, {
+  threadId, turnId, pauseGoal = false, stopBackground = false, endpoint = null, isCurrent = () => true,
+  workerPid = null, workerNamespace = null
+}) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -2770,18 +2777,38 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
   }
 
   const availability = getRunAvailability(cwd);
-  if (!availability.available) {
-    return {
-      attempted: false,
-      interrupted: false,
-      transport: null,
-      detail: availability.detail
-    };
-  }
-
   let client = null;
+  let unavailable = availability.detail;
+  if (availability.available) {
+    try {
+      client = await connectToJobRuntime(cwd, endpoint);
+    } catch (error) {
+      // Even without a connection the caller can stop a worker. Check ownership first.
+      unavailable = readableCodexErrorMessage(error);
+    }
+  }
+  let releaseQueue;
+  let checked = false;
   try {
-    client = await connectToJobRuntime(cwd, endpoint);
+    // A resume takes this lock before loading the thread. Keep it from the ownership
+    // check through cleanup, including while looking up a goal's or follow-up's newer turn.
+    releaseQueue = claimThreadLock(threadId, "queue");
+    if (!isCurrent()) {
+      return { attempted: false, interrupted: false, inactive: true, transport: client?.transport ?? null, detail: "job no longer active" };
+    }
+    // A worker releases its run lock before saving its result. Another workspace can
+    // already have taken the thread even while our index still says "running".
+    const runPath = threadLockPath(threadId, "run");
+    const run = inspectLock(runPath);
+    const otherNamespace = workerNamespace && run.pidNamespace && workerNamespace !== run.pidNamespace;
+    const otherOwner = run.holder && !run.stale && (run.owner !== workerPid || otherNamespace);
+    if (otherOwner || (!run.holder && fs.existsSync(runPath))) {
+      throw new Error(`Cannot confirm which job owns thread ${threadId}. Check its status and try again.`);
+    }
+    if (!client) {
+      return { attempted: availability.available, interrupted: false, transport: null, detail: unavailable };
+    }
+    checked = true;
     if (pauseGoal) {
       // Otherwise Codex would start the goal's next turn as soon as this one stops.
       await client.request("thread/goal/set", { threadId, status: "paused", origin: "user" }).catch(() => {});
@@ -2790,10 +2817,10 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
     // on its own when the thread is resumed, outside any job. Emptied before the interrupt, so
     // that this command can say what it removed (the job's own worker tidies the queue too once
     // it hears its turn end), and once more after it for a message queued in between.
-    const droppedFollowUps = await dropQueuedFollowUps(client, threadId, { timeoutMs: 1000 });
+    const droppedFollowUps = await dropQueuedFollowUps(client, threadId, { queueLocked: true, timeoutMs: 1000 });
     const runningTurnId = (await readRunningTurnId(client, threadId)) ?? turnId;
     await requestWhenBrokerFree(client, "turn/interrupt", { threadId, turnId: runningTurnId });
-    droppedFollowUps.push(...(await dropQueuedFollowUps(client, threadId)));
+    droppedFollowUps.push(...(await dropQueuedFollowUps(client, threadId, { queueLocked: true })));
     // The commands the job started in the background would otherwise keep running in the shared
     // runtime until the session ends.
     const backgroundStopped =
@@ -2813,6 +2840,10 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       detail: `Interrupted ${runningTurnId} on ${threadId}.`
     };
   } catch (error) {
+    // A busy queue or unreadable record is not permission to kill the worker.
+    if (!checked) {
+      throw error;
+    }
     return {
       attempted: true,
       interrupted: false,
@@ -2820,6 +2851,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, pauseGoal 
       detail: error instanceof Error ? error.message : String(error)
     };
   } finally {
+    releaseQueue?.();
     await client?.close().catch(() => {});
   }
 }

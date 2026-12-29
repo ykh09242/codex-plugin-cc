@@ -83,8 +83,9 @@ export function inspectLock(lockPath, options = {}) {
     const [ownerText, , ...ownerNamespace] = content.split(":");
     const owner = Number(ownerText);
     const holder = `${content}:${stat.mtimeMs}`;
-    if (!(owner > 0) || !isLockHolderGone(owner, ownerNamespace.join(":") || null, options)) {
-      return { holder: content ? holder : null, stale: false };
+    const pidNamespace = ownerNamespace.join(":") || null;
+    if (!(owner > 0) || !isLockHolderGone(owner, pidNamespace, options)) {
+      return { holder: content ? holder : null, stale: false, owner, pidNamespace };
     }
     // The owner may have released the lock and exited after the read above, and another process
     // may hold a new lock by now: only a lock that still names the dead owner is stale.

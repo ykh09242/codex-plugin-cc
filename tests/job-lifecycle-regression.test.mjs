@@ -6,14 +6,14 @@ import test from "node:test";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
-import { SCRIPT, SESSION_HOOK, deadPid, initTaskRepo, readFakeState, writeStateWithJobs } from "./runtime-helpers.mjs";
+import { SCRIPT, SESSION_HOOK, deadPid, initTaskRepo, readFakeState, startStandInWorker, writeStateWithJobs } from "./runtime-helpers.mjs";
 import {
   clearFinishedJobs,
   readStoredJob,
   reconcileStaleJobs,
   resolveTaskSourceJob
 } from "../plugins/codex/scripts/lib/job-control.mjs";
-import { loadState, resolveJobFile, resolveStateDir, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
+import { loadState, resolveJobFile, resolveStateDir, resolveStateRoot, tryAcquireLock, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 import { createJobProgressUpdater, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 const task = (id, status, fields = {}) => ({ id, status, sessionId: "session-a", jobClass: "task", ...fields });
@@ -138,6 +138,93 @@ test("a cancel that finds a completed job keeps the ownership recorded only in i
   assert.equal(JSON.parse(cancel.stdout).cancelled, false);
   assert.equal(loadState(repo).jobs[0].status, "completed");
   assert.deepEqual(loadState(repo).jobs[0].keptProcessThreads, keptProcessThreads);
+});
+
+function delayedCancel({ finished = false, lock = null, disconnected = false, pid = null, worker = null } = {}) {
+  const repo = initTaskRepo();
+  const bin = makeTempDir();
+  installFakeCodex(bin);
+  const original = task("task-before", "running", { pid, worker, threadId: "shared", turnId: "first", goal: { status: "active" } });
+  writeStateWithJobs(repo, [original], { [original.id]: original });
+  const requests = path.join(bin, "requests");
+  const lib = new URL("../plugins/codex/scripts/lib/", import.meta.url);
+  const preload = asImport(`
+    import fs from "node:fs";
+    import { CodexAppServerClient } from "${lib}app-server.mjs";
+    import { upsertJob, writeJobFile } from "${lib}state.mjs";
+    CodexAppServerClient.connect = async (cwd) => {
+      if (${finished}) {
+        // The old job finished and its replacement started during the handshake.
+        const ended = { ...${JSON.stringify(original)}, status: "completed", result: { rawOutput: "done" } };
+        writeJobFile(cwd, ended.id, ended);
+        upsertJob(cwd, ended);
+        upsertJob(cwd, { id: "task-after", threadId: ended.threadId, turnId: "second", status: "running" });
+      }
+      fs.writeFileSync(${JSON.stringify(requests)}, "");
+      if (${disconnected}) throw new Error("Lost connection");
+      return {
+        transport: "broker",
+        async close() {},
+        async request(method, params) {
+          fs.appendFileSync(${JSON.stringify(requests)}, method + " " + (params.turnId || "") + "\\n");
+          return { data: method === "thread/turns/list" ? [{ id: "second", status: "inProgress" }] : [] };
+        }
+      };
+    };
+  `);
+  const locks = path.join(resolveStateRoot(), "thread-locks");
+  fs.mkdirSync(locks, { recursive: true });
+  const key = createHash("sha256").update(original.threadId).digest("hex");
+  const release = lock && tryAcquireLock(path.join(locks, `${key}.${lock}.lock`));
+  if (lock) assert.ok(release);
+  try {
+    const cancel = run("node", ["--import", preload, SCRIPT, "cancel", original.id, "--json"], { cwd: repo, env: buildEnv(bin) });
+    return { cancel, requests: fs.readFileSync(requests, "utf8"), jobs: loadState(repo).jobs };
+  } finally {
+    release?.();
+  }
+}
+
+test("a delayed cancel cannot interrupt a new job that resumed the same thread", () => {
+  const { cancel, requests, jobs } = delayedCancel({ finished: true });
+  assert.equal(cancel.status, 0, cancel.stderr);
+  const report = JSON.parse(cancel.stdout);
+  assert.equal(report.status, "completed");
+  assert.equal(report.cancelled, false);
+  assert.equal(requests, "");
+  assert.equal(report.turnInterrupted, false);
+  assert.equal(jobs.find((entry) => entry.id === "task-after").status, "running");
+});
+
+test("cancel refuses a busy queue or another worker's run lock while the old job is still finalizing", () => {
+  for (const lock of ["queue", "run"]) {
+    const { cancel, requests, jobs } = delayedCancel({ lock });
+    assert.equal(cancel.status, 1, cancel.stderr);
+    assert.equal(requests, "");
+    assert.equal(jobs[0].status, "running");
+  }
+});
+
+test("cancel still interrupts the goal's next turn while the same job owns the thread", () => {
+  const { cancel, requests } = delayedCancel();
+  assert.equal(cancel.status, 0, cancel.stderr);
+  assert.equal(JSON.parse(cancel.stdout).turnInterrupted, true);
+  assert.match(requests, /turn\/interrupt second/);
+});
+
+test("a failed connection cannot bypass the cancel ownership check or disable an uncontested cancel", async () => {
+  const { child, pid, worker } = await startStandInWorker("task-before");
+  try {
+    for (const lock of ["queue", "run", null]) {
+      const { cancel, requests, jobs } = delayedCancel({ lock, disconnected: true, pid, worker });
+      assert.equal(cancel.status, lock ? 1 : 0, cancel.stderr);
+      assert.equal(requests, "");
+      assert.equal(jobs[0].status, lock ? "running" : "cancelled");
+      if (lock) assert.equal(process.kill(pid, 0), true);
+    }
+  } finally {
+    child.kill("SIGKILL");
+  }
 });
 
 test("SessionEnd retries a busy job record, and preserves it and the index while it cannot be read", () => {

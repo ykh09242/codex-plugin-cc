@@ -2153,7 +2153,19 @@ async function handleCancel(argv) {
     turnId,
     pauseGoal,
     stopBackground: true,
-    endpoint: jobRuntimeEndpoint(job, existing)
+    endpoint: jobRuntimeEndpoint(job, existing),
+    workerPid: job.pid ?? existing.pid,
+    workerNamespace: (job.worker ?? existing.worker)?.pidNamespace,
+    isCurrent: () => {
+      // The connect can outlast the job. Recheck both records before touching the thread,
+      // including when the worker managed to write only one of its two final records.
+      const indexed = listJobs(workspaceRoot).find((entry) => entry.id === job.id);
+      const stored = readStoredJob(workspaceRoot, job.id);
+      if (!indexed && !["completed", "failed"].includes(stored?.status)) {
+        throw new Error(`Job ${job.id} disappeared during cancellation. Check its status before retrying.`);
+      }
+      return isActiveJobStatus(indexed?.status) && (!stored || isActiveJobStatus(stored.status));
+    }
   });
   if (interrupt.attempted) {
     logJobAction(
@@ -2174,7 +2186,9 @@ async function handleCancel(argv) {
     interrupt.transport === "broker" || interrupt.transport === "owned" || Boolean(loadBrokerSession(interruptCwd)?.endpoint);
   // Only the worker is stopped. It often ends with its turn, while the interrupt above was on
   // its way, and its process id can be another process's by now.
-  const workerStop = alreadyFinished ? { attempted: false } : terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
+  const workerStop = alreadyFinished || interrupt.inactive
+    ? { attempted: false }
+    : terminateJobWorker({ ...job, worker: job.worker ?? existing.worker }, { tree: !sharedRuntime });
   if (workerStop.attempted) {
     await waitForProcessExit(job.pid);
   }
