@@ -421,14 +421,21 @@ export function replaySnapshotPatch(before, patch, paths, { checkDeletions = fal
     }
     // A source restored before the final snapshot will be absent from paths. Look for
     // deletions across the entire replayed index, including the source of a rename.
-    let noDeletions = false;
+    const deletions = [];
     if (checkDeletions) {
       const deleted = git(before.root, [
-        "diff-index", "--cached", "--no-renames", "--diff-filter=D", "--quiet", before.tree, "--"
-      ], { env });
-      noDeletions = deleted.status === 0 && !deleted.error;
+        "diff-index", "--cached", "--no-renames", "--diff-filter=D", "--raw", "--no-abbrev", "-z", before.tree, "--"
+      ], { env, maxBuffer: SNAPSHOT_MAX_BUFFER });
+      if (deleted.status !== 0 || deleted.error) {
+        return null;
+      }
+      const fields = deleted.stdout.split("\0");
+      for (let index = 0; index + 1 < fields.length; index += 2) {
+        const [mode, , blob] = fields[index].slice(1).split(" ");
+        deletions.push({ path: fields[index + 1], before: { mode, blob } });
+      }
     }
-    return { files, noDeletions };
+    return { files, deletions };
   });
 }
 

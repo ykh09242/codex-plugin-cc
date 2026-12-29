@@ -234,22 +234,63 @@ test("only a verified creation in the task's own patch can replace a missing not
   }
 });
 
-test("a missing edit notification cannot drop the only copy of a rewritten move", () => {
+function rewrittenMove() {
   const { file, read, write, record } = setup();
   write("old.txt", "before\n");
   const turnDiff = "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-before\n"
     + "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+after\n";
-  const { manifest, plan, apply } = record(() => {
+  const undo = record(() => {
     fs.unlinkSync(file("old.txt"));
     write("new.txt", "after\n");
   }, { reportedPaths: [], turnDiff, singleTaskPatch: true });
-  const added = manifest.files.find((entry) => entry.path === "new.txt");
+  const added = undo.manifest.files.find((entry) => entry.path === "new.txt");
   assert.equal(added.patchVerified, true);
   assert.equal(added.movedFrom, undefined);
+  return { file, read, ...undo };
+}
+
+test("a missing edit notification cannot drop the only copy of a rewritten move", () => {
+  const { read, plan, apply } = rewrittenMove();
   assert.deepEqual(plan().restore, []);
   apply();
   assert.equal(read("new.txt"), "after\n");
 });
+
+for (const when of ["before", "after"]) {
+  test(`undo --all retains a rewritten move if the backup disappears ${when} planning and allows retry`, () => {
+    const { file, read, plan, apply, backup } = rewrittenMove();
+    const saved = backup("old.txt");
+    const preview = when === "after" ? plan(true) : null;
+    fs.renameSync(saved, saved + ".away");
+    const steps = preview ?? plan(true);
+    const result = apply(steps);
+    assert.equal(fs.existsSync(file("old.txt")), false);
+    assert.equal(fs.existsSync(file("new.txt")), true);
+    assert.equal(read("new.txt"), "after\n");
+    const blocked = preview ? result.failed : steps.notRestorable;
+    assert.deepEqual(blocked.map((entry) => entry.path).sort(), ["new.txt", "old.txt"]);
+    fs.renameSync(saved + ".away", saved);
+    assert.equal(apply(plan(true)).restored.length, 2);
+    assert.equal(read("old.txt"), "before\n");
+    assert.equal(fs.existsSync(file("new.txt")), false);
+  });
+
+  test(`undo does not replace a working file with a backup truncated ${when} planning`, () => {
+    const { read, write, record } = setup();
+    write("file", "before\n");
+    const { plan, apply, backup, manifest } = record(() => write("file", "task\n"));
+    const preview = when === "after" ? plan() : null;
+    fs.truncateSync(backup("file"));
+    const steps = preview ?? plan();
+    const result = apply(steps);
+    assert.equal(read("file"), "task\n");
+    assert.equal(manifest.files[0].restored, false);
+    assert.deepEqual((preview ? result.failed : steps.notRestorable).map((entry) => entry.path), ["file"]);
+    fs.writeFileSync(backup("file"), "before\n");
+    assert.equal(apply().restored.length, 1);
+    assert.equal(read("file"), "before\n");
+  });
+}
 
 for (const when of ["before", "after"]) {
   test(`undo preserves a rewritten rename when its source is reclaimed ${when} the snapshot`, () => {
@@ -269,10 +310,133 @@ for (const when of ["before", "after"]) {
     }
     assert.deepEqual(plan().restore, []);
     apply();
+    apply(plan(true));
     assert.equal(read("old.txt"), "independent\n");
     assert.equal(read("new.txt"), "after\n");
+    write("old.txt", "before\n");
+    assert.equal(apply(plan(true)).restored.length, 1);
+    assert.equal(fs.existsSync(file("new.txt")), false);
   });
 }
+
+test("undo --all can still remove an unrelated reported addition and restore ordinary edits", () => {
+  const { file, write, read, record } = setup();
+  write("old.txt", "before\n");
+  write("modified.txt", "original\n");
+  const { apply, plan, backup } = record(() => {
+    fs.unlinkSync(file("old.txt"));
+    write("unreported.txt", "unknown\n");
+    write("reported.txt", "new file\n");
+    write("modified.txt", "edit\n");
+  }, { reportedPaths: ["reported.txt"] });
+  fs.unlinkSync(backup("old.txt"));
+  assert.deepEqual(apply(plan(true)).failed, []);
+  assert.equal(fs.existsSync(file("reported.txt")), false);
+  assert.equal(read("modified.txt"), "original\n");
+  assert.equal(fs.existsSync(file("unreported.txt")), true);
+});
+
+for (const [source, problem] of [["data/b", "missing"], ["data/b", "corrupt"], ["other", "missing"]]) {
+  test(`undo --all keeps a directory replacement intact when the backup of ${source} is ${problem} after planning`, () => {
+    const { file, write, read, record } = setup();
+    fs.mkdirSync(file("data"));
+    write("data/a", "first\n");
+    write("data/b", "second\n");
+    write("edit", "original\n");
+    if (source === "other") {
+      write("other", "separate\n");
+    }
+    const originalPaths = fs.readdirSync(file(".")).sort();
+    const { apply, plan, backup } = record(() => {
+      fs.unlinkSync(file("data/a"));
+      fs.unlinkSync(file("data/b"));
+      fs.rmdirSync(file("data"));
+      write("data", "after\n");
+      write("edit", "modified\n");
+      if (source === "other") {
+        fs.unlinkSync(file("other"));
+      }
+    }, { reportedPaths: [] });
+    const paths = fs.readdirSync(file(".")).sort();
+    const steps = plan(true);
+    const last = backup(source);
+    if (problem === "missing") {
+      fs.unlinkSync(last);
+    } else {
+      fs.truncateSync(last);
+    }
+    const result = apply(steps);
+    assert.deepEqual(fs.readdirSync(file(".")).sort(), paths);
+    assert.equal(read("data"), "after\n");
+    assert.equal(read("edit"), "original\n");
+    assert.deepEqual(result.restored.map((entry) => entry.path), ["edit"]);
+    const held = ["data", "data/a", "data/b"];
+    if (source === "other") {
+      held.push("other");
+    }
+    assert.deepEqual(result.failed.map((entry) => entry.path).sort(), held);
+    fs.writeFileSync(last, source === "other" ? "separate\n" : "second\n");
+    assert.deepEqual(apply(plan(true)).failed, []);
+    assert.equal(read("data/a"), "first\n");
+    assert.equal(read("data/b"), "second\n");
+    if (source === "other") {
+      assert.equal(read("other"), "separate\n");
+    }
+    assert.deepEqual(fs.readdirSync(file(".")).sort(), originalPaths);
+  });
+}
+
+for (const replaced of [true, false]) {
+  test(`undo --all keeps directory replacements retryable when another parent is ${replaced ? "edited" : "created"} after planning`, () => {
+    const { file, write, read, record } = setup();
+    fs.mkdirSync(file("data"));
+    fs.mkdirSync(file("other"));
+    write("data/a", "first\n");
+    write("other/b", "second\n");
+    const { plan, apply } = record(() => {
+      fs.unlinkSync(file("data/a"));
+      fs.unlinkSync(file("other/b"));
+      fs.rmdirSync(file("data"));
+      fs.rmdirSync(file("other"));
+      write("data", "replacement\n");
+      if (replaced) {
+        write("other", "another\n");
+      }
+    }, { reportedPaths: [] });
+    const steps = plan(true);
+    write("other", "user\n");
+    const paths = fs.readdirSync(file(".")).sort();
+    const result = apply(steps);
+    assert.equal(read("other"), "user\n");
+    assert.deepEqual(fs.readdirSync(file(".")).sort(), paths);
+    assert.equal(read("data"), "replacement\n");
+    assert.deepEqual(result.restored, []);
+    if (replaced) {
+      write("other", "another\n");
+    } else {
+      fs.unlinkSync(file("other"));
+    }
+    assert.deepEqual(apply(plan(true)).failed, []);
+    assert.equal(read("data/a"), "first\n");
+    assert.equal(read("other/b"), "second\n");
+    assert.deepEqual(fs.readdirSync(file(".")).sort(), paths);
+  });
+}
+
+test("undo checks exported bytes, including CRLF and same-length changes to a backup", () => {
+  const { git, write, read, record } = setup();
+  git("config", "core.autocrlf", "true");
+  write("file", "before\r\n");
+  const { plan, apply, backup } = record(() => write("file", "task\r\n"));
+  const steps = plan();
+  assert.equal(steps.restore.length, 1);
+  fs.writeFileSync(backup("file"), "mutate\r\n");
+  assert.equal(apply(steps).failed.length, 1);
+  assert.equal(read("file"), "task\r\n");
+  fs.writeFileSync(backup("file"), "before\r\n");
+  assert.equal(apply().restored.length, 1);
+  assert.equal(read("file"), "before\r\n");
+});
 
 test("undo --all checks the patch even when the file's change notification is missing", () => {
   const { read, write, record } = setup();
@@ -301,6 +465,7 @@ test("undo holds an unverifiable patch, but can still restore earlier versions r
 
   manifest.version = 2;
   for (const entry of manifest.files) {
+    delete entry.savedDigest;
     delete entry.patchVerified;
     delete entry.unsafeReason;
   }
