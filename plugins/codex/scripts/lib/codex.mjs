@@ -2817,6 +2817,11 @@ export async function stopJobsInSharedRuntime(cwd, endpoint, jobs, canStop = (_t
             await dropQueuedFollowUps(client, id, { ...SESSION_END_RETRY, queueLocked: true });
           }
           await requestWhenBrokerFree(client, "thread/backgroundTerminals/clean", { threadId: id }, SESSION_END_RETRY);
+          // Keep ownership through a busy queue, failed request or timeout.
+          // A late reply must still belong to this session and history.
+          if (job.keptProcessThreads?.includes(id) && canStop(id)) {
+            releaseKeptThread(cwd, id, { sessionId: job.sessionId, retryUntil });
+          }
         } catch {
           // A busy or transferred thread must not prevent cleanup of the rest.
         } finally {

@@ -19,7 +19,17 @@ import {
   sessionEndWaitMs,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { listRuntimeJobs, loadState, resolveJobFile, updateState, writeJobFile } from "./lib/state.mjs";
+import {
+  listRuntimeJobs,
+  listWorkspaceStateDirs,
+  loadState,
+  pinWorkspaceStateDir,
+  resolveJobFile,
+  resolveStateDir,
+  updateState,
+  withPinnedWorkspaceStateDir,
+  writeJobFile
+} from "./lib/state.mjs";
 import { appendLogLine, nowIso, pickFinishedJobFields, readStoredJobOrNull } from "./lib/tracked-jobs.mjs";
 import { forgetClaudeSession, rememberClaudeSession } from "./lib/claude-session.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
@@ -70,8 +80,7 @@ function isActiveJob(job) {
 }
 
 /** The repository's jobs, or null when its state file is there but cannot be read right now. */
-function readJobs(cwd, endingSessionId) {
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
+function readJobs(workspaceRoot, endingSessionId) {
   try {
     return listRuntimeJobs(workspaceRoot, undefined, { endingSessionId });
   } catch {
@@ -120,7 +129,7 @@ function within(ms, promise, fallback) {
  * left commands running there with --keep-processes (a dev server, say), which are promised to
  * last until that session ends, not until some other one does.
  */
-async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
+async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint, reserveForLater) {
   const others = jobs.filter((job) => !sessionId || job.sessionId !== sessionId);
   if (others.some((job) => isActiveJob(job) && isJobWorkerAlive(job))) {
     return true;
@@ -133,7 +142,7 @@ async function otherSessionNeedsRuntime(cwd, jobs, sessionId, endpoint) {
   // The record can be stale: the commands may have ended, or been stopped by hand. A runtime that
   // does not say in time counts like one that could not say: it stays.
   const { findThreadsWithBackgroundProcesses } = await import("./lib/codex.mjs");
-  const stillRunning = await within(sessionEndWaitMs(500, 700), findThreadsWithBackgroundProcesses(cwd, endpoint, keptThreads), null);
+  const stillRunning = await within(sessionEndWaitMs(500, 700 + reserveForLater), findThreadsWithBackgroundProcesses(cwd, endpoint, keptThreads), null);
   return stillRunning === null || stillRunning.length > 0;
 }
 
@@ -158,15 +167,12 @@ function waitForWorkersToExit(pids, timeoutMs = 150) {
  * diff and undo backup, so that is left to /codex:clear and to the cap on the list.
  *
  * `keptInJobFiles` is given, by job, the threads that the jobs' own files named as having
- * commands kept running. The records no longer name them after this, and the list never did
- * where it missed the run's last write.
+ * commands kept running, including any the worker never wrote to the list.
  */
-function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false, keptInJobFiles = new Map() } = {}) {
-  if (!cwd || !sessionId) {
+function cleanupSessionJobs(workspaceRoot, sessionId, { keepSharedRuntime = false, keptInJobFiles = new Map() } = {}) {
+  if (!workspaceRoot || !sessionId) {
     return;
   }
-
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
 
   // A process id that is in use, but not by the job's worker (see isJobWorkerAlive): the worker is
   // gone, with a restart of the system or on its own, and the number is another process's by now.
@@ -203,9 +209,8 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false, keptInJ
     }
   };
   updateState(workspaceRoot, (state) => {
-    // Commands left by a job cleared from the history belong to its session until
-    // now. readJobs included them in the list to stop in a shared runtime.
-    if (state.keptProcessOwners) {
+    // If the runtime stays, release ownership only after it confirms cleanup.
+    if (!keepSharedRuntime && state.keptProcessOwners) {
       state.keptProcessOwners = state.keptProcessOwners.filter((owner) => !ownedBySession(owner));
     }
     const ending = state.jobs.filter(endsWithSession);
@@ -251,16 +256,14 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false, keptInJ
           continue;
         }
       }
-      // What a finished --keep-processes job left running stops with its session: in the runtime
-      // that stops now, or through stopJobsInSharedRuntime in one that stays. A record that still
-      // named those threads would have every later session's end ask the runtime about them, and
-      // keep the runtime up for a session that is over. Those the job's own file names go to the
-      // caller before they are taken off it.
+      // A busy queue or silent shared runtime can leave commands running. Keep
+      // their ownership in the list even when only the worker knew about them.
       const storedKept = keptProcessThreads(stored);
       if (storedKept.length > 0) {
         keptInJobFiles.set(job.id, storedKept);
       }
-      const kept = keptProcessThreads(job).length > 0 || storedKept.length > 0 ? { keptProcessThreads: [] } : {};
+      const threads = [...new Set([...keptProcessThreads(job), ...storedKept])];
+      const kept = threads.length ? { keptProcessThreads: keepSharedRuntime ? threads : [] } : {};
       if (!isActiveJob(job) || finishedOnItsOwn(stored)) {
         if (isActiveJob(job)) {
           // The worker wrote its result and was stopped before that reached the list, or the list
@@ -268,7 +271,7 @@ function cleanupSessionJobs(cwd, sessionId, { keepSharedRuntime = false, keptInJ
           Object.assign(job, pickFinishedJobFields(stored, timestamp), { updatedAt: timestamp });
         }
         Object.assign(job, kept);
-        if (storedKept.length > 0) {
+        if (!keepSharedRuntime && storedKept.length > 0) {
           writeRecord(job.id, { ...stored, ...kept });
         }
         continue;
@@ -336,8 +339,35 @@ function handleSessionStart(input) {
 
 async function handleSessionEnd(input) {
   forgetClaudeSession(input.session_id);
-  const cwd = input.cwd || process.cwd();
+  const cwd = resolveWorkspaceRoot(input.cwd || process.cwd());
   const sessionId = input.session_id || process.env[SESSION_ID_ENV];
+  const histories = listWorkspaceStateDirs(cwd);
+  // A shell started before the split can name an older history's broker.
+  // Only that history can decide whether to stop it.
+  const inherited = process.env[BROKER_ENDPOINT_ENV];
+  const belongsToAlias = inherited && histories.slice(1).some((dir) =>
+    withPinnedWorkspaceStateDir(cwd, dir, () => loadBrokerSession(cwd)?.endpoint === inherited)
+  );
+  // Keep the pin through the asynchronous cleanup, visiting one history at a
+  // time within the hook's existing budget.
+  for (const [index, stateDir] of histories.entries()) {
+    pinWorkspaceStateDir(cwd, stateDir);
+    try {
+      // Leave each remaining history a process stop and two short waits
+      // (checking who needs the runtime, then stopping our own commands).
+      const remaining = histories.length - index - 1;
+      await endSessionInHistory(cwd, sessionId, stateDir, {
+        primary: index === 0,
+        envEndpoint: index === 0 && !belongsToAlias ? inherited : null,
+        reserveForLater: remaining * (SESSION_END_STOP_RESERVE_MS + 200)
+      });
+    } catch (error) {
+      reportFailure(`Could not finish session cleanup: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+async function endSessionInHistory(cwd, sessionId, stateDir, { primary, envEndpoint, reserveForLater }) {
   const jobs = readJobs(cwd, sessionId);
   if (jobs === null) {
     // Without the job list there is no telling whose jobs run in the shared runtime: leave it
@@ -345,8 +375,22 @@ async function handleSessionEnd(input) {
     process.stderr.write("[codex] Could not read this repository's job list; left the shared Codex runtime running.\n");
     return;
   }
-  const sharedEndpoint = process.env[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
-  if (await otherSessionNeedsRuntime(cwd, jobs, sessionId, sharedEndpoint)) {
+  if (!primary && (!sessionId || !jobs.some((job) => job.sessionId === sessionId))) {
+    return;
+  }
+  // Check ownership on the same runtime that would be stopped. A shell can
+  // still name a previous broker after the workspace has started a new one.
+  const brokerSession =
+    loadBrokerSession(cwd) ??
+    (envEndpoint
+      ? {
+          endpoint: envEndpoint,
+          pidFile: process.env[PID_FILE_ENV] ?? null,
+          logFile: process.env[LOG_FILE_ENV] ?? null
+        }
+      : null);
+  const brokerEndpoint = brokerSession?.endpoint ?? null;
+  if (await otherSessionNeedsRuntime(cwd, jobs, sessionId, brokerEndpoint, reserveForLater)) {
     // The session that ends last stops the runtime. This one's jobs still stop: their workers
     // here, and what Codex runs for them in the runtime that stays, the commands its finished
     // --keep-processes jobs left there included.
@@ -377,8 +421,10 @@ async function handleSessionEnd(input) {
     // Loaded only here: every session start runs this hook too.
     const { stopJobsInSharedRuntime } = await import("./lib/codex.mjs");
     await within(
-      sessionEndWaitMs(SESSION_END_STAYING_RUNTIME_WAIT_MS, SESSION_END_EXIT_RESERVE_MS),
-      stopJobsInSharedRuntime(cwd, sharedEndpoint, ownJobs, (id) => {
+      sessionEndWaitMs(SESSION_END_STAYING_RUNTIME_WAIT_MS, SESSION_END_EXIT_RESERVE_MS + reserveForLater),
+      stopJobsInSharedRuntime(cwd, brokerEndpoint, ownJobs, (id) => {
+        // A timed-out connection can answer after the hook moved on.
+        if (resolveStateDir(cwd) !== stateDir) return false;
         // Connecting to the runtime may have outlasted the previous owner.
         // Recheck under the same thread lock a resume takes before loading.
         const latest = readJobs(cwd, sessionId);
@@ -392,16 +438,6 @@ async function handleSessionEnd(input) {
     return;
   }
 
-  const brokerSession =
-    loadBrokerSession(cwd) ??
-    (process.env[BROKER_ENDPOINT_ENV]
-      ? {
-          endpoint: process.env[BROKER_ENDPOINT_ENV],
-          pidFile: process.env[PID_FILE_ENV] ?? null,
-          logFile: process.env[LOG_FILE_ENV] ?? null
-        }
-      : null);
-  const brokerEndpoint = brokerSession?.endpoint ?? null;
   const pidFile = brokerSession?.pidFile ?? null;
   const logFile = brokerSession?.logFile ?? null;
   const sessionDir = brokerSession?.sessionDir ?? null;
@@ -413,7 +449,7 @@ async function handleSessionEnd(input) {
   // A runtime that works answers at once. One that takes the connection and stays silent gets
   // half a second, not the two that would use up the hook's time before the kill below.
   const shutdown = brokerEndpoint
-    ? await sendBrokerShutdown(brokerEndpoint, { timeoutMs: sessionEndWaitMs(500, SESSION_END_STOP_RESERVE_MS) })
+    ? await sendBrokerShutdown(brokerEndpoint, { timeoutMs: sessionEndWaitMs(500, SESSION_END_STOP_RESERVE_MS + reserveForLater) })
     : { connected: false, answered: false };
   // Its recorded process id is signalled only where that is known to be the runtime's: see
   // brokerPidToSignal.

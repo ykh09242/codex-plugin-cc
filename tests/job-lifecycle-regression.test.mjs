@@ -7,6 +7,7 @@ import test from "node:test";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { makeTempDir, run } from "./helpers.mjs";
 import { SCRIPT, SESSION_HOOK, deadPid, initTaskRepo, readFakeState, startStandInWorker, waitFor, writeStateWithJobs } from "./runtime-helpers.mjs";
+import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
   clearFinishedJobs,
   readStoredJob,
@@ -377,9 +378,11 @@ test("SessionEnd retries a briefly busy kept thread and reports an unresolved lo
     const retried = delayedControl({ ...options, brieflyBusy: true });
     assert.equal(retried.result.status, 0, retried.result.stderr);
     assert.match(retried.requests, /thread\/backgroundTerminals\/clean/);
+    assert.deepEqual(retried.jobs.find((job) => job.id === "task-before").keptProcessThreads, []);
     const busy = delayedControl({ ...options, lock: "queue" });
     assert.equal(busy.requests, "");
     assert.match(busy.result.stderr, /could not confirm cleanup.*shared/i);
+    assert.deepEqual(busy.jobs.find((job) => job.id === "task-before").keptProcessThreads, ["shared"]);
   } finally {
     child.kill("SIGKILL");
   }
@@ -668,8 +671,74 @@ for (const action of ["archive", "delete"]) {
   });
 }
 
-test("SessionEnd stops a cleared job's kept commands while another session keeps the runtime", () => {
-  const repo = initTaskRepo();
+function splitWorkspace() {
+  const repo = makeTempDir("real-workspace-");
+  const primary = resolveStateDir(repo);
+  const hash = createHash("sha256").update(fs.realpathSync.native(repo)).digest("hex").slice(0, 16);
+  const legacy = path.join(resolveStateRoot(), `workspace-alias-${hash}`);
+  // Until a canonical history appears, new jobs go to the existing alias history.
+  fs.mkdirSync(legacy, { recursive: true });
+  assert.equal(resolveStateDir(repo), legacy);
+  return { repo, primary, legacy, hash };
+}
+
+test("SessionEnd stops only the ending session's workers across split alias histories", async (t) => {
+  const { repo, primary, legacy } = splitWorkspace();
+  const own = await startStandInWorker("task-old");
+  t.after(() => own.child.kill("SIGKILL"));
+  const other = await startStandInWorker("task-other");
+  t.after(() => other.child.kill("SIGKILL"));
+  const running = task("task-old", "running", { pid: own.pid, worker: own.worker });
+  const keeper = task("task-other", "running", { pid: other.pid, worker: other.worker, sessionId: "session-b" });
+  writeStateWithJobs(repo, [running, keeper], { [running.id]: running, [keeper.id]: keeper });
+  fs.mkdirSync(primary);
+  writeStateWithJobs(repo, [task("task-new", "queued")]);
+
+  const ended = endSession(repo, "session-a");
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.equal(loadState(repo).jobs[0].status, "cancelled");
+  const { jobs } = JSON.parse(fs.readFileSync(path.join(legacy, "state.json"), "utf8"));
+  assert.equal(jobs.find((job) => job.id === running.id).status, "cancelled");
+  assert.equal(jobs.find((job) => job.id === keeper.id).status, "running");
+  await waitFor(() => own.child.exitCode !== null || own.child.signalCode !== null);
+  assert.equal(other.child.exitCode, null);
+  assert.equal(other.child.signalCode, null);
+});
+
+test("SessionEnd retires the alias broker after the session's last ordinary task finished", () => {
+  const { repo, primary, legacy } = splitWorkspace();
+  const bin = makeTempDir();
+  installFakeCodex(bin);
+  const env = { ...buildEnv(bin), CODEX_COMPANION_SESSION_ID: "session-a" };
+  const finished = run("node", [SCRIPT, "task", "--json", "finish at once"], { cwd: repo, env });
+  assert.equal(finished.status, 0, finished.stderr);
+  assert.equal(loadState(repo).jobs[0].status, "completed");
+  const broker = path.join(legacy, "broker.json");
+  assert.ok(fs.existsSync(broker));
+  fs.mkdirSync(primary);
+  const ended = endSession(repo, "session-a", env);
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.equal(fs.existsSync(broker), false);
+});
+
+test("SessionEnd isolates an unreadable history and leaves unrelated alias brokers alone", () => {
+  const { repo, primary, legacy, hash } = splitWorkspace();
+  writeStateWithJobs(repo, [task("task-old", "queued")]);
+  fs.mkdirSync(primary);
+  fs.writeFileSync(path.join(primary, "state.json"), "{");
+  const unrelated = path.join(resolveStateRoot(), `other-alias-${hash}`);
+  fs.mkdirSync(unrelated);
+  fs.writeFileSync(path.join(unrelated, "broker.json"), JSON.stringify({ endpoint: createBrokerEndpoint(makeTempDir()) }));
+  const before = fileHashes(unrelated);
+
+  const ended = endSession(repo, "session-a");
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.match(ended.stderr, /could not read/i);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(legacy, "state.json"), "utf8")).jobs[0].status, "cancelled");
+  assert.deepEqual(fileHashes(unrelated), before);
+});
+
+function jobsWithKeptCommands(repo) {
   const bin = makeTempDir();
   installFakeCodex(bin);
   const env = buildEnv(bin);
@@ -683,13 +752,75 @@ test("SessionEnd stops a cleared job's kept commands while another session keeps
   };
   const first = launch("session-a");
   const second = launch("session-b");
+  return { env, bin, first, second };
+}
+
+test("SessionEnd preserves a busy kept command through resume and clear until cleanup succeeds", () => {
+  const repo = initTaskRepo();
+  const { env, bin, first, second } = jobsWithKeptCommands(repo);
+  const original = loadState(repo).jobs.find((job) => job.threadId === first);
+  const locks = path.join(resolveStateRoot(), "thread-locks");
+  fs.mkdirSync(locks, { recursive: true });
+  const key = createHash("sha256").update(first).digest("hex");
+  const blockCleanup = () => {
+    const release = tryAcquireLock(path.join(locks, `${key}.queue.lock`));
+    assert.ok(release);
+    try {
+      const busy = endSession(repo, "session-a", env);
+      assert.match(busy.stderr, /could not confirm cleanup/i);
+    } finally {
+      release();
+    }
+  };
+  blockCleanup();
+  assert.deepEqual(readStoredJob(repo, original.id).keptProcessThreads, [first]);
+  const resumed = run("node", [SCRIPT, "task", "--resume", original.id, "--json", "continue"], {
+    cwd: repo, env: { ...env, CODEX_COMPANION_SESSION_ID: "session-b" }
+  });
+  assert.equal(resumed.status, 1, resumed.stdout);
+  assert.match(resumed.stderr, /another session.*--fork/i);
+  clearFinishedJobs(repo);
+  blockCleanup();
+  assert.ok(loadState(repo).keptProcessOwners.some((owner) => owner.keptProcessThreads.includes(first)));
+  const retried = endSession(repo, "session-a", env);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.deepEqual(readFakeState(bin).backgroundCleaned, [first]);
+  assert.deepEqual(loadState(repo).keptProcessOwners.map((owner) => owner.keptProcessThreads), [[second]]);
+  assert.equal(endSession(repo, "session-b", env).status, 0);
+});
+
+test("SessionEnd stops a cleared job's kept commands while another session keeps the runtime", () => {
+  const repo = initTaskRepo();
+  const { env, bin, first, second } = jobsWithKeptCommands(repo);
   clearFinishedJobs(repo);
   assert.equal(loadState(repo).jobs.length, 0);
-  const ended = endSession(repo, "session-a", env);
+  // The shell still points to a dead runtime. Check the other session's
+  // commands on the broker that would actually be shut down.
+  const ended = endSession(repo, "session-a", { ...env, CODEX_COMPANION_APP_SERVER_ENDPOINT: createBrokerEndpoint(bin) });
   assert.equal(ended.status, 0, ended.stderr);
   assert.deepEqual(readFakeState(bin).backgroundCleaned, [first]);
   assert.deepEqual(loadState(repo).keptProcessOwners.map((owner) => owner.keptProcessThreads), [[second]]);
   const last = endSession(repo, "session-b", env);
   assert.equal(last.status, 0, last.stderr);
   assert.deepEqual(loadState(repo).keptProcessOwners ?? [], []);
+});
+
+test("SessionEnd stops a cleared job's kept commands on its original alias runtime while another session keeps it", () => {
+  const { repo, primary, legacy } = splitWorkspace();
+  const { env, bin, first, second } = jobsWithKeptCommands(repo);
+  clearFinishedJobs(repo);
+  fs.mkdirSync(primary);
+  const owners = () => JSON.parse(fs.readFileSync(path.join(legacy, "state.json"), "utf8")).keptProcessOwners ?? [];
+  // A shell from before the split can still name this broker. An empty primary
+  // history must not shut it down on behalf of an unrelated session.
+  const { endpoint } = JSON.parse(fs.readFileSync(path.join(legacy, "broker.json"), "utf8"));
+  const unrelated = endSession(repo, "session-c", { ...env, CODEX_COMPANION_APP_SERVER_ENDPOINT: endpoint });
+  assert.equal(unrelated.status, 0, unrelated.stderr);
+  const ended = endSession(repo, "session-a", { ...env, CODEX_COMPANION_APP_SERVER_ENDPOINT: createBrokerEndpoint(bin) });
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.deepEqual(readFakeState(bin).backgroundCleaned, [first]);
+  assert.deepEqual(owners().map((owner) => owner.keptProcessThreads), [[second]]);
+  const last = endSession(repo, "session-b", env);
+  assert.equal(last.status, 0, last.stderr);
+  assert.deepEqual(owners(), []);
 });

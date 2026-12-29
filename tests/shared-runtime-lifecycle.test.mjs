@@ -206,11 +206,12 @@ function endSessionAsync(repo, env, sessionId, { heldFiles = null } = {}) {
 // suspended one does. `runtime` stands for the runtime's process, which the record names.
 // `connections` has, for each connection the hook made, what the job list said when it arrived
 // and how long the hook then waited for an answer.
-async function setUpSilentRuntime(t, jobs) {
-  const repo = initTaskRepo();
-  const env = { ...process.env, CLAUDE_PLUGIN_DATA: makeTempDir(), CODEX_COMPANION_SESSION_ID: "sess-a" };
+async function setUpSilentRuntime(t, jobs, aliasOf = null) {
+  const repo = aliasOf?.repo ?? initTaskRepo();
+  const env = aliasOf?.env ?? { ...process.env, CLAUDE_PLUGIN_DATA: makeTempDir(), CODEX_COMPANION_SESSION_ID: "sess-a" };
   delete env.CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS;
-  const stateDir = resolveStateDirFor(repo, env);
+  const primary = resolveStateDirFor(repo, env);
+  const stateDir = aliasOf ? path.join(path.dirname(primary), `alias-${path.basename(primary)}`) : primary;
   fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
   const stateFile = path.join(stateDir, "state.json");
   const readJobs = () => JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs;
@@ -399,6 +400,32 @@ testWithinBudget("a session's end does not wait out a silent runtime that stays 
   assert.ok(fs.existsSync(brokerFile));
 });
 
+testWithinBudget("a session's end shares the time between two silent alias runtimes", async (t, withinBudget) => {
+  const workers = [];
+  const jobs = (sleeper) => {
+    const worker = sleeper();
+    workers.push(worker);
+    return [
+      { id: "task-own", sessionId: "sess-a", pid: worker.pid, threadId: "thr-own", turnId: "turn-own" },
+      { id: "task-kept", sessionId: "sess-b", status: "completed", pid: null, keptProcessThreads: ["thr-kept"] }
+    ];
+  };
+  const primary = await setUpSilentRuntime(t, jobs);
+  const alias = await setUpSilentRuntime(t, jobs, primary);
+  const ended = await endSessionAsync(primary.repo, primary.env, "sess-a");
+  assert.equal(ended.status, 0, ended.stderr);
+  withinBudget(ended);
+  for (const history of [primary, alias]) {
+    const records = history.readJobs();
+    assert.equal(records.find((job) => job.id === "task-own").status, "cancelled");
+    assert.deepEqual(records.find((job) => job.id === "task-kept").keptProcessThreads, ["thr-kept"]);
+    assert.ok(fs.existsSync(history.brokerFile));
+    assert.equal(hasExited(history.runtime), false);
+    assert.ok(history.connections.length >= 2);
+  }
+  await waitFor(() => workers.every(hasExited), { timeoutMs: 10000 });
+});
+
 testWithinBudget("a session's end with several running jobs stays within its time while a silent runtime holds another session's dev server", async (t, withinBudget) => {
   const workers = [];
   const { repo, env, runtime, brokerFile, connections, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
@@ -534,14 +561,14 @@ testWithinBudget("a session's end leaves a runtime that stays for another sessio
   const { repo, env, runtime, brokerFile, readJobs } = await setUpSilentRuntime(t, (sleeper) => {
     otherWorker = sleeper();
     return [
-      // Finished, each with a dev server kept running in the runtime: no worker is left to stop,
-      // and each record is written once more, without the threads that end with the session.
-      ...kept.map((job) => ({ ...job, sessionId: "sess-a", status: "completed", pid: null })),
+      // Each job needs a cancellation record. The runtime never answers, so
+      // none of the dev servers can be confirmed stopped.
+      ...kept.map((job) => ({ ...job, sessionId: "sess-a", status: "running", pid: null })),
       { id: "task-other", sessionId: "sess-b", pid: otherWorker.pid, threadId: "thr-other", turnId: "turn-other" }
     ];
   });
   for (const job of kept) {
-    fs.writeFileSync(path.join(resolveStateDirFor(repo, env), "jobs", `${job.id}.json`), JSON.stringify({ ...job, status: "completed" }));
+    fs.writeFileSync(path.join(resolveStateDirFor(repo, env), "jobs", `${job.id}.json`), JSON.stringify({ ...job, status: "running" }));
   }
   // The first record is let go after one refused write, each of the others after five, about a
   // quarter of a second later. Where the runtime stops with the session, what its part does
@@ -555,14 +582,17 @@ testWithinBudget("a session's end leaves a runtime that stays for another sessio
 
   assert.equal(ended.status, 1, ended.stderr);
   assert.match(ended.stderr, /^\[codex\] Stopped this session's Codex jobs, but could not write the record of .*task-kept-2 \(/m);
-  assert.deepEqual(readJobRecord(repo, env, "task-kept-2")?.keptProcessThreads, ["thr-kept-2"]);
+  assert.equal(readJobRecord(repo, env, "task-kept-2")?.status, "running");
   // The one that was held for a moment only is written, here as where the runtime stops.
   assert.equal(ended.stderr.includes("task-kept-0 ("), false, ended.stderr);
-  assert.deepEqual(readJobRecord(repo, env, "task-kept-0")?.keptProcessThreads, []);
+  assert.equal(readJobRecord(repo, env, "task-kept-0")?.status, "cancelled");
+  assert.deepEqual(readJobRecord(repo, env, "task-kept-0")?.keptProcessThreads, ["thr-kept-0"]);
   // The list has what became of every job, and the other session's job and its runtime are left alone.
   const jobs = readJobs();
   for (const job of kept) {
-    assert.deepEqual(jobs.find((candidate) => candidate.id === job.id).keptProcessThreads, []);
+    const recorded = jobs.find((candidate) => candidate.id === job.id);
+    assert.equal(recorded.status, "cancelled");
+    assert.deepEqual(recorded.keptProcessThreads, [job.threadId]);
   }
   assert.equal(jobs.find((job) => job.id === "task-other").status, "running");
   assert.equal(hasExited(otherWorker), false);

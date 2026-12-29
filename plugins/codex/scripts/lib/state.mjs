@@ -540,10 +540,11 @@ export function listRuntimeJobs(cwd, state = undefined, { endingSessionId = null
  * under the same lock as job completion before a new session starts commands on it.
  * The saved result still describes the run as it was when it finished.
  */
-export function releaseKeptThread(cwd, threadId) {
+export function releaseKeptThread(cwd, threadId, { sessionId = null, retryUntil = Infinity } = {}) {
   updateState(cwd, (state) => {
+    const matches = (owner) => !sessionId || owner.sessionId === sessionId;
     const withoutThread = (job) => (job.keptProcessThreads ?? []).filter((id) => id !== threadId);
-    const owners = listRuntimeJobs(cwd, state).filter((job) => job.keptProcessThreads?.includes(threadId));
+    const owners = listRuntimeJobs(cwd, state).filter((job) => matches(job) && job.keptProcessThreads?.includes(threadId));
     const jobs = new Map(state.jobs.map((job) => [job.id, job]));
     for (const owner of owners) {
       const job = jobs.get(owner.id);
@@ -552,21 +553,21 @@ export function releaseKeptThread(cwd, threadId) {
       }
       let stored;
       try {
-        stored = readJobFile(resolveJobFile(cwd, owner.id));
+        stored = readJobFile(resolveJobFile(cwd, owner.id), { retryUntil });
       } catch (error) {
         if (error?.code !== "ENOENT") {
           throw error;
         }
       }
       if (stored?.keptProcessThreads?.includes(threadId)) {
-        writeJobFile(cwd, owner.id, { ...stored, keptProcessThreads: withoutThread(stored) });
+        writeJobFile(cwd, owner.id, { ...stored, keptProcessThreads: withoutThread(stored) }, { retryUntil });
       }
       job.keptProcessThreads = withoutThread(owner);
     }
     state.keptProcessOwners = (state.keptProcessOwners ?? [])
-      .map((owner) => ({ ...owner, keptProcessThreads: withoutThread(owner) }))
+      .map((owner) => matches(owner) ? { ...owner, keptProcessThreads: withoutThread(owner) } : owner)
       .filter((owner) => owner.keptProcessThreads.length > 0);
-  });
+  }, { retryUntil });
 }
 
 /**
